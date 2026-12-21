@@ -1,52 +1,52 @@
 {
   "model": "DeepSeek-V4.1-Flash-1214-GSQ-RCO",
-  "variant": "IQ2_XS + IQ4_NL Engram",
+  "variant": "IQ2_XXS + IQ4_NL Engram",
   "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
-  "revision": "b2a70d8f89091a067b597504f0c937904c83813a",
-  "note": "AtomicChat 1214 GSQ-RCO IQ2_XS backbone + IQ4_NL Engram (better quality than IQ2_XXS; Q3_K routed down projections require the local Q3_K kernel patch). Local dspark entry points at the MRE IQ2_XXS padded drafter.",
+  "revision": "253fc5128d161f8824a2f3a52f7335dfdf71685f",
+  "note": "Original IQ2_XXS backbone with the IQ4_NL Engram. AtomicChat moved this build off the main branch; this is the pinned historical revision. Do not replace with the Q3_K Engram release. Local dspark entry points at the MRE IQ2_XXS padded drafter.",
   "immutable": true,
   "files": [
     {
-      "path": "IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00001-of-00007.gguf",
+      "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
       "role": "backbone-metadata",
       "size": 5779232,
-      "sha256": "5ef51ba8a14107cb4d9f331f2cc2aa6135c35804747b59e8c71d39bf2e4182fa"
+      "sha256": "6dc8ea53ac8d2a3db43aee954b80b13f6e43c3cc2ed6f33d0bdf8fad1c7f8fff"
     },
     {
-      "path": "IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00002-of-00007.gguf",
+      "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00007.gguf",
       "role": "backbone",
       "size": 455086304,
       "sha256": "88b0e2a33ccf45dc836aeeba101f00b66af255c675dcece7e72c59fad96d0c84"
     },
     {
-      "path": "IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00003-of-00007.gguf",
+      "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf",
       "role": "engram",
       "size": 110595290592,
       "sha256": "b3540b5769fe93263ecaad4d231cfc66cc68bc777b9f333193ba228578530b93"
     },
     {
-      "path": "IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00004-of-00007.gguf",
+      "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00007.gguf",
       "role": "backbone",
-      "size": 48206071360,
-      "sha256": "0748bdc91ad7b6f1682f310576c588240c64092481d30266bfb9477ae97bc336"
+      "size": 37857465952,
+      "sha256": "fe767d9528510fe33c1b41b0580cfbb66cfdbb8c1cae5c203542ca7bcc02fc09"
     },
     {
-      "path": "IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00005-of-00007.gguf",
+      "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00007.gguf",
       "role": "backbone",
-      "size": 48308041888,
-      "sha256": "adf70c61c3e41cbb74faab159f796ba5b3d4d86adca45f4c75db8427cd59b7a4"
+      "size": 37282531776,
+      "sha256": "fedaafc99b59a9366ea97a25bc9bc00e5c8e117fa1f6ce939f4921e0781f9417"
     },
     {
-      "path": "IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00006-of-00007.gguf",
+      "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00006-of-00007.gguf",
       "role": "backbone",
-      "size": 47699866560,
-      "sha256": "827e3f0aeb9d9bfeaad5920a711c233ca7e1cf5771900fc5bfd91b2df8277e9d"
+      "size": 36755743168,
+      "sha256": "94fe94bf30a2060355cec24645aa635e69752cea93a301b1b2160b635233a0e3"
     },
     {
-      "path": "IQ2_XS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XS-00007-of-00007.gguf",
+      "path": "IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00007-of-00007.gguf",
       "role": "backbone",
-      "size": 36896523616,
-      "sha256": "2e6b88991ec7d2a73e2b91520ecf08cc64d1d62ed2b3d599b43a80c132bb5b7d"
+      "size": 26039645760,
+      "sha256": "5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e"
     },
     {
       "path": "../dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf",

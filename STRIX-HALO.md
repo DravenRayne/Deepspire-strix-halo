@@ -20,8 +20,8 @@ on top of the pinned Gufo submodule (`vendor/gufo`, v0.43.0):
 
 Supporting changes outside the engine tree:
 
-- `config/model-manifest.json` pins the AtomicChat 1214 GSQ-RCO IQ2_XS pack
-  (`b2a70d8f89091a067b597504f0c937904c83813a`) and the local MRE IQ2_XXS padded DSpark drafter.
+- `config/model-manifest.json` pins the AtomicChat 1214 GSQ-RCO IQ2_XXS pack
+  (`253fc5128d161f8824a2f3a52f7335dfdf71685f`) and the local MRE IQ2_XXS padded DSpark drafter.
 - `tools/memory_budget.py` honors `DS41_WIDE_PREFILL_ROWS` when estimating the expert cache.
 - `tools/model_compat_check.py` accepts the Lucebox/MRE `deepseek41-dflash-draft` DSpark layout.
 
@@ -43,8 +43,9 @@ MMoE and FP16 routed-prefill kernels.
 
 ## IQ2_XS notes
 
-The IQ2_XS pack has all routed down projections in Q3_K while gate/up are IQ2_XXS/IQ2_XS/IQ2_S.
-On the Strix Halo machine with the 92 GiB expert cache it measured roughly 20-24 tok/s decode
+IQ2_XS was tested on 2026-12-20/21 and reverted: the pack has all routed down projections in
+Q3_K while gate/up are IQ2_XXS/IQ2_XS/IQ2_S. It measured roughly 20-24 tok/s decode
 (story/code, DSpark low effort) and 0.8-1.1k tok/s prefill at 8k-27k tokens, versus about
-27-31 tok/s decode and 0.9-1.3k tok/s prefill for IQ2_XXS. IQ2_XXS remains available as the
-fallback configuration if the decode drop outweighs the quality gain.
+27-31 tok/s decode and 0.9-1.3k tok/s prefill for IQ2_XXS, and the wall-clock drop outweighed
+the quality gain. The Q3_K kernels stay in the patch series for later, and the manifest is
+back on the pinned AtomicChat IQ2_XXS pack by default.
