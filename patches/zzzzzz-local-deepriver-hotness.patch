@@ -1,0 +1,355 @@
+--- a/src/runtime/hip/expert_stream/store.hpp
++++ b/src/runtime/hip/expert_stream/store.hpp
+@@ -106,6 +106,12 @@
+   uint32_t prefetch_stage_rows = 96;  // rows of the two prefetch halves
+   /* A binary routing trace (see Store::Tracing) when nonempty. */
+   std::string trace_path;
++  /* Session 5: persisted routing hotness. When nonempty, Prepare counts each
++   * (layer, expert) route and SaveHotness writes a DS41_EXPERT_HISTOGRAM_V1
++   * file (with a fingerprint comment) for the next start to blend into the
++   * seed ranking. */
++  std::string hotness_path;
++  uint64_t hotness_fingerprint = 0;
+   /* Prefix of log lines and errors. */
+   std::string log_tag = "experts";
+ };
+@@ -294,6 +300,9 @@
+   bool PrefetchIdle() const;
+   Stats GetStats() const;
+   void Log() const;
++  /* Writes Policy::hotness_path (merging an existing matching file) from the
++   * routing counts collected since Create. No-op without a path or routes. */
++  bool SaveHotness() const;
+ 
+ private:
+   explicit Store(std::unique_ptr<Impl> impl);
+--- a/src/runtime/hip/expert_stream/store.cpp
++++ b/src/runtime/hip/expert_stream/store.cpp
+@@ -843,6 +843,9 @@
+   /* Prepare's per-expert working sets, sized once (Prepare calls are
+    * serialized; Prefetch runs on another thread and keeps its own). */
+   std::vector<uint32_t> counts, recent, stage_row;
++  /* Session 5 persisted hotness: routed rows per (layer, expert), sized only
++   * when Policy::hotness_path is set. */
++  std::vector<uint64_t> routed;
+   std::vector<uint8_t> missing, admit, hits, demand, placed;
+   std::vector<uint8_t*> direct;
+   /* The demand stage (whole-layer, rows indexed by expert id) and the
+@@ -1561,6 +1564,8 @@
+   store->entry_table =
+       std::make_unique<Entry[]>(uint64_t{n_layer} * layout.experts);
+   store->table_entries = uint64_t{n_layer} * layout.experts;
++  if (!policy.hotness_path.empty())
++    store->routed.assign(store->table_entries, 0);
+   store->rank_of.assign(store->table_entries,
+                         static_cast<uint32_t>(policy.ranking.size()));
+   for (size_t i = 0; i < policy.ranking.size(); ++i)
+@@ -2494,6 +2499,8 @@
+       return false;
+     }
+     ++counts[id];
++    if (!store->routed.empty())
++      store->routed[uint64_t{layer} * n_expert + id] += 1;
+     if (i >= (n_tokens - std::min(n_tokens, policy.recent_rows)) * top_k)
+       ++recent[id];
+   }
+@@ -3122,6 +3129,88 @@
+       static_cast<unsigned long long>(store->readers->buffered_reads()));
+ }
+ 
++bool Store::SaveHotness() const {
++  const Impl* store = impl_.get();
++  const std::string& path = store->policy.hotness_path;
++  if (path.empty() || store->routed.empty())
++    return true;
++  std::vector<uint64_t> merged = store->routed;
++  uint64_t total = 0;
++  for (uint64_t c : merged) total += c;
++  if (total == 0)
++    return true;
++  /* Merge an existing file with the same model fingerprint so a short session
++   * does not discard longer history. */
++  {
++    std::ifstream in(path);
++    std::string line;
++    bool magic = false, fp_ok = false;
++    while (std::getline(in, line)) {
++      if (line.empty()) continue;
++      if (line[0] == '#') {
++        std::istringstream c(line.substr(1));
++        std::string key, val;
++        if (c >> key >> val && key == "fingerprint") {
++          try {
++            fp_ok = std::stoull(val, nullptr, 16) ==
++                    store->policy.hotness_fingerprint;
++          } catch (...) {
++            fp_ok = false;
++          }
++        }
++        continue;
++      }
++      if (!magic) {
++        if (line != "DS41_EXPERT_HISTOGRAM_V1") break;
++        magic = true;
++        continue;
++      }
++      uint32_t layer = 0, expert = 0;
++      uint64_t count = 0;
++      std::string extra;
++      std::istringstream row(line);
++      if (!(row >> layer >> expert >> count) || (row >> extra))
++        break;
++      if (fp_ok && layer < store->n_layer && expert < store->n_expert)
++        merged[uint64_t{layer} * store->n_expert + expert] += count;
++    }
++  }
++  const std::string tmp = path + ".tmp";
++  std::FILE* f = std::fopen(tmp.c_str(), "wb");
++  if (!f) {
++    gufo::server::Logger::LogFormatted(
++        gufo::server::LogLevel::kInfo, store->policy.log_tag.c_str(),
++        "expert hotness save failed: cannot open %s", tmp.c_str());
++    return false;
++  }
++  std::fprintf(f, "DS41_EXPERT_HISTOGRAM_V1\n# fingerprint %016llx\n",
++               static_cast<unsigned long long>(
++                   store->policy.hotness_fingerprint));
++  uint64_t written = 0;
++  for (uint32_t l = 0; l < store->n_layer; ++l)
++    for (uint32_t e = 0; e < store->n_expert; ++e) {
++      const uint64_t c = merged[uint64_t{l} * store->n_expert + e];
++      if (!c) continue;
++      if (std::fprintf(f, "%u %u %llu\n", l, e,
++                       static_cast<unsigned long long>(c)) < 0) {
++        (void)std::fclose(f);
++        (void)std::remove(tmp.c_str());
++        return false;
++      }
++      ++written;
++    }
++  if (std::fclose(f) != 0 || std::rename(tmp.c_str(), path.c_str()) != 0) {
++    (void)std::remove(tmp.c_str());
++    return false;
++  }
++  gufo::server::Logger::LogFormatted(
++      gufo::server::LogLevel::kInfo, store->policy.log_tag.c_str(),
++      "expert hotness saved: %llu experts from %llu routes -> %s",
++      static_cast<unsigned long long>(written),
++      static_cast<unsigned long long>(total), path.c_str());
++  return true;
++}
++
+ bool Store::Fit(uint64_t grant_bytes) {
+   Impl* store = impl_.get();
+   /* The prefetch stage is bought on the first prompt anyway; buying it now
+--- a/src/models/deepseek41flash/runtime/expert_store.h
++++ b/src/models/deepseek41flash/runtime/expert_store.h
+@@ -32,7 +32,7 @@
+ ds41_expert_store* ds41_expert_store_create(
+     const ds41_model* model, const ds41_weights* weights,
+     uint64_t cache_limit_bytes = 0, uint32_t prefill_batch = 0,
+-    const char* histogram_path = nullptr);
++    const char* histogram_path = nullptr, const char* hotness_path = nullptr);
+ void ds41_expert_store_destroy(ds41_expert_store* store);
+ 
+ /* Splits every expert read between the model's GGUF and a tails file built by
+--- a/src/models/deepseek41flash/runtime/expert_store.cpp
++++ b/src/models/deepseek41flash/runtime/expert_store.cpp
+@@ -95,17 +95,42 @@
+ 
+ /* A DS41_EXPERT_HISTOGRAM_V1 text file
+  * (tools/models/deepseek41flash/expert_histogram.py), most counted first; false
+- * when it is malformed. */
++ * when it is malformed. Lines starting with '#' are comments; the persisted
++ * hotness file carries "# fingerprint <hex>" and is rejected when it does not
++ * match the loaded model's fingerprint. */
+ bool histogram_ranking(const ds41_expert_store& store, const char* path,
+-                       std::vector<Ranked>* out) {
++                       std::vector<Ranked>* out,
++                       uint64_t expected_fingerprint = 0) {
+   std::ifstream in(path);
+-  std::string magic;
+-  if (!std::getline(in, magic) || magic != "DS41_EXPERT_HISTOGRAM_V1")
++  if (!in)
+     return false;
+   std::array<std::array<bool, DS41_MAX_EXPERT>, DS41_N_LAYER> seen{};
+   std::vector<Ranked> ranked;
+   std::string line;
++  bool magic = false, has_fp = false;
++  uint64_t file_fp = 0;
+   while (std::getline(in, line)) {
++    if (line.empty())
++      continue;
++    if (line[0] == '#') {
++      std::istringstream comment(line.substr(1));
++      std::string key, value;
++      if (comment >> key >> value && key == "fingerprint") {
++        try {
++          file_fp = std::stoull(value, nullptr, 16);
++          has_fp = true;
++        } catch (...) {
++          return false;
++        }
++      }
++      continue;
++    }
++    if (!magic) {
++      if (line != "DS41_EXPERT_HISTOGRAM_V1")
++        return false;
++      magic = true;
++      continue;
++    }
+     uint32_t layer = 0, expert = 0;
+     uint64_t count = 0;
+     std::string extra;
+@@ -118,7 +143,8 @@
+     seen[layer][expert] = true;
+     ranked.push_back({layer, expert, count});
+   }
+-  if (!in.eof())
++  if (!magic || (expected_fingerprint &&
++                 (!has_fp || file_fp != expected_fingerprint)))
+     return false;
+   std::sort(ranked.begin(), ranked.end(), [](const Ranked& a, const Ranked& b) {
+     if (a.count != b.count)
+@@ -129,6 +155,53 @@
+   return true;
+ }
+ 
++uint64_t model_fingerprint(const ds41_model* model,
++                           const ds41_weights* weights) {
++  uint64_t h = 1469598103934665603ull;
++  const auto mix = [&](uint64_t v) {
++    h ^= v;
++    h *= 1099511628211ull;
++  };
++  mix(DS41_N_LAYER);
++  mix(DS41_N_EMBD);
++  mix(weights->n_expert);
++  mix(model->n_shards);
++  for (uint32_t i = 0; i < model->n_shards && i < DS41_MAX_SHARDS; ++i)
++    mix(model->shard_size[i]);
++  return h;
++}
++
++/* Blend the persisted hotness ranking into the built-in prior: one observed
++ * route adds a quarter of the prior's rank span, so the workload's hot experts
++ * displace the prior's tail while unseen experts keep the prior's order. */
++std::vector<Ranked> blend_hotness(const std::vector<Ranked>& base,
++                                  const std::vector<Ranked>& hot,
++                                  uint32_t n_expert) {
++  const uint64_t scale =
++      std::max<uint64_t>(1, static_cast<uint64_t>(base.size()) / 4);
++  std::vector<uint64_t> score(uint64_t{DS41_N_LAYER} * n_expert, 0);
++  for (const Ranked& item : base)
++    if (item.layer < DS41_N_LAYER && item.expert < n_expert)
++      score[uint64_t{item.layer} * n_expert + item.expert] += item.count;
++  for (const Ranked& item : hot)
++    if (item.layer < DS41_N_LAYER && item.expert < n_expert)
++      score[uint64_t{item.layer} * n_expert + item.expert] +=
++          item.count * scale;
++  std::vector<Ranked> out;
++  for (uint32_t l = 0; l < DS41_N_LAYER; ++l)
++    for (uint32_t e = 0; e < n_expert; ++e) {
++      const uint64_t s = score[uint64_t{l} * n_expert + e];
++      if (s)
++        out.push_back({l, e, s});
++    }
++  std::sort(out.begin(), out.end(), [](const Ranked& a, const Ranked& b) {
++    if (a.count != b.count)
++      return a.count > b.count;
++    return a.layer != b.layer ? a.layer < b.layer : a.expert < b.expert;
++  });
++  return out;
++}
++
+ }  // namespace
+ 
+ uint64_t ds41_expert_available_memory() {
+@@ -139,7 +212,8 @@
+                                             const ds41_weights* weights,
+                                             uint64_t cache_limit_bytes,
+                                             uint32_t prefill_batch,
+-                                            const char* histogram_path) {
++                                            const char* histogram_path,
++                                            const char* hotness_path) {
+   if (!model || !weights || model->n_shards > DS41_MAX_SHARDS ||
+       weights->n_expert < DS41_N_EXPERT_USED ||
+       weights->n_expert > DS41_MAX_EXPERT)
+@@ -184,7 +258,8 @@
+   owner->headroom = kReserve;
+   if (prefill_batch > kReserveBatch)
+     owner->headroom += (prefill_batch - kReserveBatch) * kReservePerToken;
+-  /* The histogram when it parses, otherwise the built-in ranking. */
++  /* The histogram when it parses, then the persisted hotness blended into
++   * the built-in ranking, otherwise the built-in ranking. */
+   const char* source = nullptr;
+   std::error_code exists_error;
+   if (histogram_path && std::filesystem::exists(histogram_path, exists_error)) {
+@@ -196,6 +271,26 @@
+               "ranking\n",
+               histogram_path);
+   }
++  const uint64_t fingerprint = model_fingerprint(model, weights);
++  policy.hotness_fingerprint = fingerprint;
++  if (hotness_path && *hotness_path) {
++    policy.hotness_path = hotness_path;
++    if (!source && std::filesystem::exists(hotness_path, exists_error)) {
++      std::vector<Ranked> hot;
++      if (histogram_ranking(*owner, hotness_path, &hot, fingerprint)) {
++        const char* base_source = nullptr;
++        std::vector<Ranked> base = default_ranking(*owner, &base_source);
++        policy.ranking = blend_hotness(base, hot, owner->n_expert);
++        static std::string label;
++        label = std::string(hotness_path) + " (blended)";
++        source = label.c_str();
++      } else {
++        fprintf(stderr,
++                "ds41: ignoring stale or malformed expert hotness %s\n",
++                hotness_path);
++      }
++    }
++  }
+   if (!source)
+     policy.ranking = default_ranking(*owner, &source);
+   policy.ranking_source = source;
+@@ -219,6 +314,8 @@
+ }
+ 
+ void ds41_expert_store_destroy(ds41_expert_store* store) {
++  if (store && store->store)
++    (void)store->store->SaveHotness();
+   delete store;
+ }
+ 
+--- a/src/models/deepseek41flash/runtime/model_data.cpp
++++ b/src/models/deepseek41flash/runtime/model_data.cpp
+@@ -1,6 +1,7 @@
+ /* DeepSeek V4.1 Flash GGUF loading, validation, and resident ROCm weight
+  * binding. */
+ 
++#include <cstdlib>
+ #include <ctype.h>
+ #include <errno.h>
+ #include <inttypes.h>
+@@ -2214,8 +2215,18 @@
+ 
+     if (streaming) {
+       const std::string histogram = std::string(opt->model_path) + ".expert-histogram";
+-      e->expert_store = ds41_expert_store_create(e->model, e->weights, opt->expert_cache_bytes,
+-                                                 e->prefill_batch, histogram.c_str());
++      /* Session 5: persisted routing hotness keyed by the model's file
++       * fingerprint; DS41_EXPERT_HOTNESS overrides the path ("0" disables). */
++      std::string hotness;
++      if (const char* henv = std::getenv("DS41_EXPERT_HOTNESS")) {
++        if (henv[0] && std::string(henv) != "0")
++          hotness = henv;
++      } else {
++        hotness = std::string(opt->model_path) + ".expert-hotness";
++      }
++      e->expert_store = ds41_expert_store_create(
++          e->model, e->weights, opt->expert_cache_bytes, e->prefill_batch,
++          histogram.c_str(), hotness.empty() ? nullptr : hotness.c_str());
+       if (!e->expert_store) {
+         fprintf(stderr, "ds41: failed to initialize the streamed expert store\n");
+         ds41_engine_close(e);
