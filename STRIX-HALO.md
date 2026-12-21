@@ -17,6 +17,13 @@ on top of the pinned Gufo submodule (`vendor/gufo`, v0.43.0):
 - `patches/zzz-local-deepriver-iq2xs-q3k.patch` — Q3_K routed down-projection support:
   tensor-type admission, `Format<11>` kernels in `ds41_expert_gemv.hip.cpp` and
   `ds41_routed_f16.hip.cpp`, Q3_K in the typed MMQ fallback, and weight-layout/kernel tests.
+- `patches/zzzz-local-deepriver-upstream-v044.patch` — selected upstream Gufo v0.44.0
+  changes ported onto the v0.43.0 base, adapted to the local routing/streaming patches:
+  tokenizer pre-tokenization like `tokenizer.json` (`a999e639`), LDS activation-chunk
+  permutation (`481dc4ab`), host-cache GTT budget fix (`14f0789a`), expert-store ClassLRU
+  cycle shift and ranked near-miss recency (`f62f7edc`), and chained decode launches plus
+  Engram/embedding read-ahead (`c8c2f019`). TP=2-only and refactor-only upstream changes
+  are intentionally left out.
 
 Supporting changes outside the engine tree:
 

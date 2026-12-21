@@ -1,0 +1,2659 @@
+diff --git c/src/ext/host_budget.cpp i/src/ext/host_budget.cpp
+index 3a83794..60f9974 100644
+--- c/src/ext/host_budget.cpp
++++ i/src/ext/host_budget.cpp
+@@ -503,10 +503,18 @@ HostCeilingTerms SnapshotCeilingTerms(const HostMemorySample& sample,
+     terms.cgroup = SaturatingSubtract(sample.cgroup_available, reserve);
+     if (!state_outside_cgroup)
+       terms.cgroup = SaturatingSubtract(terms.cgroup, sample.outstanding);
+-    // The container cannot see memory the host gave others, GTT included,
+-    // but the GTT figures are global: they keep the budget within what the
+-    // GPU can still map (#2030).
+-    if (sample.gtt_total != 0)
++    // Where /proc/meminfo is the cgroup's own view (LXCFS), the container
++    // cannot see memory the host gave others, GTT included, but the GTT
++    // figures are global: they keep the budget within what the host still
++    // has (#2030). Where the device heap covers host memory, the caches are
++    // device pages, which are GTT. Elsewhere they are pinned or managed host
++    // memory, which the GTT figures do not count, and the host term sees
++    // the host, so free GTT does not bound them (#2159).
++    const bool caches_outside_gtt =
++        !sample.meminfo_is_cgroup_view && sample.total != 0 &&
++        !mem::HeapCoversHost(std::max(sample.gtt_total, sample.vram_total),
++                             sample.total);
++    if (sample.gtt_total != 0 && !caches_outside_gtt)
+       terms.gtt = SaturatingSubtract(
+           SaturatingSubtract(
+               SaturatingSubtract(sample.gtt_total, sample.gtt_used), reserve),
+diff --git c/src/models/deepseek41flash/extension.cmake i/src/models/deepseek41flash/extension.cmake
+index f6bbcb5..1b8ee4d 100644
+--- c/src/models/deepseek41flash/extension.cmake
++++ i/src/models/deepseek41flash/extension.cmake
+@@ -82,6 +82,7 @@ gufo_extension_target(
+     gufo_ext_hip
+     roc::hipblas
+     roc::hipblaslt
++    ICU::uc
+     Threads::Threads
+     ${CMAKE_DL_LIBS}
+ )
+diff --git c/src/models/deepseek41flash/functional/devlab.json i/src/models/deepseek41flash/functional/devlab.json
+index 6ccfed8..317ab49 100644
+--- c/src/models/deepseek41flash/functional/devlab.json
++++ i/src/models/deepseek41flash/functional/devlab.json
+@@ -1,30 +1,30 @@
+ {
+   "assets": {
+     "deepseek41": {
+-      "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+-      "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
++      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
++      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+       "patterns": [
+         "UD-IQ2_XXS/*.gguf",
+         "mmproj-BF16.gguf"
+       ],
+       "required": [
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00002-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00003-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00004-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00005-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00006-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf",
+         "mmproj-BF16.gguf"
+       ]
+     },
+     "deepseek41-dspark": {
+-      "repo": "Lucebox/DeepSeek-V4.1-Flash-1017-ROCMFP-GGUF",
+-      "revision": "ba58445f0818edfc69e680390bc9b4873af8a621",
++      "repo": "Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF",
++      "revision": "8b218357ba980f6f20a235683ab4084b402a58a3",
+       "patterns": [
+-        "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf"
++        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+       ],
+       "required": [
+-        "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf"
++        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+       ]
+     }
+   },
+@@ -33,10 +33,10 @@
+       "title": "DeepSeek V4.1 Flash",
+       "category": "llm",
+       "asset": "deepseek41",
+-      "target": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
++      "target": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+       "projector": "mmproj-BF16.gguf",
+       "draft_asset": "deepseek41-dspark",
+-      "draft": "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf",
++      "draft": "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf",
+       "draft_option": "--dspark-model",
+       "mode": "dspark",
+       "sampling": "deepseek41",
+diff --git c/src/models/deepseek41flash/kernels/rocm/ds41_dense_f16.hip.cpp i/src/models/deepseek41flash/kernels/rocm/ds41_dense_f16.hip.cpp
+index 91657b2..6e8d250 100644
+--- c/src/models/deepseek41flash/kernels/rocm/ds41_dense_f16.hip.cpp
++++ i/src/models/deepseek41flash/kernels/rocm/ds41_dense_f16.hip.cpp
+@@ -44,9 +44,15 @@ typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+ constexpr int kRows = 256;  // weight rows per workgroup, 16 per wave
+ constexpr int kTile = 128;  // tokens per workgroup
+ constexpr int kThreads = kRows * 2;
+-constexpr int kStageK = 64;  // activation values per LDS stage
+-constexpr int kPitch =
+-    kStageK + 8;  // halves; token rows land on distinct banks
++constexpr int kStageK = 64;      // activation values per LDS stage
++constexpr int kPitch = kStageK;  // halves per token row in LDS
++/* The LDS place of activation (row, col), col a multiple of 8: a row's 16-byte
++ * chunks are permuted by the row's low bits, so the 16 token rows a half-wave
++ * reads at one column land on distinct banks without padding. */
++__device__ __forceinline__ int act_at(int row, int col) {
++  static_assert(kStageK / 8 == 8, "eight 16-byte chunks per row");
++  return row * kPitch + (((col >> 3) ^ (row & 7)) << 3);
++}
+ constexpr uint32_t kHalfMagic = 0x64646464u;
+ 
+ /* The bytes of one Q5_K block a half-wave decodes: the header (d, dmin and
+@@ -562,8 +568,8 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
+   const X* xs = kFull || t0 + st < n
+                     ? x + (t0 + st) * x_stride + (uint64_t)z * k + kPer * sh
+                     : nullptr;
+-  _Float16* as0 = act[0] + st * kPitch + kPer * sh;
+-  _Float16* as1 = act[1] + st * kPitch + kPer * sh;
++  _Float16* as0 = act[0];
++  _Float16* as1 = act[1];
+   u32x4 ring[kAhead][kVec];
+   const auto fetch = [&](u32x4(&slot)[kVec], uint32_t k0) {
+     if (kFull || xs) {
+@@ -581,11 +587,12 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
+ #pragma unroll
+       for (int c = 0; c < kPer / 8; ++c) {
+         if constexpr (sizeof(X) == 2) {
+-          *reinterpret_cast<u32x4*>(as + 8 * c) = slot[c];
++          *reinterpret_cast<u32x4*>(as + act_at(st, kPer * sh + 8 * c)) =
++              slot[c];
+         } else {
+           const float4 a = __builtin_bit_cast(float4, slot[2 * c]),
+                        b = __builtin_bit_cast(float4, slot[2 * c + 1]);
+-          *reinterpret_cast<half8*>(as + 8 * c) =
++          *reinterpret_cast<half8*>(as + act_at(st, kPer * sh + 8 * c)) =
+               half8{(_Float16)a.x, (_Float16)a.y, (_Float16)a.z, (_Float16)a.w,
+                     (_Float16)b.x, (_Float16)b.y, (_Float16)b.z, (_Float16)b.w};
+         }
+@@ -643,7 +650,7 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
+            * the other eight from the opposite half. */
+           const auto frag = [&](int t) {
+             const uint4 own = *reinterpret_cast<const uint4*>(
+-                act[g & 1] + (t * 16 + lane % 16) * kPitch + kk + 8 * h);
++                act[g & 1] + act_at(t * 16 + lane % 16, kk + 8 * h));
+             uint32_t v[8] = {own.x, own.y, own.z, own.w};
+ #pragma unroll
+             for (int i = 0; i < 4; ++i)
+diff --git c/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp i/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp
+index 5d4ceb1..31277ef 100644
+--- c/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp
++++ i/src/models/deepseek41flash/kernels/rocm/ds41_gemv.hip.cpp
+@@ -12,6 +12,7 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdio>
++#include <mutex>
+ 
+ #include "ds41_gemv_tasks.hpp"
+ #include "ds41_v41.h"
+@@ -321,12 +322,12 @@ struct Format<8> {  // Q8_0, eight 34-byte blocks per 256 values
+  * +-limit). Each lane decodes its weights once for all tokens; every token
+  * sees the FMA order of a single-token pass. */
+ template<int kType, int S, bool kSwiGLU, int kCols>
+-__global__ void __launch_bounds__(kWave* kWaves)
+-    gemv_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_up,
+-                float limit, const float* __restrict__ x, uint64_t x_stride,
+-                float* __restrict__ y, uint32_t y_stride, uint32_t m,
+-                uint32_t k, uint32_t rows_per_x, const uint8_t* __restrict__ w2,
+-                float* __restrict__ y2, uint32_t m1, uint32_t n) {
++__device__ __forceinline__ void gemv_rows(
++    uint32_t block, const uint8_t* __restrict__ w,
++    const uint8_t* __restrict__ w_up, float limit, const float* __restrict__ x,
++    uint64_t x_stride, float* __restrict__ y, uint32_t y_stride, uint32_t m,
++    uint32_t k, uint32_t rows_per_x, const uint8_t* __restrict__ w2,
++    float* __restrict__ y2, uint32_t m1, uint32_t n) {
+   using F = Format<kType>;
+   constexpr int kRowsPerWave = kWave / F::kTasks;
+   constexpr int kGroups = kWaves / S;
+@@ -338,7 +339,7 @@ __global__ void __launch_bounds__(kWave* kWaves)
+   const int slice = wave % S;
+   const int t = lane % F::kTasks;
+   const uint32_t row =
+-      (blockIdx.x * kGroups + group) * kRowsPerWave + lane / F::kTasks;
++      (block * kGroups + group) * kRowsPerWave + lane / F::kTasks;
+   const uint32_t blocks_per_row = k / 256;
+   float acc[kCols] = {};
+   float acc_up[kCols] = {};
+@@ -495,13 +496,18 @@ __global__ void __launch_bounds__(kWave* kWaves)
+     __syncthreads();
+     if (slice != 0)
+       return;
++    {
++/* The slices add in wave order whatever inlines this body: reassociation
++ * would otherwise pick the order per caller. */
++#pragma clang fp reassociate(off)
+ #pragma unroll
+-    for (int c = 0; c < kCols; ++c) {
++      for (int c = 0; c < kCols; ++c) {
+ #pragma unroll
+-      for (int s = 1; s < S; ++s) {
+-        acc[c] += partial[c][wave + s][lane];
+-        if constexpr (kSwiGLU)
+-          acc_up[c] += partial_up[c][wave + s][lane];
++        for (int s = 1; s < S; ++s) {
++          acc[c] += partial[c][wave + s][lane];
++          if constexpr (kSwiGLU)
++            acc_up[c] += partial_up[c][wave + s][lane];
++        }
+       }
+     }
+   }
+@@ -527,6 +533,83 @@ __global__ void __launch_bounds__(kWave* kWaves)
+   }
+ }
+ 
++template<int kType, int S, bool kSwiGLU, int kCols>
++__global__ void __launch_bounds__(kWave* kWaves)
++    gemv_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_up,
++                float limit, const float* __restrict__ x, uint64_t x_stride,
++                float* __restrict__ y, uint32_t y_stride, uint32_t m,
++                uint32_t k, uint32_t rows_per_x, const uint8_t* __restrict__ w2,
++                float* __restrict__ y2, uint32_t m1, uint32_t n) {
++  gemv_rows<kType, S, kSwiGLU, kCols>(blockIdx.x, w, w_up, limit, x, x_stride,
++                                      y, y_stride, m, k, rows_per_x, w2, y2, m1,
++                                      n);
++}
++
++/* One launch's counters of gemv_chain_kernel, a cache line. */
++struct ChainState {
++  uint32_t claim_a, done_a, claim_b, pad[13];
++};
++
++/* y1 = A x (with kSwiGLU, the SwiGLU of A x and wa_up x), then y2 = B y1,
++ * for one token in one launch: between two launches the memory idles while
++ * the first one's last workgroups finish and the second one's start (wo_a
++ * then wo_b as two bridged launches 343 us, here 331 us). kChainBlocks
++ * workgroups stay resident and claim row tiles from atomic counters, the
++ * tiles gemv_kernel's workgroups take; once every tile of A is stored they
++ * claim B's. A workgroup that starts late finds the counters past the end
++ * and leaves, so no workgroup waits on one that has not started. Each row
++ * sums as in gemv_kernel<kType, SA, kSwiGLU, 1> and <kType, SB, false, 1>.
++ * Launches alternate between two states and clear the other one's, which the
++ * stream's previous launch has finished with. */
++constexpr uint32_t kChainBlocks = 48;
++
++template<int kType, int SA, bool kSwiGLU, int SB>
++__global__ void __launch_bounds__(kWave* kWaves)
++    gemv_chain_kernel(const uint8_t* __restrict__ wa,
++                      const uint8_t* __restrict__ wa_up, float limit,
++                      const float* __restrict__ x, float* __restrict__ y1,
++                      uint32_t ma, uint32_t ka, uint32_t rows_per_x,
++                      const uint8_t* __restrict__ wb, float* __restrict__ y2,
++                      uint32_t mb, uint32_t tiles_a, uint32_t tiles_b,
++                      ChainState* state, ChainState* other) {
++  __shared__ uint32_t tile;
++  if (threadIdx.x == 0) {
++    other->claim_a = 0;
++    other->done_a = 0;
++    other->claim_b = 0;
++  }
++  for (bool stored = false;; stored = true) {
++    /* All of the previous tile's rows are stored before it counts as done. */
++    __syncthreads();
++    if (threadIdx.x == 0) {
++      if (stored)
++        atomicAdd(&state->done_a, 1u);
++      tile = atomicAdd(&state->claim_a, 1u);
++    }
++    __syncthreads();
++    const uint32_t block = tile;
++    if (block >= tiles_a)
++      break;
++    gemv_rows<kType, SA, kSwiGLU, 1>(block, wa, wa_up, limit, x, 0, y1, 0, ma,
++                                     ka, rows_per_x, nullptr, nullptr, ma, 1);
++  }
++  if (threadIdx.x == 0) {
++    while (atomicAdd(&state->done_a, 0u) < tiles_a) {
++    }
++  }
++  for (;;) {
++    __syncthreads();
++    if (threadIdx.x == 0)
++      tile = atomicAdd(&state->claim_b, 1u);
++    __syncthreads();
++    const uint32_t block = tile;
++    if (block >= tiles_b)
++      break;
++    gemv_rows<kType, SB, false, 1>(block, wb, nullptr, 0.0f, y1, 0, y2, 0, mb,
++                                   ma, mb, nullptr, nullptr, mb, 1);
++  }
++}
++
+ /* Several tokens over Q5_K rows. The lane layout above re-reads each
+  * block's activations in every wave, eight tasks per load, and at 8 tokens
+  * those vector loads, not the weights, bound it. Here wave w takes task w of
+@@ -902,6 +985,83 @@ extern "C" int ds41_v41_gemv(int type, const void* w, const float* x, float* y,
+                      Tokens{n, x_stride, y_stride});
+ }
+ 
++namespace {
++
++/* The two alternating states of the chain launches, zeroed; null when the
++ * allocation fails. */
++ChainState* chain_states() {
++  static ChainState* const states = [] {
++    ChainState* s = nullptr;
++    if (hipMalloc(&s, 2 * sizeof(ChainState)) != hipSuccess ||
++        hipMemset(s, 0, 2 * sizeof(ChainState)) != hipSuccess ||
++        hipDeviceSynchronize() != hipSuccess) {
++      (void)hipGetLastError();
++      s = nullptr;
++    }
++    return s;
++  }();
++  return states;
++}
++
++std::mutex chain_mutex;
++uint32_t chain_turn = 0;  // guarded by chain_mutex
++
++template<int kType, int SA, bool kSwiGLU, int SB>
++int launch_chain(const void* wa, const void* wa_up, float limit, const float* x,
++                 float* y1, uint32_t ma, uint32_t ka, uint32_t rows_per_x,
++                 const void* wb, float* y2, uint32_t mb) {
++  constexpr uint32_t kRowsA = (kWave / Format<kType>::kTasks) * (kWaves / SA);
++  constexpr uint32_t kRowsB = (kWave / Format<kType>::kTasks) * (kWaves / SB);
++  ChainState* const states = chain_states();
++  if (!states)
++    return -1;
++  /* Launch order is turn order: each launch finds its state cleared by the
++   * one before it. */
++  std::lock_guard<std::mutex> lock(chain_mutex);
++  gemv_chain_kernel<kType, SA, kSwiGLU, SB><<<kChainBlocks, kWave * kWaves>>>(
++      static_cast<const uint8_t*>(wa), static_cast<const uint8_t*>(wa_up),
++      limit, x, y1, ma, ka, rows_per_x, static_cast<const uint8_t*>(wb), y2, mb,
++      (ma + kRowsA - 1) / kRowsA, (mb + kRowsB - 1) / kRowsB,
++      states + chain_turn, states + (chain_turn ^ 1));
++  const hipError_t err = hipGetLastError();
++  if (err != hipSuccess) {
++    fprintf(stderr, "ds41: gemv chain launch failed: %s\n",
++            hipGetErrorString(err));
++    return 1;
++  }
++  chain_turn ^= 1;
++  return 0;
++}
++
++}  // namespace
++
++extern "C" int ds41_v41_gemv_chain(int type, const void* wa, const void* wa_up,
++                                   float limit, const float* x, float* y1,
++                                   uint32_t ma, uint32_t ka,
++                                   uint32_t rows_per_x, int slices_a,
++                                   const void* wb, float* y2, uint32_t mb,
++                                   int slices_b) {
++  if (!wa || !wb || ka % 256 != 0 || ma % 256 != 0 || ma == 0 || mb == 0 ||
++      slices_a != 8)
++    return -1;
++  if (rows_per_x == 0)
++    rows_per_x = ma;
++  int rc = -1;
++  if (type == 8 && !wa_up && slices_b == 8)
++    rc = launch_chain<8, 8, false, 8>(wa, nullptr, 0.0f, x, y1, ma, ka,
++                                      rows_per_x, wb, y2, mb);
++  else if (type == 14 && !wa_up && slices_b == 8)
++    rc = launch_chain<14, 8, false, 8>(wa, nullptr, 0.0f, x, y1, ma, ka,
++                                       rows_per_x, wb, y2, mb);
++  else if (type == 8 && wa_up && slices_b == 4)
++    rc = launch_chain<8, 8, true, 4>(wa, wa_up, limit, x, y1, ma, ka,
++                                     rows_per_x, wb, y2, mb);
++  else if (type == 14 && wa_up && slices_b == 2)
++    rc = launch_chain<14, 8, true, 2>(wa, wa_up, limit, x, y1, ma, ka,
++                                      rows_per_x, wb, y2, mb);
++  return rc;
++}
++
+ extern "C" int ds41_v41_gemv_pair(int type, const void* w1, float* y1,
+                                   uint32_t m1, const void* w2, float* y2,
+                                   uint32_t m2, const float* x, uint32_t k,
+diff --git c/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp i/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
+index 4bfff04..d61cbb1 100644
+--- c/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
++++ i/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
+@@ -37,7 +37,24 @@ typedef float float8 __attribute__((ext_vector_type(8)));
+ 
+ constexpr int kStageK = 64;             // activation values per LDS stage
+ constexpr int kStages = 256 / kStageK;  // stages per weight block
+-constexpr int kActPitch = kStageK + 8;  // halves; rows land on distinct banks
++/* LDS activation rows in halves: padded by 16 bytes, or unpadded with
++ * permuted chunks. */
++template<bool kSwizzle>
++constexpr int kActPitch = kSwizzle ? kStageK : kStageK + 8;
++/* The LDS place of activation (row, col), col a multiple of 8. Swizzled, a
++ * row's 16-byte chunks are permuted by the row's low bits, so the two halves
++ * of a wave reading one tile's 16 rows at columns c and c + 8 land on distinct
++ * banks; the padded rows conflict there, but the formats that read only one
++ * column per lane (kShareActivations) keep them, as they ran slower swizzled
++ * (IQ3_XXS +4%). */
++template<bool kSwizzle>
++__device__ __forceinline__ int act_at(int row, int col) {
++  static_assert(kStageK / 8 == 8, "eight 16-byte chunks per row");
++  if constexpr (kSwizzle)
++    return row * kActPitch<kSwizzle> + (((col >> 3) ^ (row & 7)) << 3);
++  else
++    return row * kActPitch<kSwizzle> + col;
++}
+ 
+ typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
+ typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+@@ -738,7 +755,9 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
+   constexpr int kParts = 256 / kSlots;        // threads staging one slot
+   constexpr int kVec = kStageK / kParts / 8;  // 16-byte words per thread
+   __shared__ typename F::Tables tables;
+-  __shared__ __attribute__((aligned(16))) _Float16 act[2][kSlots * kActPitch];
++  constexpr bool kSwizzle = !F::kShareActivations;
++  __shared__ __attribute__((
++      aligned(16))) _Float16 act[2][kSlots * kActPitch<kSwizzle>];
+   __shared__ int32_t slot_of[kSlots];
+   const int tile = tiles[blockIdx.y];
+   if (tile < 0)
+@@ -797,12 +816,12 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
+                             : (int64_t)(s_slot / (int)x_div);
+   const uint16_t* xs =
+       s_slot >= 0 ? x + (uint64_t)x_row * k + kStageK / kParts * sq : nullptr;
+-  const int as = st * kActPitch + kStageK / kParts * sq;
++  const int as = kStageK / kParts * sq;  // column of the first word
+   u32x4 next[kVec];
+   if (xs) {
+ #pragma unroll
+     for (int c = 0; c < kVec; ++c)
+-      reinterpret_cast<u32x4*>(act[0] + as)[c] =
++      *reinterpret_cast<u32x4*>(act[0] + act_at<kSwizzle>(st, as + 8 * c)) =
+           reinterpret_cast<const u32x4*>(xs)[c];
+   }
+   __syncthreads();
+@@ -862,14 +881,16 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
+ #pragma unroll
+           for (int t = 0; t < kTiles; ++t) {
+             if (t < live) {
+-              const _Float16* ar = cur + (t * 16 + lane % 16) * kActPitch + kk;
+-              const u32x4 a0 = *reinterpret_cast<const u32x4*>(ar + 8 * h);
++              const int ar = t * 16 + lane % 16;
++              const u32x4 a0 = *reinterpret_cast<const u32x4*>(
++                  cur + act_at<kSwizzle>(ar, kk + 8 * h));
+               u32x4 a1;
+               if constexpr (F::kShareActivations)
+                 a1 = u32x4{other_half(a0.x), other_half(a0.y), other_half(a0.z),
+                            other_half(a0.w)};
+               else
+-                a1 = *reinterpret_cast<const u32x4*>(ar + 8 - 8 * h);
++                a1 = *reinterpret_cast<const u32x4*>(
++                    cur + act_at<kSwizzle>(ar, kk + 8 - 8 * h));
+               const u32x8 a =
+                   __builtin_shufflevector(a0, a1, 0, 1, 2, 3, 4, 5, 6, 7);
+ #pragma unroll
+@@ -882,7 +903,8 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
+       if (more) {
+ #pragma unroll
+         for (int c = 0; c < kVec; ++c)
+-          reinterpret_cast<u32x4*>(act[1 - stage % 2] + as)[c] = next[c];
++          *reinterpret_cast<u32x4*>(act[1 - stage % 2] +
++                                    act_at<kSwizzle>(st, as + 8 * c)) = next[c];
+       }
+       lds_barrier();
+     }
+diff --git c/src/models/deepseek41flash/kernels/rocm/ds41_v41.h i/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
+index 9d09092..bfc7a61 100644
+--- c/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
++++ i/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
+@@ -55,6 +55,18 @@ int ds41_v41_matmul_f32(const float* w, const float* x, float* out,
+ int ds41_v41_gemv(int type, const void* w, const float* x, float* y, uint32_t m,
+                   uint32_t k, uint32_t rows_per_x, int slices, uint32_t n,
+                   uint64_t x_stride, uint32_t y_stride);
++/* One token's y1 = A x (ma x ka, read as ds41_v41_gemv reads it with
++ * rows_per_x; with wa_up, ds41_v41_gemv_swiglu's rows of wa and wa_up under
++ * `limit`) followed by y2 = B y1 (mb x ma) in one launch on the null stream.
++ * Covers two Q8_0 or two Q6_K matrices of 8 slices each, and their SwiGLU
++ * pair of 8 slices before a matrix of 4 (Q8_0) or 2 (Q6_K) slices; every row
++ * sums as in the separate launches. Returns 0, 1 when the launch failed, or
++ * -1 without launching for other types, slices or shapes: the caller then
++ * takes the two launches. */
++int ds41_v41_gemv_chain(int type, const void* wa, const void* wa_up,
++                        float limit, const float* x, float* y1, uint32_t ma,
++                        uint32_t ka, uint32_t rows_per_x, int slices_a,
++                        const void* wb, float* y2, uint32_t mb, int slices_b);
+ /* Two matrices of one type and width k over the same x in one launch:
+  * y1 = W1 x (m1 rows), y2 = W2 x (m2 rows), for n tokens of k floats (y1, y2
+  * rows m1, m2 floats). */
+@@ -486,17 +498,22 @@ int ds41_v41_attention_qrope(
+     const float* inv_freq, uint32_t rope_dim, float* rope_scratch);
+ 
+ /* Routing per token: scores = sqrt(softplus(logits)); top-k of scores + bias;
+- * weights normalized and multiplied by route_scale. ids/weights are [n, k]. */
++ * weights normalized and multiplied by route_scale. ids/weights are [n, k].
++ * ranked (may be NULL): [n, ranks] rows (k < ranks <= 16) of the top `ranks`
++ * picks in order, -1 for none: the ids, then the next ranks; ids and weights
++ * are the same as without it. */
+ int ds41_v41_route(const float* logits, const float* bias, int32_t* ids,
+                    float* weights, uint32_t n_experts, uint32_t k,
+-                   float route_scale, uint32_t n);
++                   float route_scale, uint32_t n, int32_t* ranked,
++                   uint32_t ranks);
+ /* Lossy top-p tail prune: keep experts with rank < min_k or cumulative
+  * higher-ranked mass < topp; dropped slots get id -1 and zero weight, kept
+- * weights are renormalized. topp outside (0,1) is exactly ds41_v41_route. */
++ * weights are renormalized. topp outside (0,1) is exactly ds41_v41_route.
++ * ranked/ranks are as ds41_v41_route (the raw picks, before pruning). */
+ int ds41_v41_route_ex(const float* logits, const float* bias, int32_t* ids,
+                       float* weights, uint32_t n_experts, uint32_t k,
+                       float route_scale, uint32_t n, float topp,
+-                      uint32_t min_k);
++                      uint32_t min_k, int32_t* ranked, uint32_t ranks);
+ /* Decode BF16 router matvec + top-k route for n <= 32 tokens and
+  * n_experts <= 512. Writes logits as matmul_bf16_vec8 and selects ids/weights
+  * bit-identically to ds41_v41_route. Runs on `stream`. */
+@@ -505,12 +522,13 @@ int ds41_v41_router_bf16_route(const uint16_t* w, const float* x, float* logits,
+                                const float* bias, int32_t* ids, float* weights,
+                                uint32_t n_experts, uint32_t dim, uint32_t k,
+                                float route_scale, uint32_t n,
+-                               hipStream_t stream);
++                               hipStream_t stream, int32_t* ranked,
++                               uint32_t ranks);
+ int ds41_v41_router_bf16_route_ex(
+     const uint16_t* w, const float* x, float* logits, const float* bias,
+     int32_t* ids, float* weights, uint32_t n_experts, uint32_t dim, uint32_t k,
+     float route_scale, uint32_t n, hipStream_t stream, float topp,
+-    uint32_t min_k);
++    uint32_t min_k, int32_t* ranked, uint32_t ranks);
+ 
+ /* out[s, i] = weight[s] * silu(min(gate, limit)) * clamp(up, -limit, limit);
+  * weight may be NULL. */
+diff --git c/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp i/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
+index 62b720a..2e1f76a 100644
+--- c/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
++++ i/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
+@@ -3982,13 +3982,19 @@ __device__ __forceinline__ void route_finish_lane0(
+ __global__ void __launch_bounds__(kRouteMaxExperts)
+     route_kernel(const float* all_logits, const float* bias, int32_t* all_ids,
+                  float* all_weights, uint32_t n_experts, uint32_t k,
+-                 float route_scale, float topp, uint32_t min_k) {
++                 float route_scale, float topp, uint32_t min_k,
++                 int32_t* all_ranked = nullptr, uint32_t ranks = 0) {
+   __shared__ float cand_v[kRouteWaves][kRouteMaxK];
+   __shared__ float cand_s[kRouteWaves][kRouteMaxK];
+   __shared__ uint32_t cand_i[kRouteWaves][kRouteMaxK];
+   const float* logits = all_logits + (uint64_t)blockIdx.x * n_experts;
+   int32_t* ids = all_ids + (uint64_t)blockIdx.x * k;
+   float* weights = all_weights + (uint64_t)blockIdx.x * k;
++  /* With all_ranked, rows of `ranks` (> k) more picks in the same order: the
++   * first k picks, and so ids and weights, are unchanged. */
++  const uint32_t picks = all_ranked ? ranks : k;
++  int32_t* ranked =
++      all_ranked ? all_ranked + (uint64_t)blockIdx.x * ranks : nullptr;
+   const uint32_t e = threadIdx.x, lane = e % warpSize, wave = e / warpSize,
+                  waves = blockDim.x / warpSize;
+   float score = 0.0f, choice = -INFINITY;
+@@ -4000,7 +4006,7 @@ __global__ void __launch_bounds__(kRouteMaxExperts)
+     choice = score + bias[e];
+     idx = e;
+   }
+-  for (uint32_t s = 0; s < k; s++) {
++  for (uint32_t s = 0; s < picks; s++) {
+     float v = choice;
+     uint32_t at = idx;
+     for (int o = warpSize / 2; o > 0; o >>= 1) {
+@@ -4026,7 +4032,7 @@ __global__ void __launch_bounds__(kRouteMaxExperts)
+   if (wave != 0)
+     return;
+   constexpr uint32_t kPer = kRouteWaves * kRouteMaxK / 32;
+-  const uint32_t n_cand = waves * k;
++  const uint32_t n_cand = waves * picks;
+   float cv[kPer], cs[kPer];
+   uint32_t ci[kPer];
+ #pragma unroll
+@@ -4036,14 +4042,14 @@ __global__ void __launch_bounds__(kRouteMaxExperts)
+     ci[j] = 0xffffffffu;
+     cs[j] = 0.0f;
+     if (q < n_cand) {
+-      cv[j] = cand_v[q / k][q % k];
+-      ci[j] = cand_i[q / k][q % k];
+-      cs[j] = cand_s[q / k][q % k];
++      cv[j] = cand_v[q / picks][q % picks];
++      ci[j] = cand_i[q / picks][q % picks];
++      cs[j] = cand_s[q / picks][q % picks];
+     }
+   }
+   float picked[kRouteMaxK];
+   int32_t picked_id[kRouteMaxK];
+-  for (uint32_t s = 0; s < k; s++) {
++  for (uint32_t s = 0; s < picks; s++) {
+     float v = -INFINITY, sc = 0.0f;
+     uint32_t at = 0xffffffffu;
+ #pragma unroll
+@@ -4069,6 +4075,10 @@ __global__ void __launch_bounds__(kRouteMaxExperts)
+         cv[j] = -INFINITY;
+         ci[j] = 0xffffffffu;
+       }
++    if (lane == 0 && ranked)
++      ranked[s] = at < n_experts ? (int32_t)at : -1;
++    if (s >= k)
++      continue;
+     picked[s] = sc;
+     picked_id[s] = (int32_t)at;
+   }
+@@ -4918,21 +4928,23 @@ extern "C" int ds41_v41_route_ex(const float* logits, const float* bias,
+                                  int32_t* ids, float* weights,
+                                  uint32_t n_experts, uint32_t k,
+                                  float route_scale, uint32_t n, float topp,
+-                                 uint32_t min_k) {
++                                 uint32_t min_k, int32_t* ranked,
++                                 uint32_t ranks) {
+   if (n_experts == 0 || n_experts > kRouteMaxExperts || k == 0 ||
+-      k > kRouteMaxK)
++      k > kRouteMaxK || (ranked && (ranks <= k || ranks > kRouteMaxK)))
+     return 1;
+-  route_kernel<<<n, (n_experts + 31) / 32 * 32>>>(logits, bias, ids, weights,
+-                                                  n_experts, k, route_scale,
+-                                                  topp, min_k);
++  route_kernel<<<n, (n_experts + 31) / 32 * 32>>>(
++      logits, bias, ids, weights, n_experts, k, route_scale, topp, min_k,
++      ranked, ranks);
+   return launch_ok("route");
+ }
+ 
+ extern "C" int ds41_v41_route(const float* logits, const float* bias,
+                               int32_t* ids, float* weights, uint32_t n_experts,
+-                              uint32_t k, float route_scale, uint32_t n) {
++                              uint32_t k, float route_scale, uint32_t n,
++                              int32_t* ranked, uint32_t ranks) {
+   return ds41_v41_route_ex(logits, bias, ids, weights, n_experts, k,
+-                           route_scale, n, 0.0f, 0u);
++                           route_scale, n, 0.0f, 0u, ranked, ranks);
+ }
+ 
+ extern "C" int ds41_v41_swiglu(const float* gate, const float* up,
+@@ -5180,7 +5192,8 @@ __global__ void __launch_bounds__(128)
+                                     int32_t* ids, float* weights,
+                                     uint32_t n_experts, uint32_t dim,
+                                     uint32_t k, float route_scale, float topp,
+-                                    uint32_t min_k) {
++                                    uint32_t min_k, int32_t* ranked,
++                                    uint32_t ranks) {
+   constexpr uint32_t kThreads = 128;
+   constexpr uint32_t kWaves = kThreads / 32;
+   constexpr uint32_t kPerT = (kRouteMaxExperts + kThreads - 1u) / kThreads;
+@@ -5243,7 +5256,10 @@ __global__ void __launch_bounds__(128)
+   __shared__ float cand_v[kWaves][kRouteMaxK];
+   __shared__ float cand_s[kWaves][kRouteMaxK];
+   __shared__ uint32_t cand_i[kWaves][kRouteMaxK];
+-  for (uint32_t s = 0; s < k; s++) {
++  /* With ranked, `ranks` (> k) picks in the same order: the first k, and so
++   * ids and weights, are unchanged. */
++  const uint32_t picks = ranked ? ranks : k;
++  for (uint32_t s = 0; s < picks; s++) {
+     float v = -INFINITY, sc = 0.0f;
+     uint32_t at = 0xffffffffu;
+ #pragma unroll
+@@ -5279,7 +5295,7 @@ __global__ void __launch_bounds__(128)
+   if (wave != 0)
+     return;
+   constexpr uint32_t kPer = (kWaves * kRouteMaxK + 31u) / 32u;
+-  const uint32_t n_cand = kWaves * k;
++  const uint32_t n_cand = kWaves * picks;
+   float cv[kPer], cs[kPer];
+   uint32_t ci[kPer];
+ #pragma unroll
+@@ -5289,14 +5305,14 @@ __global__ void __launch_bounds__(128)
+     ci[j] = 0xffffffffu;
+     cs[j] = 0.0f;
+     if (q < n_cand) {
+-      cv[j] = cand_v[q / k][q % k];
+-      ci[j] = cand_i[q / k][q % k];
+-      cs[j] = cand_s[q / k][q % k];
++      cv[j] = cand_v[q / picks][q % picks];
++      ci[j] = cand_i[q / picks][q % picks];
++      cs[j] = cand_s[q / picks][q % picks];
+     }
+   }
+   float picked[kRouteMaxK];
+   int32_t picked_id[kRouteMaxK];
+-  for (uint32_t s = 0; s < k; s++) {
++  for (uint32_t s = 0; s < picks; s++) {
+     float v = -INFINITY, sc = 0.0f;
+     uint32_t at = 0xffffffffu;
+ #pragma unroll
+@@ -5322,6 +5338,10 @@ __global__ void __launch_bounds__(128)
+         cv[j] = -INFINITY;
+         ci[j] = 0xffffffffu;
+       }
++    if (lane == 0 && ranked)
++      ranked[s] = at < n_experts ? (int32_t)at : -1;
++    if (s >= k)
++      continue;
+     picked[s] = sc;
+     picked_id[s] = (int32_t)at;
+   }
+@@ -5441,18 +5461,18 @@ extern "C" int ds41_v41_router_bf16_route_ex(
+     const uint16_t* w, const float* x, float* logits, const float* bias,
+     int32_t* ids, float* weights, uint32_t n_experts, uint32_t dim, uint32_t k,
+     float route_scale, uint32_t n, hipStream_t stream, float topp,
+-    uint32_t min_k) {
++    uint32_t min_k, int32_t* ranked, uint32_t ranks) {
+   if (n == 0)
+     return 0;
+   if (n > DS41_V41_ROUTER_FUSED_MAX_TOKENS || n_experts == 0 ||
+       n_experts > kRouteMaxExperts || k == 0 || k > kRouteMaxK ||
+-      (dim % 8) != 0)
++      (dim % 8) != 0 || (ranked && (ranks <= k || ranks > kRouteMaxK)))
+     return 1;
+   if (n == 1) {
+     const uint32_t gx = (n_experts + 3u) / 4u;
+     router_bf16_route_single_kernel<<<gx, 128, 0, stream>>>(
+         w, x, logits, bias, ids, weights, n_experts, dim, k, route_scale, topp,
+-        min_k);
++        min_k, ranked, ranks);
+     return launch_ok("router bf16 route");
+   }
+   const uint32_t threads = (n_experts + 31u) / 32u * 32u;
+@@ -5466,7 +5486,8 @@ extern "C" int ds41_v41_router_bf16_route_ex(
+         <<<dim3(gx, (n + 7u) / 8u), threads, 0, stream>>>(w, x, logits,
+                                                           n_experts, dim, n);
+   route_kernel<<<n, threads, 0, stream>>>(logits, bias, ids, weights, n_experts,
+-                                          k, route_scale, topp, min_k);
++                                          k, route_scale, topp, min_k, ranked,
++                                          ranks);
+   return launch_ok("router bf16 route");
+ }
+ 
+@@ -5475,8 +5496,9 @@ extern "C" int ds41_v41_router_bf16_route(const uint16_t* w, const float* x,
+                                           int32_t* ids, float* weights,
+                                           uint32_t n_experts, uint32_t dim,
+                                           uint32_t k, float route_scale,
+-                                          uint32_t n, hipStream_t stream) {
++                                          uint32_t n, hipStream_t stream,
++                                          int32_t* ranked, uint32_t ranks) {
+   return ds41_v41_router_bf16_route_ex(w, x, logits, bias, ids, weights,
+                                        n_experts, dim, k, route_scale, n,
+-                                       stream, 0.0f, 0u);
++                                       stream, 0.0f, 0u, ranked, ranks);
+ }
+diff --git c/src/models/deepseek41flash/runtime/expert_store.cpp i/src/models/deepseek41flash/runtime/expert_store.cpp
+index fa693fc..8a4b3bf 100644
+--- c/src/models/deepseek41flash/runtime/expert_store.cpp
++++ i/src/models/deepseek41flash/runtime/expert_store.cpp
+@@ -251,12 +251,13 @@ bool ds41_expert_store_prepare(
+     ds41_expert_store* store, uint32_t layer, const int32_t* routes,
+     uint32_t n_tokens, const void** gate, const void** up, const void** down,
+     bool (*overlap)(void*, const ds41_expert_overlap*), void* overlap_context,
+-    hipEvent_t routes_ready) {
++    hipEvent_t routes_ready, uint32_t route_width) {
+   if (!store || !gate || !up || !down)
+     return false;
+   const void* tables[3] = {};
+   if (!store->store->Prepare(layer, routes, n_tokens, tables, overlap,
+-                             overlap_context, routes_ready))
++                             overlap_context, routes_ready, nullptr,
++                             route_width))
+     return false;
+   *gate = tables[0];
+   *up = tables[1];
+diff --git c/src/models/deepseek41flash/runtime/expert_store.h i/src/models/deepseek41flash/runtime/expert_store.h
+index 9f11969..a78a96c 100644
+--- c/src/models/deepseek41flash/runtime/expert_store.h
++++ i/src/models/deepseek41flash/runtime/expert_store.h
+@@ -51,17 +51,21 @@ gufo::expert_stream::Store* ds41_expert_store_handle(ds41_expert_store* store);
+  * (gufo prompt, gufo bench, probes), right after load. */
+ bool ds41_expert_store_fit_available(ds41_expert_store* store);
+ 
+-/* Routes are device [n_tokens][6]. The returned gate, up and down tables map
+- * each expert index to its device weights and stay valid until the next call.
+- * Engine evaluations are serialized, including joint verification. With
+- * routes_ready, an event recorded on the null stream once the routes are
+- * written, the routes are read without waiting for work queued after it;
+- * that work must not touch the expert stage, slots or tables. */
++/* Routes are device [n_tokens][route_width] (0: 6): each row's 6 routed
++ * experts, then any further router ranks, best first (-1 none), which only
++ * refresh their eviction ages (Store::Prepare). The returned gate, up and
++ * down tables map each expert index to its device weights and stay valid
++ * until the next call. Engine evaluations are serialized, including joint
++ * verification. With routes_ready, an event recorded on the null stream once
++ * the routes are written, the routes are read without waiting for work
++ * queued after it; that work must not touch the expert stage, slots or
++ * tables. */
+ bool ds41_expert_store_prepare(
+     ds41_expert_store* store, uint32_t layer, const int32_t* routes,
+     uint32_t n_tokens, const void** gate, const void** up, const void** down,
+     bool (*overlap)(void*, const ds41_expert_overlap*) = nullptr,
+-    void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr);
++    void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr,
++    uint32_t route_width = 0);
+ 
+ /* Sub-expert streaming, valid inside a prepare overlap callback: true when
+  * the active demand phase has completed the pieces in `mask` (bit p = layout
+diff --git c/src/models/deepseek41flash/runtime/tokenizer.cpp i/src/models/deepseek41flash/runtime/tokenizer.cpp
+index fa3cfa6..2b9d0b9 100644
+--- c/src/models/deepseek41flash/runtime/tokenizer.cpp
++++ i/src/models/deepseek41flash/runtime/tokenizer.cpp
+@@ -10,6 +10,8 @@
+ #include <unordered_map>
+ #include <vector>
+ 
++#include <unicode/uchar.h>
++
+ #include "native_internal.h"
+ 
+ using token_vec = ds41_tokens;
+@@ -347,206 +349,206 @@ static void bpe_emit_piece(const ds41_vocab *vocab,
+     free(encoded);
+ }
+ 
+-static uint64_t next_utf8_char(const char *s, uint64_t len, uint64_t pos) {
+-    int n = utf8_len_from_first_byte((uint8_t)s[pos]);
+-    if (pos + (uint64_t)n > len) n = 1;
+-    return pos + (uint64_t)n;
+-}
+-
+-static bool ascii_alpha(uint8_t c) {
+-    return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+-}
+-
+-static bool ascii_digit(uint8_t c) {
+-    return c >= '0' && c <= '9';
+-}
+-
+-static bool ascii_space(uint8_t c) {
+-    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+-           c == '\v' || c == '\f';
+-}
+-
+-static bool ascii_newline(uint8_t c) {
+-    return c == '\n' || c == '\r';
+-}
+-
+-static bool joyai_ascii_punct_symbol(uint8_t c) {
+-    return (c >= '!' && c <= '/') ||
+-           (c >= ':' && c <= '@') ||
+-           (c >= '[' && c <= '`') ||
+-           (c >= '{' && c <= '~');
+-}
+-
+-static bool utf8_is_cjk_hira_kata(uint32_t cp) {
+-    return (cp >= 0x4e00 && cp <= 0x9fa5) ||
+-           (cp >= 0x3040 && cp <= 0x309f) ||
+-           (cp >= 0x30a0 && cp <= 0x30ff);
+-}
+-
+-static uint32_t utf8_peek_one(const char *s, uint64_t len, uint64_t pos, uint64_t *next) {
+-    const uint8_t c0 = (uint8_t)s[pos];
+-    int n = utf8_len_from_first_byte(c0);
+-    if (pos + (uint64_t)n > len) n = 1;
+-    *next = pos + (uint64_t)n;
+-
+-    if (n == 1) return c0;
+-    if (n == 2) {
+-        return ((uint32_t)(c0 & 0x1f) << 6) |
+-               ((uint32_t)((uint8_t)s[pos + 1] & 0x3f));
+-    }
+-    if (n == 3) {
+-        return ((uint32_t)(c0 & 0x0f) << 12) |
+-               ((uint32_t)((uint8_t)s[pos + 1] & 0x3f) << 6) |
+-               ((uint32_t)((uint8_t)s[pos + 2] & 0x3f));
+-    }
+-    return ((uint32_t)(c0 & 0x07) << 18) |
+-           ((uint32_t)((uint8_t)s[pos + 1] & 0x3f) << 12) |
+-           ((uint32_t)((uint8_t)s[pos + 2] & 0x3f) << 6) |
+-           ((uint32_t)((uint8_t)s[pos + 3] & 0x3f));
+-}
+-
+-static bool joyai_letter_like_at(const char *s, uint64_t len, uint64_t pos) {
+-    (void)len;
+-    uint8_t c = (uint8_t)s[pos];
+-    if (c < 128) return ascii_alpha(c);
+-
+-    /*
+-     * The JoyAI tokenizer maps Unicode letters into a collapsed regex alphabet before
+-     * applying the JoyAI pre-tokenizer.  The prompts we care about are mostly
+-     * ASCII, but treating non-ASCII non-control bytes as letters preserves the
+-     * useful behavior for ordinary UTF-8 text such as Italian accents.  CJK and
+-     * kana are isolated by the JoyAI pre-tokenizer before the generic letter
+-     * rule, below.
+-     */
+-    return true;
+-}
+-
+-static uint64_t joyai_consume_letters(const char *s, uint64_t len, uint64_t pos) {
+-    while (pos < len && joyai_letter_like_at(s, len, pos)) {
+-        pos = next_utf8_char(s, len, pos);
+-    }
+-    return pos;
+-}
+-
+-static bool joyai_cjk_at(const char *s, uint64_t len, uint64_t pos) {
+-    if ((uint8_t)s[pos] < 128) return false;
+-    uint64_t next = pos;
+-    uint32_t cp = utf8_peek_one(s, len, pos, &next);
+-    return utf8_is_cjk_hira_kata(cp);
+-}
+-
+ /*
+- * DeepSeek V4 Flash declares tokenizer.ggml.pre = "joyai-llm".  The split
+- * below mirrors the JoyAI BPE pre-tokenizer for the cases this model
+- * uses in normal text and source-code prompts:
++ * DeepSeek's pre-tokenizer (tokenizer.json): a Sequence of three Split
++ * pre-tokenizers with "Isolated" behavior, each applied to every piece the
++ * previous one produced, then ByteLevel without its own regex:
+  *
+- *   \p{N}{1,3}
+- *   [CJK/Hiragana/Katakana]+
+- *   [P/S][A-Za-z]+
+- *   [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
+- *    ?[\p{P}\p{S}]+[\r\n]*
+- *   \s*[\r\n]+
+- *   \s+(?!\S)
+- *   \s+
++ *   1. \p{N}{1,3}
++ *   2. [一-龥぀-ゟ゠-ヿ]+
++ *   3. [!"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+
++ *      | [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+
++ *      |  ?[\p{P}\p{S}]+[\r\n]*
++ *      | \s*[\r\n]+
++ *      | \s+(?!\S)
++ *      | \s+
+  *
+- * The punctuation rule intentionally keeps trailing newlines in the same BPE
+- * word (for example ">;\n").  Splitting those newlines separately changes the
+- * token stream for code prompts and produces wrong long-context logits.
++ * A Split keeps the text between matches as pieces too. The alternatives are
++ * tried in order (Oniguruma takes the first that matches), \s is the
++ * White_Space property, and the classes are Unicode general categories. The
++ * split shape matters: different pieces lead to different BPE merges even
++ * when the final text bytes are identical, e.g. " 🦉\n\n" (a symbol run keeps
++ * its newlines) or ">;\n" in code.
+  */
+-/* JoyAI/DeepSeek pre-tokenization.  The split shape matters: different pieces
+- * lead to different BPE merges even when the final text bytes are identical. */
+-/* The end of the piece starting at `pos`. */
+-static uint64_t piece_end(const char *text, uint64_t len, uint64_t pos) {
+-    const uint64_t start = pos;
+-    uint8_t c = (uint8_t)text[pos];
++enum : uint8_t {
++    kCharLetter = 1 << 0,
++    kCharMark = 1 << 1,
++    kCharNumber = 1 << 2,
++    kCharPunctSymbol = 1 << 3,
++    kCharSpace = 1 << 4,
++    kCharNewline = 1 << 5, /* \r or \n */
++    kCharCjk = 1 << 6,     /* the second split's ranges */
++    kCharAsciiPunct = 1 << 7,
++};
+ 
+-    if (ascii_digit(c)) {
+-        int ndigits = 0;
+-        while (pos < len && ascii_digit((uint8_t)text[pos]) && ndigits < 3) {
+-            pos++;
+-            ndigits++;
+-        }
+-    } else if (joyai_cjk_at(text, len, pos)) {
+-        do {
+-            pos = next_utf8_char(text, len, pos);
+-        } while (pos < len && joyai_cjk_at(text, len, pos));
+-    } else if (joyai_ascii_punct_symbol(c) &&
+-               pos + 1 < len &&
+-               ascii_alpha((uint8_t)text[pos + 1])) {
+-        pos++;
+-        while (pos < len && ascii_alpha((uint8_t)text[pos])) pos++;
+-    } else if (joyai_letter_like_at(text, len, pos)) {
+-        pos = joyai_consume_letters(text, len, pos);
+-    } else if (!ascii_newline(c) &&
+-               !joyai_ascii_punct_symbol(c) &&
+-               pos + 1 < len &&
+-               joyai_letter_like_at(text, len, pos + 1)) {
+-        pos++;
+-        pos = joyai_consume_letters(text, len, pos);
+-    } else if (c == ' ' &&
+-               pos + 1 < len &&
+-               joyai_ascii_punct_symbol((uint8_t)text[pos + 1])) {
+-        pos++;
+-        while (pos < len && joyai_ascii_punct_symbol((uint8_t)text[pos])) pos++;
+-        while (pos < len && ascii_newline((uint8_t)text[pos])) pos++;
+-    } else if (joyai_ascii_punct_symbol(c)) {
+-        while (pos < len && joyai_ascii_punct_symbol((uint8_t)text[pos])) pos++;
+-        while (pos < len && ascii_newline((uint8_t)text[pos])) pos++;
+-    } else if (ascii_space(c)) {
+-        uint64_t p = pos;
+-        uint64_t last_newline_end = 0;
+-        while (p < len && ascii_space((uint8_t)text[p])) {
+-            uint8_t sc = (uint8_t)text[p++];
+-            if (ascii_newline(sc)) last_newline_end = p;
+-        }
+-        if (last_newline_end) {
+-            pos = last_newline_end;
+-        } else if (p < len && p > pos + 1 &&
+-                   (joyai_letter_like_at(text, len, p) ||
+-                    joyai_ascii_punct_symbol((uint8_t)text[p]))) {
+-            /*
+-             * JoyAI lets a single leading space join the following word or
+-             * punctuation run.  For "    int", the pre-tokenizer therefore emits
+-             * "   " then " int", not "    " then "int".
+-             */
+-            pos = p - 1;
+-        } else {
+-            pos = p;
+-        }
+-    } else {
+-        pos = next_utf8_char(text, len, pos);
++struct text_char {
++    uint32_t offset; /* byte offset into the text */
++    uint8_t cls;
++    bool ascii_letter;
++    bool ascii_space; /* U+0020, the optional prefix of a punctuation run */
++};
++
++/* One UTF-8 character at `pos`, or one byte of no class when the bytes are
++ * not valid UTF-8 (request text is; a rendered prompt keeps that). */
++static uint32_t decode_char(const char *s, uint64_t len, uint64_t pos, UChar32 *cp) {
++    const uint8_t c = (uint8_t)s[pos];
++    const int n = utf8_len_from_first_byte(c);
++    *cp = -1;
++    if (n == 1) {
++        if (c < 0x80) *cp = c;
++        return 1;
+     }
+-    if (pos == start) pos = next_utf8_char(text, len, pos);
+-    return pos;
++    if (pos + (uint64_t)n > len) return 1;
++    UChar32 value = c & (0x7f >> n);
++    for (int i = 1; i < n; i++) {
++        const uint8_t b = (uint8_t)s[pos + i];
++        if ((b & 0xc0) != 0x80) return 1;
++        value = (value << 6) | (b & 0x3f);
++    }
++    static const UChar32 kMin[] = {0, 0, 0x80, 0x800, 0x10000};
++    if (value < kMin[n] || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff))
++        return 1;
++    *cp = value;
++    return (uint32_t)n;
++}
++
++static uint8_t char_class(UChar32 cp) {
++    if (cp < 0) return 0;
++    if (cp < 0x80) {
++        if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return kCharLetter;
++        if (cp >= '0' && cp <= '9') return kCharNumber;
++        if (cp == '\r' || cp == '\n') return kCharSpace | kCharNewline;
++        if (cp == ' ' || (cp >= '\t' && cp <= '\f')) return kCharSpace;
++        if (cp > ' ' && cp < 0x7f) return kCharPunctSymbol | kCharAsciiPunct;
++        return 0;
++    }
++    const uint32_t gc = U_GET_GC_MASK(cp);
++    uint8_t cls = 0;
++    if (gc & U_GC_L_MASK) cls |= kCharLetter;
++    if (gc & U_GC_M_MASK) cls |= kCharMark;
++    if (gc & U_GC_N_MASK) cls |= kCharNumber;
++    if (gc & (U_GC_P_MASK | U_GC_S_MASK)) cls |= kCharPunctSymbol;
++    if (u_isUWhiteSpace(cp)) cls |= kCharSpace;
++    if ((cp >= 0x4e00 && cp <= 0x9fa5) || (cp >= 0x3040 && cp <= 0x30ff))
++        cls |= kCharCjk;
++    return cls;
++}
++
++/* The text's characters, then an end marker at offset `len`. */
++static std::vector<text_char> decode_text(const char *text, uint64_t len) {
++    if (len > UINT32_MAX) tokenizer_die("request text is too long to tokenize");
++    std::vector<text_char> chars;
++    chars.reserve((size_t)len + 1);
++    for (uint64_t pos = 0; pos < len;) {
++        UChar32 cp;
++        const uint32_t n = decode_char(text, len, pos, &cp);
++        chars.push_back({(uint32_t)pos, char_class(cp),
++                         (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z'),
++                         cp == ' '});
++        pos += n;
++    }
++    chars.push_back({(uint32_t)len, 0, false, false});
++    return chars;
++}
++
++/* The end of the third split's match at chars[i] within [i, end), or i
++ * without one. */
++static size_t main_match_end(const std::vector<text_char> &c, size_t i, size_t end) {
++    const auto has = [&](size_t k, uint8_t cls) { return k < end && (c[k].cls & cls); };
++    const auto run = [&](size_t k, uint8_t cls) {
++        while (has(k, cls)) k++;
++        return k;
++    };
++    /* [ASCII punctuation][A-Za-z]+ */
++    if (has(i, kCharAsciiPunct) && i + 1 < end && c[i + 1].ascii_letter) {
++        size_t k = i + 1;
++        while (k < end && c[k].ascii_letter) k++;
++        return k;
++    }
++    /* [^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+ */
++    if (!has(i, kCharNewline | kCharLetter | kCharPunctSymbol) &&
++        has(i + 1, kCharLetter | kCharMark))
++        return run(i + 1, kCharLetter | kCharMark);
++    if (has(i, kCharLetter | kCharMark)) return run(i, kCharLetter | kCharMark);
++    /*  ?[\p{P}\p{S}]+[\r\n]* */
++    const size_t symbols = c[i].ascii_space && has(i + 1, kCharPunctSymbol) ? i + 1 : i;
++    if (has(symbols, kCharPunctSymbol))
++        return run(run(symbols, kCharPunctSymbol), kCharNewline);
++    if (!has(i, kCharSpace)) return i;
++    const size_t spaces = run(i, kCharSpace);
++    /* \s*[\r\n]+ ends after the run's last newline. */
++    for (size_t k = spaces; k > i; k--)
++        if (c[k - 1].cls & kCharNewline) return k;
++    /* \s+(?!\S), then \s+ */
++    if (spaces == end || spaces - i == 1) return spaces;
++    return spaces - 1;
++}
++
++/* Emits the pieces of chars [begin, end) for split `stage` (0-2) and the
++ * splits after it, as byte ranges. */
++template <typename Emit>
++static void split_pieces(const std::vector<text_char> &c, size_t begin, size_t end,
++                         int stage, Emit &emit) {
++    const auto piece = [&](size_t from, size_t to) {
++        if (from == to) return;
++        if (stage == 2)
++            emit((uint64_t)c[from].offset, (uint64_t)c[to].offset);
++        else
++            split_pieces(c, from, to, stage + 1, emit);
++    };
++    size_t gap = begin;
++    for (size_t i = begin; i < end;) {
++        size_t next = i;
++        if (stage == 0) {
++            while (next < end && next - i < 3 && (c[next].cls & kCharNumber)) next++;
++        } else if (stage == 1) {
++            while (next < end && (c[next].cls & kCharCjk)) next++;
++        } else {
++            next = main_match_end(c, i, end);
++        }
++        if (next == i) {
++            i++;
++            continue;
++        }
++        piece(gap, i);
++        piece(i, next);
++        i = gap = next;
++    }
++    piece(gap, end);
++}
++
++/* Calls emit(begin, end) with each piece's byte range, in order. */
++template <typename Emit>
++static void pre_tokenize(const char *text, uint64_t len, Emit &&emit) {
++    if (len == 0) return;
++    const std::vector<text_char> chars = decode_text(text, len);
++    split_pieces(chars, 0, chars.size() - 1, 0, emit);
+ }
+ 
+ /* `text` is `len` bytes, NUL included: request text may carry U+0000. */
+ static void bpe_tokenize_text(const ds41_vocab *vocab, const char *text,
+                               uint64_t len, token_vec *out) {
+-    uint64_t pos = 0;
+     // Borrow keys only for this immutable text span. Token IDs depend on the
+     // vocabulary, so the memo never outlives the call or crosses model reloads.
+     std::unordered_map<std::string_view, std::vector<int>> pieces;
+     constexpr size_t kMemoPieces = 512;
+     if (len >= 1024) pieces.reserve(kMemoPieces);
+ 
+-    while (pos < len) {
+-        const uint64_t start = pos;
+-        pos = piece_end(text, len, pos);
+-        const std::string_view piece(text + start, pos - start);
++    pre_tokenize(text, len, [&](uint64_t start, uint64_t end) {
++        const std::string_view piece(text + start, end - start);
+         const bool memoize = len >= 1024 && piece.size() > 1 && piece.size() <= 64;
+         if (memoize) {
+             const auto found = pieces.find(piece);
+             if (found != pieces.end()) {
+                 for (int token : found->second) token_vec_push(out, token);
+-                continue;
++                return;
+             }
+         }
+         const int first = out->len;
+         bpe_emit_piece(vocab, ds41_string_view{piece.data(), piece.size()}, out);
+         if (memoize && pieces.size() < kMemoPieces && out->len > first)
+             pieces.emplace(piece, std::vector<int>(out->v + first, out->v + out->len));
+-    }
++    });
+ }
+ 
+ static int vocab_lookup(const ds41_vocab *vocab, const char *text) {
+@@ -635,11 +637,8 @@ void ds41_vocab_tokenize(const ds41_vocab *vocab,
+ }
+ 
+ size_t ds41_last_piece_start(const char *text, size_t len) {
+-    uint64_t pos = 0, start = 0;
+-    while (pos < len) {
+-        start = pos;
+-        pos = piece_end(text, len, pos);
+-    }
++    uint64_t start = 0;
++    pre_tokenize(text, len, [&](uint64_t begin, uint64_t) { start = begin; });
+     return (size_t)start;
+ }
+ 
+diff --git c/src/models/deepseek41flash/runtime/v41_decode.cpp i/src/models/deepseek41flash/runtime/v41_decode.cpp
+index 7994ceb..45abd0d 100644
+--- c/src/models/deepseek41flash/runtime/v41_decode.cpp
++++ i/src/models/deepseek41flash/runtime/v41_decode.cpp
+@@ -20,6 +20,7 @@
+ #include <fstream>
+ #include <future>
+ #include <gufo/ext/experimental/device_lora.hpp>
++#include <gufo/ext/platform/fs.hpp>
+ #include <memory>
+ #include <mutex>
+ #include <optional>
+@@ -115,6 +116,11 @@ constexpr uint32_t kPrefillPredictTokens = 1024;
+  * 1/kPredictMissShare of its route rows. */
+ constexpr uint32_t kPredictMissShare = 64;
+ constexpr uint32_t kTraceK = 12;
++/* Decode-sized passes (at most the store's Policy::recent_rows, 16) hand the
++ * expert store each row's 6 routed experts and the router's next 6 ranks
++ * (route_width 12): the next ranks only refresh their eviction ages. */
++constexpr uint32_t kRankedRows = 16;
++constexpr uint32_t kRankedWidth = 2 * DS41_N_EXPERT_USED;
+ /* Trace mode records router predictions up to kTraceLeads layers ahead for
+  * batches of up to kTraceRows rows (decode, verification, short turns and
+  * the prompt's decoder replay), and for the replayed rows of a prompt's last
+@@ -449,6 +455,7 @@ public:
+     j.rows = rows;
+     j.out = out;
+     j.count = count;
++    j.chunk = Chunk(count);
+     j.in_flight = 0;
+     j.next.store(0, std::memory_order_relaxed);
+     j.ok.store(true, std::memory_order_relaxed);
+@@ -541,6 +548,7 @@ private:
+     const int64_t* rows = nullptr;
+     HostRows out;
+     uint64_t count = 0;
++    uint64_t chunk = kEngramRowsPerThread;
+     uint32_t in_flight = 0;
+     std::atomic<uint64_t> next{0};
+     std::atomic<bool> ok{true};
+@@ -554,9 +562,17 @@ private:
+       workers_.emplace_back([this] { WorkerLoop(); });
+   }
+ 
++  /* Rows a worker claims at a time. A decode step's 24 rows each take their
++   * own worker: a row the page cache lacks is one drive read, and four of
++   * them in a row on one worker outlasted the layer they hide behind. */
++  static uint64_t Chunk(uint64_t count) {
++    return std::clamp<uint64_t>(count / kMaxWorkers, 1, kEngramRowsPerThread);
++  }
++
+   void WakeForLocked(uint64_t count) {
+-    const uint32_t want = (uint32_t)std::min<uint64_t>(
+-        kMaxWorkers, (count + kEngramRowsPerThread - 1) / kEngramRowsPerThread);
++    const uint64_t chunk = Chunk(count);
++    const uint32_t want =
++        (uint32_t)std::min<uint64_t>(kMaxWorkers, (count + chunk - 1) / chunk);
+     if (want >= kMaxWorkers) {
+       work_cv_.notify_all();
+     } else {
+@@ -602,16 +618,17 @@ private:
+       const int64_t* rows = job->rows;
+       const HostRows out = job->out;
+       const uint64_t count = job->count;
++      const uint64_t chunk = job->chunk;
+       lock.unlock();
+ 
+       if (raw.size() < row_bytes)
+         raw.resize(row_bytes);
+       for (;;) {
+-        const uint64_t i0 = job->next.fetch_add(kEngramRowsPerThread,
+-                                                std::memory_order_relaxed);
++        const uint64_t i0 =
++            job->next.fetch_add(chunk, std::memory_order_relaxed);
+         if (i0 >= count)
+           break;
+-        const uint64_t end = std::min(i0 + kEngramRowsPerThread, count);
++        const uint64_t end = std::min(i0 + chunk, count);
+         for (uint64_t i = i0; i < end; ++i) {
+           if (!job->ok.load(std::memory_order_relaxed))
+             break;
+@@ -969,8 +986,9 @@ struct ds41_decoder : Activations {
+    * evaluated one layer early on this layer's FFN input, and the store's
+    * thread submits a background read when each prediction's ids land. The
+    * per-layer pinned rows and events keep concurrent predictions valid. */
+-  int32_t* pred_ids = nullptr;  // device [capacity][DS41_N_EXPERT_USED]
+-  float* pred_w = nullptr;      // device [capacity][DS41_N_EXPERT_USED]
++  int32_t* pred_ids = nullptr;       // device [capacity][DS41_N_EXPERT_USED]
++  float* pred_w = nullptr;           // device [capacity][DS41_N_EXPERT_USED]
++  int32_t* ranked_routes = nullptr;  // device [kRankedRows][kRankedWidth]
+   int32_t* pred_pinned =
+       nullptr;  // pinned [DS41_N_LAYER][capacity][DS41_N_EXPERT_USED]
+   hipEvent_t pred_events[DS41_N_LAYER] = {};
+@@ -1112,6 +1130,28 @@ const uint8_t* host(const ds41_decoder* d, const ds41_tensor* t) {
+   return ds41_model_bytes(model(d), t->abs_offset);
+ }
+ 
++/* Asks the OS for the embedding rows of `tokens` that left the page cache
++ * (the table stays in the mapped file): each row then arrives as one read,
++ * all of them in flight together, where faulting the rows in costs a read
++ * per page, one after the other, with the GPU idle (one token: 325 us on
++ * average). */
++void embd_will_need(const ds41_decoder* d, const ds41_tensor* embd,
++                    const int* tokens, uint32_t n) {
++  if (!gufo::platform::kAdviseReachesOs)
++    return;
++  const ds41_model* m = model(d);
++  uint32_t shard = 0;
++  while (shard + 1 < m->n_shards &&
++         embd->abs_offset >= m->shard_offset[shard + 1])
++    shard++;
++  const uint64_t row_bytes = embd->bytes / DS41_N_VOCAB;
++  const uint64_t base = embd->abs_offset - m->shard_offset[shard];
++  for (uint32_t t = 0; t < n; t++)
++    gufo::platform::Advise(m->shard_fd[shard],
++                           gufo::platform::AdviseHint::kWillNeed,
++                           base + (uint64_t)tokens[t] * row_bytes, row_bytes);
++}
++
+ bool grouped_vec_type(uint32_t type) {
+   switch (type) {
+     case DS41_TENSOR_Q8_0:
+@@ -2032,11 +2072,23 @@ bool attention(ds41_decoder* d, uint32_t il, uint32_t n, const Joint* joint) {
+     return false;
+   /* Small batches take all groups in one matvec launch. */
+   if (n <= d->decode_rows && gemv_type(wo_a->type)) {
++    const int slices_a =
++        gemv_slices(wo_a->type, DS41_N_OUT_GROUP * DS41_N_LORA_O, kGroupDim);
++    /* One token's o_a and o_b of one type share a launch. */
++    const void* wo_b_dev = dev(d, wo_b);
++    if (n == 1 && !tp && wo_b_dev && wo_b->type == wo_a->type &&
++        wo_b->dim[0] == oa_rows) {
++      const uint32_t b_rows = (uint32_t)(wo_b->elements / wo_b->dim[0]);
++      const int rc = ds41_v41_gemv_chain(
++          (int)wo_a->type, wo_a_dev, nullptr, 0.0f, d->o, oa, oa_rows,
++          kGroupDim, DS41_N_LORA_O, slices_a, wo_b_dev, d->attn_out, b_rows,
++          gemv_slices(wo_b->type, (uint32_t)ds41_tensor_full_rows(wo_b),
++                      oa_rows));
++      if (rc >= 0)
++        return rc == 0;
++    }
+     if (ds41_v41_gemv((int)wo_a->type, wo_a_dev, d->o, oa, oa_rows, kGroupDim,
+-                      DS41_N_LORA_O,
+-                      gemv_slices(wo_a->type, DS41_N_OUT_GROUP * DS41_N_LORA_O,
+-                                  kGroupDim),
+-                      n, qd, oa_rows))
++                      DS41_N_LORA_O, slices_a, n, qd, oa_rows))
+       return false;
+     return gather_oa(false) && output_b(false);
+   }
+@@ -2189,6 +2241,22 @@ bool shared_moe(ds41_decoder* d, const ds41_layer_weights* l, uint32_t n,
+       return false;
+   } else if (n <= d->decode_rows && sg->type == su->type &&
+              sg->elements == su->elements && gemv_type(sg->type)) {
++    /* One token's gate/up and down projection of one type share a launch. */
++    const ds41_tensor* down = l->ffn_down_shexp;
++    if (n == 1 && !tp && !act_only && down->type == sg->type &&
++        down->dim[0] == m && dev(d, down)) {
++      const uint32_t down_rows = (uint32_t)(down->elements / m);
++      const int rc = ds41_v41_gemv_chain(
++          (int)sg->type, dev(d, sg), dev(d, su), kSwigluLimit, d->xn, sm, m, k,
++          0, gemv_slices(sg->type, (uint32_t)ds41_tensor_full_rows(sg), k),
++          dev(d, down), d->sd, down_rows,
++          gemv_slices(down->type, (uint32_t)ds41_tensor_full_rows(down), m));
++      if (rc > 0)
++        return false;
++      if (rc == 0)
++        return lora_add(d, (uint32_t)(l - d->engine->weights->layer),
++                        DS41_LORA_FFN_DOWN_SHEXP, d->sm, false, d->sd, 1);
++    }
+     if (ds41_v41_gemv_swiglu(
+             (int)sg->type, dev(d, sg), dev(d, su), d->xn, sm, m, k,
+             kSwigluLimit,
+@@ -2251,7 +2319,7 @@ bool trace_predict(ds41_decoder* d, uint32_t il, uint32_t n,
+     if (!router_logits(d, tl, n, x) ||
+         ds41_v41_route(d->router, f32(d, nl->ffn_exp_probs_b), dev_ids,
+                        d->trace_w + (lead - 1) * span, n_expert(d), kTraceK,
+-                       DS41_EXPERT_WEIGHT_SCALE, n) ||
++                       DS41_EXPERT_WEIGHT_SCALE, n, nullptr, 0) ||
+         hipMemcpyAsync(host, dev_ids, (size_t)n * kTraceK * sizeof(int32_t),
+                        hipMemcpyDeviceToHost, nullptr) != hipSuccess)
+       return false;
+@@ -2276,12 +2344,12 @@ void predict_layer(ds41_decoder* d, uint32_t target, uint32_t n) {
+                 d->xn, d->router, f32(d, nl->ffn_exp_probs_b), d->pred_ids,
+                 d->pred_w, n_expert(d), DS41_N_EMBD, used,
+                 DS41_EXPERT_WEIGHT_SCALE, n, nullptr, prune.topp,
+-                prune.min_k) == 0
++                prune.min_k, nullptr, 0) == 0
+           : (router_logits(d, target, n) &&
+              ds41_v41_route_ex(d->router, f32(d, nl->ffn_exp_probs_b),
+                                d->pred_ids, d->pred_w, n_expert(d), used,
+                                DS41_EXPERT_WEIGHT_SCALE, n, prune.topp,
+-                               prune.min_k) == 0);
++                               prune.min_k, nullptr, 0) == 0);
+   if (!routed ||
+       hipMemcpyAsync(ids, d->pred_ids, (size_t)n * used * sizeof(int32_t),
+                      hipMemcpyDeviceToHost, nullptr) != hipSuccess ||
+@@ -2382,6 +2450,18 @@ bool moe(ds41_decoder* d, uint32_t il, uint32_t n,
+                            !d->tracing &&
+                            !(il + 1 == DS41_N_LAYER && d->last_ffn_rows < n);
+   const RoutePruneSettings& route_prune = backbone_route_prune();
++  /* Ranked rows for the store, written beside the routes by the same kernel
++   * (routes and weights unchanged); not when image rows reroute or the last
++   * layer drops rows after routing, which the ranked rows would not see.
++   * When backbone top-p pruning is active, the store must read d->route_ids
++   * so dropped slots stay dropped; skip ranked rows in that mode. */
++  int32_t* const ranked =
++      d->engine->expert_store && d->ranked_routes && n <= kRankedRows &&
++              route_prune.topp <= 0.0f && d->image_runs.empty() &&
++              !(il + 1 == DS41_N_LAYER && d->last_ffn_rows < n)
++          ? d->ranked_routes
++          : nullptr;
++  const uint32_t ranks = ranked ? kRankedWidth : 0;
+   if (fused_router) {
+     hipStream_t stream = side_router ? d->router_stream : nullptr;
+     hipEvent_t start = input_ready ? input_ready : d->router_start;
+@@ -2393,7 +2473,7 @@ bool moe(ds41_decoder* d, uint32_t il, uint32_t n,
+             w->router_bf16 + (uint64_t)il * n_expert(d) * DS41_N_EMBD, d->xn,
+             d->router, f32(d, l->ffn_exp_probs_b), d->route_ids, d->route_w,
+             n_expert(d), DS41_N_EMBD, used, DS41_EXPERT_WEIGHT_SCALE, n,
+-            stream, route_prune.topp, route_prune.min_k) ||
++            stream, route_prune.topp, route_prune.min_k, ranked, ranks) ||
+         (side_router && hipEventRecord(d->routes_ready, stream) != hipSuccess))
+       return false;
+   } else {
+@@ -2401,7 +2481,7 @@ bool moe(ds41_decoder* d, uint32_t il, uint32_t n,
+         ds41_v41_route_ex(d->router, f32(d, l->ffn_exp_probs_b), d->route_ids,
+                           d->route_w, n_expert(d), used,
+                           DS41_EXPERT_WEIGHT_SCALE, n, route_prune.topp,
+-                          route_prune.min_k))
++                          route_prune.min_k, ranked, ranks))
+       return false;
+   }
+   /* Image positions select with the image bias (the gate's bias_vl). */
+@@ -2415,7 +2495,8 @@ bool moe(ds41_decoder* d, uint32_t il, uint32_t n,
+                           d->engine->image_bias + (uint64_t)il * n_expert(d),
+                           d->route_ids + r * used, d->route_w + r * used,
+                           n_expert(d), used, DS41_EXPERT_WEIGHT_SCALE,
+-                          hi - lo, route_prune.topp, route_prune.min_k))
++                          hi - lo, route_prune.topp, route_prune.min_k,
++                          nullptr, 0))
+       return false;
+   }
+   /* Rows whose last-layer output nothing reads skip their routed experts:
+@@ -2887,9 +2968,9 @@ bool moe(ds41_decoder* d, uint32_t il, uint32_t n,
+       work.shared_done = true;
+     }
+     if (!ds41_expert_store_prepare(
+-            d->engine->expert_store, il, d->route_ids, n, &gate, &up, &down,
+-            streamed_overlap, &work,
+-            work.shared_done ? d->routes_ready : nullptr))
++            d->engine->expert_store, il, ranked ? ranked : d->route_ids, n,
++            &gate, &up, &down, streamed_overlap, &work,
++            work.shared_done ? d->routes_ready : nullptr, ranks))
+       return false;
+     for (uint32_t lead = 1; d->tracing && lead <= kTraceLeads; ++lead) {
+       uint32_t& rows_pred = d->trace_rows[il][lead - 1];
+@@ -3790,6 +3871,9 @@ ds41_decoder* ds41_decoder_create(ds41_engine* engine, uint32_t context) {
+            hipSuccess;
+     // Without its buffers the decoder runs without route prediction.
+     d->pred_ok = ok;
++    // Without it, the store sees the routed experts alone (route_width 0).
++    d->ranked_routes =
++        alloc<int32_t>(d->allocations, (uint64_t)kRankedRows * kRankedWidth);
+     if (hipEventCreateWithFlags(&d->routes_ready, hipEventDisableTiming) !=
+         hipSuccess)
+       d->routes_ready = nullptr;
+@@ -4388,6 +4472,7 @@ int eval_rows(ds41_decoder* d, const int* tokens, uint32_t n,
+                             embd_rows + t * kDim, kDim);
+     return rows_ok;
+   };
++  embd_will_need(d, embd, tokens, n);
+   constexpr uint32_t kDequantThreads = 4, kDequantMinRows = 256;
+   const uint32_t parts = n >= kDequantMinRows ? kDequantThreads : 1,
+                  step = (n + parts - 1) / parts;
+diff --git c/src/models/deepseek41flash/runtime/v41_dspark.cpp i/src/models/deepseek41flash/runtime/v41_dspark.cpp
+index 1b7791e..229b86f 100644
+--- c/src/models/deepseek41flash/runtime/v41_dspark.cpp
++++ i/src/models/deepseek41flash/runtime/v41_dspark.cpp
+@@ -488,7 +488,7 @@ bool moe(const ds41_dspark_stage& st, ds41_dspark_scratch& s, uint32_t n) {
+   if (!lin_rows(st.gate_inp, s.xn, s.router, n) ||
+       ds41_v41_route_ex(s.router, f32(st.probs_b), s.route_ids, s.route_w,
+                         DS41_DSPARK_EXPERTS, kRouted, DS41_EXPERT_WEIGHT_SCALE,
+-                        n, prune.topp, prune.min_k))
++                        n, prune.topp, prune.min_k, nullptr, 0))
+     return false;
+   /* For concurrent DSpark batches wider than the 16-row GEMV plan (C4=20,
+    * C8=40), run the full routed MoE in one FP16 WMMA pass instead of 2-3
+diff --git c/src/models/deepseek41flash/tests/hc_state_pass_test.cpp i/src/models/deepseek41flash/tests/hc_state_pass_test.cpp
+index b2852a9..bb2d8e6 100644
+--- c/src/models/deepseek41flash/tests/hc_state_pass_test.cpp
++++ i/src/models/deepseek41flash/tests/hc_state_pass_test.cpp
+@@ -232,11 +232,11 @@ bool RouterFusedCase(uint32_t n, std::mt19937& rng) {
+                               kDim, m) == 0;
+   }
+   ok = ok &&
+-       ds41_v41_route(want_l, d_bias, want_i, want_w, kExperts, kTop, scale,
+-                      n) == 0 &&
++       ds41_v41_route(want_l, d_bias, want_i, want_w, kExperts, kTop, scale, n,
++                      nullptr, 0) == 0 &&
+        ds41_v41_router_bf16_route(d_w, d_x, got_l, d_bias, got_i, got_w,
+-                                  kExperts, kDim, kTop, scale, n,
+-                                  nullptr) == 0 &&
++                                  kExperts, kDim, kTop, scale, n, nullptr,
++                                  nullptr, 0) == 0 &&
+        hipDeviceSynchronize() == hipSuccess;
+   std::vector<int32_t> wi((std::size_t)n * kTop), gi((std::size_t)n * kTop);
+   (void)hipMemcpy(wi.data(), want_i, wi.size() * sizeof(int32_t),
+@@ -247,7 +247,7 @@ bool RouterFusedCase(uint32_t n, std::mt19937& rng) {
+              gl = Host(got_l, (std::size_t)n * kExperts);
+   const auto ww = Host(want_w, (std::size_t)n * kTop),
+              gw = Host(got_w, (std::size_t)n * kTop);
+-  const bool same =
++  bool same =
+       ok && std::memcmp(wl.data(), gl.data(), wl.size() * sizeof(float)) == 0 &&
+       wi == gi &&
+       std::memcmp(ww.data(), gw.data(), ww.size() * sizeof(float)) == 0;
+@@ -255,6 +255,60 @@ bool RouterFusedCase(uint32_t n, std::mt19937& rng) {
+               !ok    ? "launch failed"
+               : same ? "identical"
+                      : "FAIL");
++  // Ranked rows (the store's route_width): both routers again with ranks
++  // 7..12 written beside the routes. Routes and weights stay bit-identical;
++  // each row's first kTop ranks are its ids and the rest distinct experts.
++  constexpr uint32_t kRanks = 12;
++  auto* rw_w = Device(std::vector<float>((std::size_t)n * kTop));
++  auto* rg_w = Device(std::vector<float>((std::size_t)n * kTop));
++  int32_t *rw_i = nullptr, *rg_i = nullptr, *rw_r = nullptr, *rg_r = nullptr;
++  (void)hipMalloc(&rw_i, (std::size_t)n * kTop * sizeof(int32_t));
++  (void)hipMalloc(&rg_i, (std::size_t)n * kTop * sizeof(int32_t));
++  (void)hipMalloc(&rw_r, (std::size_t)n * kRanks * sizeof(int32_t));
++  (void)hipMalloc(&rg_r, (std::size_t)n * kRanks * sizeof(int32_t));
++  const bool rok = ok &&
++                   ds41_v41_route(want_l, d_bias, rw_i, rw_w, kExperts, kTop,
++                                  scale, n, rw_r, kRanks) == 0 &&
++                   ds41_v41_router_bf16_route(d_w, d_x, got_l, d_bias, rg_i,
++                                              rg_w, kExperts, kDim, kTop, scale,
++                                              n, nullptr, rg_r, kRanks) == 0 &&
++                   hipDeviceSynchronize() == hipSuccess;
++  std::vector<int32_t> ri((std::size_t)n * kTop), gri((std::size_t)n * kTop),
++      rr((std::size_t)n * kRanks), grr((std::size_t)n * kRanks);
++  (void)hipMemcpy(ri.data(), rw_i, ri.size() * sizeof(int32_t),
++                  hipMemcpyDeviceToHost);
++  (void)hipMemcpy(gri.data(), rg_i, gri.size() * sizeof(int32_t),
++                  hipMemcpyDeviceToHost);
++  (void)hipMemcpy(rr.data(), rw_r, rr.size() * sizeof(int32_t),
++                  hipMemcpyDeviceToHost);
++  (void)hipMemcpy(grr.data(), rg_r, grr.size() * sizeof(int32_t),
++                  hipMemcpyDeviceToHost);
++  const auto rww = Host(rw_w, (std::size_t)n * kTop),
++             rgw = Host(rg_w, (std::size_t)n * kTop);
++  bool ranks_ok =
++      rok && ri == wi && gri == wi && rr == grr &&
++      std::memcmp(rww.data(), ww.data(), ww.size() * sizeof(float)) == 0 &&
++      std::memcmp(rgw.data(), ww.data(), ww.size() * sizeof(float)) == 0;
++  for (uint32_t t = 0; t < n && ranks_ok; ++t) {
++    const int32_t* row = rr.data() + (std::size_t)t * kRanks;
++    for (uint32_t j = 0; j < kRanks && ranks_ok; ++j) {
++      ranks_ok = row[j] >= 0 && row[j] < (int32_t)kExperts &&
++                 (j >= kTop || row[j] == wi[(std::size_t)t * kTop + j]);
++      for (uint32_t i = 0; i < j && ranks_ok; ++i)
++        ranks_ok = row[i] != row[j];
++    }
++  }
++  std::printf("router ranked rows n=%u: %s\n", n,
++              !rok       ? "launch failed"
++              : ranks_ok ? "identical routes, ranks ok"
++                         : "FAIL");
++  (void)hipFree(rw_i);
++  (void)hipFree(rg_i);
++  (void)hipFree(rw_r);
++  (void)hipFree(rg_r);
++  (void)hipFree(rw_w);
++  (void)hipFree(rg_w);
++  same = same && ranks_ok;
+   (void)hipFree(d_w);
+   (void)hipFree(want_i);
+   (void)hipFree(got_i);
+diff --git c/src/models/deepseek41flash/tests/mmq_typed_test.cpp i/src/models/deepseek41flash/tests/mmq_typed_test.cpp
+index 7a6658a..57a83cf 100644
+--- c/src/models/deepseek41flash/tests/mmq_typed_test.cpp
++++ i/src/models/deepseek41flash/tests/mmq_typed_test.cpp
+@@ -918,6 +918,64 @@ bool SwigluCase(const TypeCase& t, int M, int K, std::mt19937& rng) {
+ 
+ /* The FP16 matrix-core dense kernel against the FP32-activation GEMV per
+  * token, over `groups` matrices with their own input columns. */
++// A chained launch against the two launches it replaces: o_a into o_b
++// (grouped inputs) and gate/up SwiGLU into down, bit for bit. Three rounds
++// cover both of the chain's alternating states.
++bool ChainCase(const TypeCase& t, int MA, int KA, int rows_per_x, int MB,
++               bool swiglu, int slices_b, std::mt19937& rng) {
++  constexpr float kLimit = 7.0f;
++  const std::size_t groups = rows_per_x ? MA / rows_per_x : 1;
++  const auto wa =
++      RandomBlocks(t, static_cast<std::size_t>(MA) * KA / t.block_values, rng);
++  const auto wu =
++      RandomBlocks(t, static_cast<std::size_t>(MA) * KA / t.block_values, rng);
++  const auto wb =
++      RandomBlocks(t, static_cast<std::size_t>(MB) * MA / t.block_values, rng);
++  std::normal_distribution<float> normal;
++  auto* da = Device(wa);
++  auto* du = Device(wu);
++  auto* db = Device(wb);
++  float *y1 = nullptr, *y2 = nullptr, *c1 = nullptr, *c2 = nullptr;
++  (void)Alloc(&y1, sizeof(float) * MA);
++  (void)Alloc(&y2, sizeof(float) * MB);
++  (void)Alloc(&c1, sizeof(float) * MA);
++  (void)Alloc(&c2, sizeof(float) * MB);
++  bool ok = true;
++  for (int round = 0; round < 3 && ok; ++round) {
++    std::vector<float> x(groups * KA);
++    for (auto& v : x)
++      v = normal(rng);
++    auto* dx = Device(x);
++    const int first =
++        swiglu
++            ? ds41_v41_gemv_swiglu(t.type, da, du, dx, y1, MA, KA, kLimit, 8, 1)
++            : ds41_v41_gemv(t.type, da, dx, y1, MA, KA, rows_per_x, 8, 1,
++                            static_cast<uint32_t>(groups * KA), MA);
++    ok = first == 0 &&
++         ds41_v41_gemv(t.type, db, y1, y2, MB, MA, 0, slices_b, 1, MA, MB) ==
++             0 &&
++         ds41_v41_gemv_chain(t.type, da, swiglu ? du : nullptr, kLimit, dx, c1,
++                             MA, KA, rows_per_x, 8, db, c2, MB, slices_b) == 0;
++    if (ok) {
++      const auto want1 = Host(y1, MA), want2 = Host(y2, MB);
++      const auto got1 = Host(c1, MA), got2 = Host(c2, MB);
++      ok = std::memcmp(want1.data(), got1.data(), sizeof(float) * MA) == 0 &&
++           std::memcmp(want2.data(), got2.data(), sizeof(float) * MB) == 0 &&
++           std::isfinite(got2[0]);
++    }
++    (void)hipFree(dx);
++  }
++  std::printf("chain %-8s %s MA=%d KA=%d MB=%d %s\n", t.name,
++              swiglu ? "swiglu" : "plain", MA, KA, MB,
++              ok ? "identical" : "DIFFERENT");
++  for (void* p :
++       {static_cast<void*>(da), static_cast<void*>(du), static_cast<void*>(db),
++        static_cast<void*>(y1), static_cast<void*>(y2), static_cast<void*>(c1),
++        static_cast<void*>(c2)})
++    (void)hipFree(p);
++  return ok;
++}
++
+ bool DenseF16Case(const TypeCase& t, int M, int N, int K, int groups,
+                   std::mt19937& rng) {
+   const auto w = RandomBlocks(
+@@ -1475,6 +1533,13 @@ int main(int argc, char** argv) {
+     std::printf("%s\n", ok ? "PASS" : "FAIL");
+     return ok ? 0 : 1;
+   }
++  for (const auto& t : kTypes) {
++    if (t.type != 8 && t.type != 14)
++      continue;
++    ok = ChainCase(t, 8192, 4096, 1024, 5120, false, 8, rng) && ok;
++    ok =
++        ChainCase(t, 2304, 5120, 0, 5120, true, t.type == 8 ? 4 : 2, rng) && ok;
++  }
+   ok = GemvCase(kQ4K, 300, 1280, 0, rng) && ok;
+   ok = GemvCase(kQ4K, 256, 5120, 0, rng) && ok;
+   for (const int n : {2, 3, 5, 6, 7, 8, 12, 16})
+diff --git c/src/models/deepseek41flash/tests/tokenizer_test.cpp i/src/models/deepseek41flash/tests/tokenizer_test.cpp
+index 53f05b5..e401ad1 100644
+--- c/src/models/deepseek41flash/tests/tokenizer_test.cpp
++++ i/src/models/deepseek41flash/tests/tokenizer_test.cpp
+@@ -10,6 +10,7 @@
+ #include <iterator>
+ #include <string>
+ #include <string_view>
++#include <utility>
+ #include <vector>
+ 
+ #include "runtime/native_internal.h"
+@@ -221,6 +222,30 @@ int main() {
+   const std::string_view text = "A\0B\0\0C"sv;
+   Expect(plain(text) == Bytes(text), "plain text tokenizes past a NUL");
+ 
++  // Pieces follow the official pre-tokenizer (tokenizer.json, checked with
++  // its pre_tokenize_str): a symbol or punctuation run keeps its newlines,
++  // numbers split by three, and the classes are Unicode's. Each case is the
++  // byte offset where the last piece starts.
++  constexpr std::pair<std::string_view, std::size_t> kLastPiece[] = {
++      {"x 🦉\n\n"sv, 1},               // "x", " 🦉\n\n"
++      {"café 東京 🦉\n\nName"sv, 19},  // ..., " 🦉\n\n", "Name"
++      {"x 中文。\n\n"sv, 8},           // "x", " ", "中文", "。\n\n"
++      {"a1234"sv, 4},                  // "a", "123", "4"
++      {"a  b"sv, 2},                   // "a", " ", " b"
++      {"a\n\n  b"sv, 4},               // "a", "\n\n", " ", " b"
++      {"東京タワー・ア"sv, 18},        // "東京タワー", "・", "ア"
++      {"١٢٣٤"sv, 6},                   // "١٢٣", "٤"
++      {"x²³"sv, 1},                    // "x", "²³"
++      {"a\u00a0\u00a0b"sv, 3},         // "a", NBSP, NBSP "b"
++      {"e\u0301\u0301x"sv, 0},         // marks join the letters
++      {"\0\0a"sv, 1},                  // NUL, NUL "a"
++      {"end.\r\n\r\n"sv, 3},           // "end", ".\r\n\r\n"
++  };
++  for (const auto& [piece_text, start] : kLastPiece)
++    Expect(ds41_last_piece_start(piece_text.data(), piece_text.size()) == start,
++           "the last piece of \"" + std::string(piece_text) + "\" starts at " +
++               std::to_string(start));
++
+   std::vector<int> chat = {kUser};
+   for (int b : Bytes("x\0y"sv))
+     chat.push_back(b);
+diff --git c/src/models/deepseek41flash/tools/probe/f16_bench.cpp i/src/models/deepseek41flash/tools/probe/f16_bench.cpp
+index 017f8b9..25924f0 100644
+--- c/src/models/deepseek41flash/tools/probe/f16_bench.cpp
++++ i/src/models/deepseek41flash/tools/probe/f16_bench.cpp
+@@ -190,6 +190,14 @@ int DenseBench(int type, int m, int k, int groups, int reps, int kTokens,
+   const float t = ms[ms.size() / 2];
+   std::printf("dense type %d m %d k %d groups %d f16: %.3f ms (%.1f TOPS)\n",
+               type, m, k, groups, t, 2.0 * kTokens * m * k * groups / t / 1e9);
++  {
++    std::vector<uint8_t> h(static_cast<std::size_t>(kTokens) * groups * m * 4);
++    (void)hipMemcpy(h.data(), out, h.size(), hipMemcpyDeviceToHost);
++    uint64_t f = 1469598103934665603ull;
++    for (uint8_t c : h)
++      f = (f ^ c) * 1099511628211ull;
++    std::printf("hash dense %016llx\n", (unsigned long long)f);
++  }
+   return 0;
+ }
+ 
+@@ -367,6 +375,20 @@ int main(int argc, char** argv) {
+       "down %.2f ms (%.1f TOPS)\n",
+       type, down_type, tokens, rows, most, gu, 2 * flops / gu / 1e9, dn,
+       flops / dn / 1e9);
++  {
++    /* Output bytes, for comparing kernel builds. */
++    std::vector<uint8_t> hm16(rows * kFf * 2), hout(rows * kDim * 4);
++    (void)hipMemcpy(hm16.data(), mid16, hm16.size(), hipMemcpyDeviceToHost);
++    (void)hipMemcpy(hout.data(), out, hout.size(), hipMemcpyDeviceToHost);
++    const auto fnv = [](const std::vector<uint8_t>& v) {
++      uint64_t h = 1469598103934665603ull;
++      for (uint8_t c : v)
++        h = (h ^ c) * 1099511628211ull;
++      return h;
++    };
++    std::printf("hash mid %016llx down %016llx\n",
++                (unsigned long long)fnv(hm16), (unsigned long long)fnv(hout));
++  }
+   {
+     /* Reference on the first slots: FP32-activation GEMV of each slot. */
+     constexpr uint32_t kCheck = 384;
+diff --git c/src/runtime/hip/expert_stream/store.cpp i/src/runtime/hip/expert_stream/store.cpp
+index 8b4ab3c..fbd3b14 100644
+--- c/src/runtime/hip/expert_stream/store.cpp
++++ i/src/runtime/hip/expert_stream/store.cpp
+@@ -816,11 +816,19 @@ struct Store::Impl {
+     return entry_table[uint64_t{l} * n_expert + x];
+   }
+   /* How much an expert deserves its slot: −age / protect; the lowest is
+-   * evicted first. */
++   * evicted first. While a pass prepares layer prepare_layer, the experts of
++   * later layers are the pass's next work: they count as used one clock step
++   * of the pass later (cycle shift). */
+   double keep(uint32_t l, uint32_t x) const {
+     const Entry& e = entry(l, x);
+-    return -static_cast<double>(clock[l] - e.used_at) / e.protect;
++    uint64_t age = clock[l] - e.used_at;
++    if (l > prepare_layer)
++      age -= std::min<uint64_t>(
++          age, std::min<uint64_t>(prepare_rows, policy.clock_rows));
++    return -static_cast<double>(age) / e.protect;
+   }
++  uint32_t prepare_layer = 0;  // the layer Prepare is on, and its pass's rows
++  uint32_t prepare_rows = 0;
+   /* Prepare's per-expert working sets, sized once (Prepare calls are
+    * serialized; Prefetch runs on another thread and keeps its own). */
+   std::vector<uint32_t> counts, recent, stage_row;
+@@ -945,8 +953,9 @@ struct Store::Impl {
+   struct VictimList {
+     std::vector<Victim> entries;
+     size_t next = 0;
+-    uint64_t built = 0;       // tick of the build; 0 never built
+-    bool class_bound = true;  // the rule it was built with
++    uint64_t built = 0;        // tick of the build; 0 never built
++    bool class_bound = true;   // the rule it was built with
++    uint32_t built_layer = 0;  // the layer Prepare was on at the build
+   };
+   std::vector<VictimList> victims;  // per class, indexed like free_slots
+   /* Whether evictions keep to the own class (above). A prompt batch, of
+@@ -1212,6 +1221,7 @@ struct Store::Impl {
+   void rebuild_victims(uint32_t own) {
+     VictimList& list = victims[own];
+     list.class_bound = class_bound;
++    list.built_layer = prepare_layer;
+     list.entries.clear();
+     list.next = 0;
+     list.built = tick;
+@@ -1297,6 +1307,8 @@ struct Store::Impl {
+       VictimList& list = victims[own];
+       if (!rebuilt && (list.built == 0 || tick - list.built >= kVictimsTicks ||
+                        list.class_bound != class_bound ||
++                       (prepare_rows > policy.recent_rows &&
++                        list.built_layer != prepare_layer) ||
+                        list.next >= list.entries.size())) {
+         rebuild_victims(own);
+         rebuilt = true;
+@@ -1840,7 +1852,7 @@ namespace {
+ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
+              uint32_t n_tokens, const void** tables,
+              bool (*overlap)(void*, const Overlap*), void* overlap_context,
+-             hipEvent_t routes_ready, hipStream_t stream);
++             hipEvent_t routes_ready, hipStream_t stream, uint32_t route_width);
+ bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
+               uint32_t count, bool wide);
+ std::array<uint32_t, kMaxPieces> piece_order(const Store::Impl* store,
+@@ -2342,13 +2354,15 @@ void trace_snapshot(Store::Impl* store) {
+ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
+              uint32_t n_tokens, const void** tables,
+              bool (*overlap)(void*, const Overlap*), void* overlap_context,
+-             hipEvent_t routes_ready, hipStream_t stream) {
++             hipEvent_t routes_ready, hipStream_t stream, uint32_t route_width) {
+   const uint32_t n_expert = store->n_expert;
+   const uint32_t n_pieces = store->n_pieces;
+   const uint32_t top_k = store->top_k;
+   const Policy& policy = store->policy;
+   const char* tag = policy.log_tag.c_str();
+-  if (layer >= store->n_layer || !routes || !n_tokens || !tables)
++  const uint32_t width = route_width ? route_width : top_k;
++  if (layer >= store->n_layer || !routes || !n_tokens || !tables ||
++      width < top_k)
+     return false;
+   const auto start = std::chrono::steady_clock::now();
+   std::FILE* const trace = store->trace;
+@@ -2358,6 +2372,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
+     store->trace_started = true;
+   }
+   const size_t n_routes = static_cast<size_t>(n_tokens) * top_k;
++  store->prepare_layer = layer;
++  store->prepare_rows = n_tokens;
+   static const bool warmer_enabled = [] {
+     const char* e = std::getenv("DS41_WARMER");
+     return e == nullptr || e[0] != '0';
+@@ -2370,50 +2386,51 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
+       store->warm_cv.notify_one();
+     }
+   }
+-  std::vector<int32_t> ids(n_routes);
++  const size_t n_read = static_cast<size_t>(n_tokens) * width;
++  std::vector<int32_t> ids(n_read);
+   if (routes_ready) {
+     if (!store->routes_stream &&
+         hipStreamCreateWithFlags(&store->routes_stream, hipStreamNonBlocking) !=
+             hipSuccess)
+       return false;
+-    if (store->routes_capacity < n_routes) {
++    if (store->routes_capacity < n_read) {
+       if (store->routes_host)
+         (void)hipHostFree(store->routes_host);
+       store->routes_host = nullptr;
+       store->routes_capacity = 0;
+       if (hipHostMalloc(reinterpret_cast<void**>(&store->routes_host),
+-                        n_routes * sizeof(int32_t)) != hipSuccess)
++                        n_read * sizeof(int32_t)) != hipSuccess)
+         return false;
+-      store->routes_capacity = n_routes;
++      store->routes_capacity = n_read;
+     }
+     if (hipStreamWaitEvent(store->routes_stream, routes_ready, 0) !=
+             hipSuccess ||
+-        hipMemcpyAsync(store->routes_host, routes, n_routes * sizeof(int32_t),
++        hipMemcpyAsync(store->routes_host, routes, n_read * sizeof(int32_t),
+                        hipMemcpyDeviceToHost,
+                        store->routes_stream) != hipSuccess ||
+         hipStreamSynchronize(store->routes_stream) != hipSuccess)
+       return false;
+-    std::copy_n(store->routes_host, n_routes, ids.begin());
++    std::copy_n(store->routes_host, n_read, ids.begin());
+   } else if (stream) {
+     // Waiting for the copy also finishes the stream's earlier kernels, which
+     // may still read the previous tables and stage rows. The routes land in
+     // pinned memory and the wait spins: the host queues the experts as soon
+     // as the routes exist.
+-    if (store->routes_capacity < n_routes) {
++    if (store->routes_capacity < n_read) {
+       if (store->routes_host)
+         (void)hipHostFree(store->routes_host);
+       store->routes_host = nullptr;
+       store->routes_capacity = 0;
+       if (hipHostMalloc(reinterpret_cast<void**>(&store->routes_host),
+-                        n_routes * sizeof(int32_t)) != hipSuccess)
++                        n_read * sizeof(int32_t)) != hipSuccess)
+         return false;
+-      store->routes_capacity = n_routes;
++      store->routes_capacity = n_read;
+     }
+     if (!store->routes_done &&
+         hipEventCreateWithFlags(&store->routes_done, hipEventDisableTiming) !=
+             hipSuccess)
+       return false;
+-    if (hipMemcpyAsync(store->routes_host, routes, n_routes * sizeof(int32_t),
++    if (hipMemcpyAsync(store->routes_host, routes, n_read * sizeof(int32_t),
+                        hipMemcpyDeviceToHost, stream) != hipSuccess ||
+         hipEventRecord(store->routes_done, stream) != hipSuccess)
+       return false;
+@@ -2422,8 +2439,8 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
+     }
+     if (state != hipSuccess)
+       return false;
+-    std::copy_n(store->routes_host, n_routes, ids.begin());
+-  } else if (hipMemcpy(ids.data(), routes, n_routes * sizeof(int32_t),
++    std::copy_n(store->routes_host, n_read, ids.begin());
++  } else if (hipMemcpy(ids.data(), routes, n_read * sizeof(int32_t),
+                        hipMemcpyDeviceToHost) != hipSuccess) {
+     return false;
+   }
+@@ -2432,6 +2449,23 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
+           std::chrono::steady_clock::now() - start)
+           .count();
+   const uint64_t trace_routes = trace ? trace_now() : 0;
++  /* Ranks past top_k only restart their experts' ages, in passes of at most
++   * recent_rows tokens; the routes become the first top_k of each row. */
++  std::vector<int32_t> ranked;
++  for (uint32_t t = 0; width > top_k && t < n_tokens; ++t) {
++    const int32_t* row = ids.data() + static_cast<size_t>(t) * width;
++    for (uint32_t j = top_k; j < width; ++j) {
++      if (row[j] < -1 || row[j] >= static_cast<int32_t>(n_expert)) {
++        gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kError, tag,
++                                           "invalid ranked expert %d", row[j]);
++        return false;
++      }
++      if (row[j] >= 0 && n_tokens <= policy.recent_rows)
++        ranked.push_back(row[j]);
++    }
++    std::copy_n(row, top_k, ids.begin() + static_cast<size_t>(t) * top_k);
++  }
++  ids.resize(n_routes);
+   std::vector<uint32_t>& counts = store->counts;
+   std::vector<uint32_t>& recent = store->recent;
+   std::fill(counts.begin(), counts.end(), 0u);
+@@ -2484,6 +2518,16 @@ bool prepare(Store::Impl* store, uint32_t layer, const int32_t* routes,
+         n_tokens <= policy.recent_rows || recent[e] ||
+         counts[e] >= std::max(4u, std::min(n_tokens, policy.narrow_rows) / 32);
+   }
++  for (const int32_t e : ranked) {
++    if (counts[e])
++      continue;
++    Entry& entry = store->entry(layer, static_cast<uint32_t>(e));
++    const double idle = static_cast<double>(now - entry.used_at);
++    entry.uses *= std::exp2(-idle / policy.use_half_life);
++    entry.protect = protect_of(entry.uses, policy.max_class);
++    entry.used_at = now;
++    entry.last = store->tick;
++  }
+   /* Resolve the background job before planning the phase: the table and the
+    * demand reads both need its compact row assignment. */
+   uint32_t misses = 0;
+@@ -2887,9 +2931,9 @@ bool prefetch(Store::Impl* store, uint32_t layer, const int32_t* experts,
+ bool Store::Prepare(uint32_t layer, const int32_t* routes, uint32_t n_tokens,
+                     const void** tables, bool (*overlap)(void*, const Overlap*),
+                     void* overlap_context, hipEvent_t routes_ready,
+-                    hipStream_t stream) {
++                    hipStream_t stream, uint32_t route_width) {
+   return prepare(impl_.get(), layer, routes, n_tokens, tables, overlap,
+-                 overlap_context, routes_ready, stream);
++                 overlap_context, routes_ready, stream, route_width);
+ }
+ 
+ bool Store::PartsReady(uint32_t layer, uint32_t expert, uint32_t mask) const {
+diff --git c/src/runtime/hip/expert_stream/store.hpp i/src/runtime/hip/expert_stream/store.hpp
+index 3e30fa2..ec3e442 100644
+--- c/src/runtime/hip/expert_stream/store.hpp
++++ i/src/runtime/hip/expert_stream/store.hpp
+@@ -80,7 +80,9 @@ struct Policy {
+   /* Uses decay with this half-life, in tokens of the layer's clock; a
+    * Prepare counts at most use_cap uses per expert and advances the clock by
+    * at most clock_rows tokens. The victim is the slot with the largest
+-   * age / 2^class, class = floor(log2(uses)) up to max_class. */
++   * age / 2^class, class = floor(log2(uses)) up to max_class. While a pass
++   * prepares layer l, the experts of later layers count as used one clock
++   * step of the pass later: they are the pass's next work. */
+   double use_half_life = 2048.0;
+   uint32_t use_cap = 4;
+   double max_class = 7.0;
+@@ -211,7 +213,12 @@ public:
+    * (Policy::live_floor_bytes). */
+   uint64_t FloorBytes() const;
+ 
+-  /* Routes are device [n_tokens][top_k]; -1 marks a dropped row. On success
++  /* Routes are device [n_tokens][route_width] (0 means top_k): the first
++   * top_k of each row are its experts, -1 marking a dropped slot; any more
++   * are the router's next ranks, best first, -1 for none. Those only restart
++   * their experts' eviction age (with the use count decayed to now), in
++   * passes of at most Policy::recent_rows tokens; they are never read. False
++   * when route_width is below top_k or a rank is out of range. On success
+    * tables[0..pieces) hold the layer's device tables, valid until the next
+    * call. Calls are serialized.
+    *
+@@ -228,7 +235,8 @@ public:
+                const void** tables,
+                bool (*overlap)(void*, const Overlap*) = nullptr,
+                void* overlap_context = nullptr,
+-               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr);
++               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr,
++               uint32_t route_width = 0);
+ 
+   /* Sub-expert streaming: true when the current demand phase has completed
+    * the pieces in `mask` (bit p = piece p) for `expert` of `layer`. Only
+diff --git c/src/runtime/mem/ledger.cpp i/src/runtime/mem/ledger.cpp
+index 7ac0938..c14daa6 100644
+--- c/src/runtime/mem/ledger.cpp
++++ i/src/runtime/mem/ledger.cpp
+@@ -149,21 +149,9 @@ std::uint64_t HostAvailableBytes() {
+   return platform::AvailableMemoryBytes();
+ }
+ 
+-std::uint64_t BackgroundFloorBytes(std::uint64_t total_bytes) noexcept {
+-  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+-  return std::clamp<std::uint64_t>(total_bytes / 16, 4 * kGiB, 8 * kGiB);
+-}
+-
+ std::uint64_t HostFloorBytes() {
+   const auto memory = platform::QueryHostMemory();
+   return BackgroundFloorBytes(memory ? memory->total_bytes : 0);
+ }
+ 
+-bool HeapCoversHost(std::uint64_t heap_total_bytes,
+-                    std::uint64_t host_total_bytes) noexcept {
+-  return host_total_bytes != 0 &&
+-         heap_total_bytes + BackgroundFloorBytes(host_total_bytes) >=
+-             host_total_bytes;
+-}
+-
+ }  // namespace gufo::mem
+diff --git c/src/runtime/mem/ledger.hpp i/src/runtime/mem/ledger.hpp
+index f85b6ca..138b55d 100644
+--- c/src/runtime/mem/ledger.hpp
++++ i/src/runtime/mem/ledger.hpp
+@@ -275,8 +275,11 @@ inline void SetHostReserveBytes(std::optional<std::uint64_t> bytes) noexcept {
+ /// every compaction pass that touches GPU-visible pages evicts all of the
+ /// process's GPU queues: prefill ran 10-100x slower for seconds at a time
+ /// with 3.3 GB free on a 125 GB host. One sixteenth of RAM, 4-8 GiB.
+-[[nodiscard]] std::uint64_t BackgroundFloorBytes(
+-    std::uint64_t total_bytes) noexcept;
++[[nodiscard]] inline std::uint64_t BackgroundFloorBytes(
++    std::uint64_t total_bytes) noexcept {
++  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
++  return std::clamp<std::uint64_t>(total_bytes / 16, 4 * kGiB, 8 * kGiB);
++}
+ 
+ /// BackgroundFloorBytes() of this host's physical memory.
+ [[nodiscard]] std::uint64_t HostFloorBytes();
+@@ -288,8 +291,12 @@ inline void SetHostReserveBytes(std::optional<std::uint64_t> bytes) noexcept {
+ /// out first, and borrowed pages are pages graphs and scratch allocations
+ /// cannot get (measured: 100 GiB heap on 128 GiB, Flash-Next graph
+ /// instantiation out of memory with 18 MB of heap left).
+-[[nodiscard]] bool HeapCoversHost(std::uint64_t heap_total_bytes,
+-                                  std::uint64_t host_total_bytes) noexcept;
++[[nodiscard]] inline bool HeapCoversHost(
++    std::uint64_t heap_total_bytes, std::uint64_t host_total_bytes) noexcept {
++  return host_total_bytes != 0 &&
++         heap_total_bytes + BackgroundFloorBytes(host_total_bytes) >=
++             host_total_bytes;
++}
+ 
+ }  // namespace gufo::mem
+ 
+diff --git c/tests/functional/devlab.json i/tests/functional/devlab.json
+index a32bf0d..3a96d75 100644
+--- c/tests/functional/devlab.json
++++ i/tests/functional/devlab.json
+@@ -172,30 +172,30 @@
+       ]
+     },
+     "deepseek41": {
+-      "repo": "unsloth/DeepSeek-V4.1-Flash-1017-GGUF",
+-      "revision": "dfcee0ec8d6b874c6663eca0fc55d90ab32534c8",
++      "repo": "unsloth/DeepSeek-V4.1-Flash-1214-GGUF",
++      "revision": "d84dcdef7b153330554f89c54070152486b12b8f",
+       "patterns": [
+         "UD-IQ2_XXS/*.gguf",
+         "mmproj-BF16.gguf"
+       ],
+       "required": [
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00002-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00003-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00004-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00005-of-00006.gguf",
+-        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00006-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00002-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00003-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00004-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00005-of-00006.gguf",
++        "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00006-of-00006.gguf",
+         "mmproj-BF16.gguf"
+       ]
+     },
+     "deepseek41-dspark": {
+-      "repo": "Lucebox/DeepSeek-V4.1-Flash-1017-ROCMFP-GGUF",
+-      "revision": "ba58445f0818edfc69e680390bc9b4873af8a621",
++      "repo": "Lucebox/DeepSeek-V4.1-Flash-1214-ROCMFP-GGUF",
++      "revision": "8b218357ba980f6f20a235683ab4084b402a58a3",
+       "patterns": [
+-        "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf"
++        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+       ],
+       "required": [
+-        "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf"
++        "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf"
+       ]
+     },
+     "flash-next-dflash2": {
+@@ -453,10 +453,10 @@
+       "title": "DeepSeek V4.1 Flash",
+       "category": "llm",
+       "asset": "deepseek41",
+-      "target": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1017-UD-IQ2_XXS-00001-of-00006.gguf",
++      "target": "UD-IQ2_XXS/DeepSeek-V4.1-Flash-1214-UD-IQ2_XXS-00001-of-00006.gguf",
+       "projector": "mmproj-BF16.gguf",
+       "draft_asset": "deepseek41-dspark",
+-      "draft": "DeepSeek-V4.1-Flash-1017-DSpark-draft-Q2K-Q4K.gguf",
++      "draft": "DeepSeek-V4.1-Flash-1214-DSpark-draft-Q2K-Q4K.gguf",
+       "draft_option": "--dspark-model",
+       "mode": "dspark",
+       "sampling": "deepseek41",
+diff --git c/tests/functional/messages_count_tokens.py i/tests/functional/messages_count_tokens.py
+index a62280f..7e50b9f 100644
+--- c/tests/functional/messages_count_tokens.py
++++ i/tests/functional/messages_count_tokens.py
+@@ -138,7 +138,7 @@ def check_messages_count_tokens(client, model, checks, context):
+ 
+ 
+ def check_messages_image_counts(client, model, checks, context, image_content,
+-                                input_modalities):
++                                input_modalities, sampling_preset=None):
+     """Image counts must agree with generation and with model capabilities."""
+     import openai
+     from discovery import assert_model_listing
+@@ -232,12 +232,18 @@ def check_messages_image_counts(client, model, checks, context, image_content,
+                 "type": "base64", "media_type": media, "data": payload}
+             generate(name + "_generated", body, count(name, body), "red")
+ 
+-        body = {"model": model, **deepcopy(red[0][1])}
++        # The answer must come from the second image. DeepSeek V4.1 1214 names
++        # blue for the last of blue, red (the official forward over the same
++        # weights does too) but the last of red, blue reliably, so it gets the
++        # colors the other way round (#2064).
++        first, last = ("red", "blue") if sampling_preset == "deepseek41" else ("blue", "red")
++        body = {"model": model, **deepcopy(
++            messages_color_requests(image_content(last)["image_url"]["url"])[0][1])}
+         parts = body["messages"][0]["content"]
+-        blue = messages_color_requests(image_content("blue")["image_url"]["url"])[0][1]
+-        parts[:0] = [{"type": "text", "text": "café 東京 🦉"}, blue["messages"][0]["content"][0]]
++        earlier = messages_color_requests(image_content(first)["image_url"]["url"])[0][1]
++        parts[:0] = [{"type": "text", "text": "café 東京 🦉"}, earlier["messages"][0]["content"][0]]
+         parts[-1]["text"] = "Name the color of the LAST image. Reply with one lowercase English color name only."
+-        generate("multi_image_generated", body, count("multi_image", body), "red")
++        generate("multi_image_generated", body, count("multi_image", body), last)
+ 
+         oversized = {"model": model, **deepcopy(red[0][1])}
+         oversized["messages"][0]["content"].append({
+diff --git c/tests/functional/openai_sdk.py i/tests/functional/openai_sdk.py
+index d346fbe..aa9b995 100644
+--- c/tests/functional/openai_sdk.py
++++ i/tests/functional/openai_sdk.py
+@@ -2989,7 +2989,7 @@ def main():
+                 client, args.model, checks, args.context),
+             "messages-image-counts": lambda: check_messages_image_counts(
+                 client, args.model, checks, args.context, image_content,
+-                args.expected_input_modalities.split(",")),
++                args.expected_input_modalities.split(","), args.sampling_preset),
+             "discovery": lambda: check_discovery(
+                 client, args.model, checks, args.context,
+                 args.expected_input_modalities.split(",")),
+diff --git c/tests/functional/reasoning_budget.py i/tests/functional/reasoning_budget.py
+index e075b23..0f7a5b2 100644
+--- c/tests/functional/reasoning_budget.py
++++ i/tests/functional/reasoning_budget.py
+@@ -23,8 +23,9 @@ PROMPT = ("Is 1001 a prime number? Think it through step by step, then reply wit
+ # Uncapped reasoning ran 86 (Flash-Next) to 148 (DeepSeek) tokens.
+ MAX_TOKENS = 256
+ BUDGETS = (0, 1, 4, 16, 64)
+-# DeepSeek V4.1 reasons about 60-65 tokens here, too close to the largest cap.
+-PRESET_BUDGETS = {"deepseek41": (0, 1, 4, 16, 32)}
++# DeepSeek V4.1 1214 reasons only 32 (Linux) to 48 (Windows) tokens here, so a
++# 32-token cap may never bind (#2064).
++PRESET_BUDGETS = {"deepseek41": (0, 1, 4, 16)}
+ 
+ 
+ def same(result, expected):
+diff --git c/tests/runtime/hip/expert_stream_test.cpp i/tests/runtime/hip/expert_stream_test.cpp
+index 07456e5..f896035 100644
+--- c/tests/runtime/hip/expert_stream_test.cpp
++++ i/tests/runtime/hip/expert_stream_test.cpp
+@@ -10,6 +10,7 @@
+ #include <cstdlib>
+ #include <filesystem>
+ #include <fstream>
++#include <memory>
+ #include <string>
+ #include <thread>
+ #include <vector>
+@@ -146,17 +147,24 @@ struct Runner {
+   int32_t* routes = nullptr;
+   const void* tables[gufo::expert_stream::kMaxPieces] = {};
+   hipStream_t stream = nullptr;
++  uint32_t width = 0;  // Prepare's route_width; 0 = top_k
+ 
+-  bool Run(uint32_t layer, const std::vector<int32_t>& ids,
++  bool Run(uint32_t layer, const std::vector<int32_t>& rows,
+            bool (*overlap)(void*, const Overlap*) = nullptr,
+            void* context = nullptr) {
+-    if (ids.empty() || ids.size() % m.layout.top_k ||
+-        hipMemcpyAsync(routes, ids.data(), ids.size() * sizeof(int32_t),
++    const uint32_t top_k = m.layout.top_k;
++    const uint32_t row = width ? width : top_k;
++    if (rows.empty() || rows.size() % row ||
++        hipMemcpyAsync(routes, rows.data(), rows.size() * sizeof(int32_t),
+                        hipMemcpyHostToDevice, stream) != hipSuccess ||
+-        !store.Prepare(layer, routes,
+-                       static_cast<uint32_t>(ids.size() / m.layout.top_k),
+-                       tables, overlap, context, nullptr, stream))
++        !store.Prepare(layer, routes, static_cast<uint32_t>(rows.size() / row),
++                       tables, overlap, context, nullptr, stream, width))
+       return false;
++    // Only the first top_k of each row are routed and have table rows.
++    std::vector<int32_t> ids;
++    for (size_t i = 0; i < rows.size(); ++i)
++      if (i % row < top_k)
++        ids.push_back(rows[i]);
+     if (!stream)
+       return CheckTables(m, layer, ids, tables);
+     // Read the tables back on the caller's stream, ordered after Prepare's
+@@ -485,6 +493,10 @@ void EvictionFollowsBatch(int32_t* routes) {
+     hot = run.Run(1, {3, 3}) && hot;
+   Check(hot && hits() == before + 16,
+         "eviction-batch prompt admits into the larger class");
++  // One more step on layer 1's clock: the prompt's expert stays older than
++  // layer 0's own once the cycle shift (layer 1 is the pass's next work)
++  // takes a step off its age.
++  Check(run.Run(1, {-1, -1}), "eviction-batch ageing the prompt's expert");
+   Check(run.Run(0, {0, 0}), "eviction-batch decode miss");
+   before = hits();
+   Check(run.Run(0, {1, 1}) && hits() == before + 2,
+@@ -537,6 +549,203 @@ void EvictionWeighsBytes(int32_t* routes) {
+         "eviction-bytes decode evicts the class's colder expert");
+ }
+ 
++void CycleShiftKeepsLaterLayer(int32_t* routes) {
++  // Two layers in one size class and two slots, each holding one layer's
++  // expert 0, equally used. Layer 1's expert is one clock step older, so
++  // plain ClassLRU would evict it for layer 0's miss. A two-row pass on
++  // layer 0 counts layer 1's experts two steps younger (the pass reaches
++  // layer 1 next): layer 0's own expert goes instead.
++  Model m(16, 2, {{2048}, {2048}});
++  Check(m.ok, "cycle-shift fixture");
++  if (!m.ok)
++    return;
++  Policy policy;
++  policy.cache_limit_bytes = 2 * m.Slot(0);
++  policy.log_tag = "expert_stream_test";
++  policy.ranking_source = "test ranking";
++  policy.ranking = {{0, 0, 1}, {1, 0, 1}};
++  auto store = Store::Create(m.layout, policy);
++  Check(store != nullptr, "cycle-shift create");
++  if (!store)
++    return;
++  Runner run{m, *store, routes};
++  const uint64_t stage = uint64_t{2048} * policy.prefetch_stage_rows;
++  Check(store->Fit(stage + policy.cache_limit_bytes) &&
++            store->GetStats().cache_bytes == policy.cache_limit_bytes,
++        "cycle-shift fit fills the class");
++  const auto hits = [&] { return store->GetStats().hits; };
++  uint64_t before = hits();
++  Check(run.Run(0, {0, 0, 0, 0}) && run.Run(1, {0, 0, 0, 0}) &&
++            hits() == before + 8,
++        "cycle-shift seeded experts hit");
++  // A dropped row advances layer 1's clock alone: its expert is older.
++  Check(run.Run(1, {-1, -1}), "cycle-shift ageing layer 1's expert");
++  Check(run.Run(0, {1, 1, 1, 1}), "cycle-shift miss");
++  before = hits();
++  Check(run.Run(1, {0, 0, 0, 0}) && hits() == before + 4,
++        "cycle-shift keeps the later layer's expert");
++  before = hits();
++  Check(run.Run(0, {0, 0, 0, 0}) && hits() == before,
++        "cycle-shift evicts the earlier layer's expert");
++}
++
++void CycleShiftRebuildsPerLayer(int32_t* routes) {
++  // Three layers in one size class and three slots, each holding its layer's
++  // expert 0, equally used. Prompt passes (more than recent_rows tokens) on
++  // layer 0, then layer 1, each miss. Layer 0's pass shifts layers 1 and 2
++  // and evicts its own expert. On layer 1, layer 1's expert is no longer
++  // next work: it is the oldest and goes. A victim list kept from layer 0's
++  // pass still scores it as shifted and would evict layer 2's expert.
++  Model m(16, 2, {{2048}, {2048}, {2048}});
++  Check(m.ok, "cycle-rebuild fixture");
++  if (!m.ok)
++    return;
++  Policy policy;
++  policy.cache_limit_bytes = 3 * m.Slot(0);
++  policy.recent_rows = 1;
++  policy.log_tag = "expert_stream_test";
++  policy.ranking_source = "test ranking";
++  policy.ranking = {{0, 0, 1}, {1, 0, 1}, {2, 0, 1}};
++  auto store = Store::Create(m.layout, policy);
++  Check(store != nullptr, "cycle-rebuild create");
++  if (!store)
++    return;
++  Runner run{m, *store, routes};
++  const uint64_t stage = uint64_t{2048} * policy.prefetch_stage_rows;
++  Check(store->Fit(stage + policy.cache_limit_bytes) &&
++            store->GetStats().cache_bytes == policy.cache_limit_bytes,
++        "cycle-rebuild fit fills the class");
++  const auto hits = [&] { return store->GetStats().hits; };
++  uint64_t before = hits();
++  Check(run.Run(0, {0, 0, 0, 0}) && run.Run(1, {0, 0, 0, 0}) &&
++            run.Run(2, {0, 0, 0, 0}) && hits() == before + 12,
++        "cycle-rebuild seeded experts hit");
++  // Dropped one-row passes age the experts: layer 0's by 3 clock steps,
++  // layer 2's by 2 and layer 1's by 1.
++  bool aged = run.Run(1, {-1, -1});
++  for (int i = 0; i < 2; ++i)
++    aged = run.Run(2, {-1, -1}) && aged;
++  for (int i = 0; i < 3; ++i)
++    aged = run.Run(0, {-1, -1}) && aged;
++  Check(aged, "cycle-rebuild ageing");
++  Check(run.Run(0, {1, 1, 1, 1}) && run.Run(1, {1, 1, 1, 1}),
++        "cycle-rebuild prompt misses");
++  before = hits();
++  Check(run.Run(2, {0, 0, 0, 0}) && hits() == before + 4,
++        "cycle-rebuild keeps the next layer's expert");
++}
++
++void RankedExpertSurvives(int32_t* routes) {
++  // One layer, two slots holding experts 0 and 1, equally used; expert 1 was
++  // used last, so plain ClassLRU would evict expert 0 for a miss. A decode
++  // pass that ranks expert 0 just below its routes (route_width 4, top 2)
++  // restarts its age: the miss takes expert 1 instead.
++  Model m(16, 2, {{2048}});
++  Check(m.ok, "ranked fixture");
++  if (!m.ok)
++    return;
++  Policy policy;
++  policy.cache_limit_bytes = 2 * m.Slot(0);
++  policy.log_tag = "expert_stream_test";
++  policy.ranking_source = "test ranking";
++  policy.ranking = {{0, 0, 1}, {0, 1, 1}};
++  auto store = Store::Create(m.layout, policy);
++  Check(store != nullptr, "ranked create");
++  if (!store)
++    return;
++  Runner run{m, *store, routes};
++  const uint64_t stage = uint64_t{2048} * policy.prefetch_stage_rows;
++  Check(store->Fit(stage + policy.cache_limit_bytes) &&
++            store->GetStats().cache_bytes == policy.cache_limit_bytes,
++        "ranked fit fills the class");
++  const auto hits = [&] { return store->GetStats().hits; };
++  uint64_t before = hits();
++  Check(run.Run(0, {0, 0}) && run.Run(0, {1, 1}) && hits() == before + 4,
++        "ranked seeded experts hit");
++  run.width = 4;
++  before = hits();
++  Check(run.Run(0, {-1, -1, 0, -1}) && hits() == before,
++        "ranked expert is not routed");
++  run.width = 0;
++  Check(run.Run(0, {2, 2}), "ranked miss");
++  before = hits();
++  Check(run.Run(0, {0, 0}) && hits() == before + 2,
++        "ranked expert survives the eviction");
++  before = hits();
++  Check(run.Run(0, {1, 1}) && hits() == before,
++        "ranked eviction takes the older routed expert");
++  // A rank below -1 or past the experts fails the call; so does a width
++  // below top_k.
++  run.width = 3;
++  Check(!run.Run(0, {0, 1, 16}) && !run.Run(0, {0, 1, -2}),
++        "ranked out-of-range rank fails");
++  const void* tables[gufo::expert_stream::kMaxPieces] = {};
++  Check(!store->Prepare(0, routes, 1, tables, nullptr, nullptr, nullptr,
++                        nullptr, 1),
++        "ranked width below top_k fails");
++}
++
++void RouteWidthZeroUnchanged(int32_t* routes) {
++  // The same pseudo-random passes through three stores: routes top_k wide
++  // (route_width 0), route_width == top_k, and route_width top_k + 2 whose
++  // extra ranks are -1 in decode passes and real experts in prompt passes
++  // (more than recent_rows tokens, where ranks are ignored). Every pass hits
++  // the same experts in all three.
++  Model m(16, 2, {{2048, 1024}, {2048, 1024}, {2048, 1024}});
++  Check(m.ok, "route-width fixture");
++  if (!m.ok)
++    return;
++  Policy policy;
++  policy.cache_limit_bytes = 6 * m.Slot(0);
++  policy.recent_rows = 2;
++  policy.log_tag = "expert_stream_test";
++  std::unique_ptr<Store> stores[3];
++  for (auto& store : stores) {
++    store = Store::Create(m.layout, policy);
++    Check(store != nullptr && FitEmpty(*store), "route-width create");
++    if (!store)
++      return;
++  }
++  uint32_t state = 12345;
++  const auto next = [&] {
++    state = state * 1103515245u + 12345u;
++    return (state >> 16) % 16;
++  };
++  bool same = true, ran = true;
++  for (uint32_t step = 0; step < 96 && ran; ++step) {
++    const uint32_t layer = step % 3;
++    const uint32_t tokens = step % 7 == 6 ? 4 : 1;
++    std::vector<int32_t> narrow, wide;
++    for (uint32_t t = 0; t < tokens; ++t) {
++      const int32_t a = static_cast<int32_t>(next());
++      const int32_t b = static_cast<int32_t>((a + 1 + next() % 15) % 16);
++      const int32_t c = static_cast<int32_t>(next());
++      narrow.insert(narrow.end(), {a, b});
++      const bool prompt = tokens > policy.recent_rows;
++      wide.insert(wide.end(),
++                  {a, b, prompt ? c : -1, prompt ? (c + 1) % 16 : -1});
++    }
++    uint64_t gained[3];
++    for (uint32_t s = 0; s < 3; ++s) {
++      Runner run{m, *stores[s], routes};
++      run.width = s == 0 ? 0 : s == 1 ? 2 : 4;
++      const uint64_t before = stores[s]->GetStats().hits;
++      ran = run.Run(layer, s == 2 ? wide : narrow) && ran;
++      gained[s] = stores[s]->GetStats().hits - before;
++    }
++    same = same && gained[0] == gained[1] && gained[0] == gained[2];
++  }
++  Check(ran, "route-width passes");
++  Check(same, "route-width hits match route_width 0");
++  const auto a = stores[0]->GetStats();
++  for (uint32_t s = 1; s < 3; ++s) {
++    const auto b = stores[s]->GetStats();
++    Check(a.uses == b.uses && a.hits == b.hits && a.tokens == b.tokens &&
++              a.cache_bytes == b.cache_bytes,
++          "route-width totals match route_width 0");
++  }
++}
++
+ void CallerStream(int32_t* routes) {
+   // Two pieces, a read margin, and every call on a non-blocking stream: each
+   // miss is staged and admitted through copies on that stream.
+@@ -1020,6 +1229,10 @@ int main() {
+   EvictionKeepsClass(routes);
+   EvictionFollowsBatch(routes);
+   EvictionWeighsBytes(routes);
++  CycleShiftKeepsLaterLayer(routes);
++  CycleShiftRebuildsPerLayer(routes);
++  RankedExpertSurvives(routes);
++  RouteWidthZeroUnchanged(routes);
+   CallerStream(routes);
+   FailedPrepareCachesNothing(routes);
+   PrefetchWindowWraps(routes);
+diff --git c/tests/serving/text/text_model_runner_test.cpp i/tests/serving/text/text_model_runner_test.cpp
+index 15ac65c..a58bb8b 100644
+--- c/tests/serving/text/text_model_runner_test.cpp
++++ i/tests/serving/text/text_model_runner_test.cpp
+@@ -1114,6 +1114,41 @@ void TestSnapshotCeilingBudgetsStateWhereCharged() {
+   Expect(SnapshotCeilingBytes(roomy) == 140 * gib - reserve - 6 * gib,
+          "without GTT figures the cgroup and host terms decide");
+ 
++  // A Kubernetes pod (#2159): memory.max = 93 GiB, /proc/meminfo the host's,
++  // 20 GiB of GTT with 15.6 GiB used by session state. A heap that small
++  // leaves the caches in pinned and managed host memory, which the GTT
++  // figures do not count, so free GTT does not bound them.
++  HostMemorySample pod{.available = 102 * gib,
++                       .total = 128 * gib,
++                       .cgroup_limit = 93 * gib,
++                       .gtt_total = 20 * gib,
++                       .gtt_used = 15613 * mib,
++                       .gtt_charged = false};
++  pod.cgroup_available = 92 * gib;
++  const auto pod_terms = SnapshotCeilingTerms(pod, reserve);
++  Expect(pod_terms.gtt == unbounded,
++         "with the host's /proc/meminfo free GTT does not bound host memory");
++  Expect(SnapshotCeilingBytes(pod) == 92 * gib - reserve &&
++             PinnableBytes(pod) == 92 * gib,
++         "the pod's caches get its cgroup room");
++  pod.gtt_charged = std::nullopt;
++  pod.outstanding = 4 * gib;
++  Expect(SnapshotCeilingBytes(pod) == 92 * gib - reserve - 4 * gib,
++         "until the charge is measured, state comes off the cgroup room");
++  // GTT that covers host memory (within the background floor) makes the
++  // caches device pages, which GTT counts: free GTT bounds them again.
++  HostMemorySample covered = pod;
++  covered.gtt_total = 120 * gib;
++  covered.gtt_used = 110 * gib;
++  Expect(SnapshotCeilingTerms(covered, reserve).gtt ==
++                 10 * gib - reserve - 4 * gib &&
++             SnapshotCeilingBytes(covered) == 10 * gib - reserve - 4 * gib,
++         "where the heap covers host memory free GTT bounds the caches");
++  covered.total = 0;
++  Expect(SnapshotCeilingTerms(covered, reserve).gtt ==
++             10 * gib - reserve - 4 * gib,
++         "without MemTotal the GTT term stays");
++
+   // A 96 GiB carve-out holds session state in VRAM: GTT headroom bounds the
+   // ceiling but takes no state, and the host term stays.
+   HostMemorySample carve = uncharged;
+diff --git c/tools/models/deepseek41flash/reference.py i/tools/models/deepseek41flash/reference.py
+index 2365d56..f4f8341 100644
+--- c/tools/models/deepseek41flash/reference.py
++++ i/tools/models/deepseek41flash/reference.py
+@@ -8,7 +8,10 @@ forward does: prefill at position 0, then single-token decode steps. Routed
+ experts are dequantized on demand, so a short prompt only touches the experts it
+ routes to. Activations stay fp32; the official FP8 window KV, FP4 compressed KV
+ and FP4 indexer quantization are reproduced because they change attention
+-inputs materially. Vision, DSpark and tensor parallelism are out of scope.
++inputs materially. Image spans come in as precomputed rows (``vision_reference.py``
++writes them) and follow ``Transformer.forward``: they overwrite the span's
++embeddings, route with the gates' image bias and take no part in an Engram
++n-gram. DSpark and tensor parallelism are out of scope.
+ 
+ Subcommands:
+   verify-engram   Rebuild the Engram layout (primes, offsets, multipliers and
+@@ -40,6 +43,7 @@ from gguf_model import Model  # noqa: E402
+ from quants import TORCH_DEQUANT  # noqa: E402
+ 
+ DEAD = -1
++IMAGE_TOKEN = 129264  # official image_token_id: every position of an image span carries it
+ GATING_SQRTSOFTPLUS = 4  # llama.cpp expert_gating_func
+ ENGRAM_VOCAB = 16_000_000  # official config engram_vocab_size: the bucket primes start above it
+ 
+@@ -333,10 +337,10 @@ class EngramHash:
+         self.pad = int(self.token_map[cfg.engram_pad_id])
+         self.history: list[int] = []
+ 
+-    def __call__(self, tokens: list[int]) -> torch.Tensor:
+-        """Hash ids [s, n_engram_layers, cols] for the new tokens."""
++    def __call__(self, tokens: list[int], dead: list[bool] | None = None) -> torch.Tensor:
++        """Hash ids [s, n_engram_layers, cols] for the new tokens; ``dead`` marks image positions."""
+         start = len(self.history)
+-        self.history.extend(int(self.token_map[t]) for t in tokens)
++        self.history.extend(DEAD if dead and dead[i] else int(self.token_map[t]) for i, t in enumerate(tokens))
+         cache = torch.tensor(self.history, dtype=torch.int64)
+         pos = torch.arange(start, len(self.history))
+         blocked = torch.zeros_like(pos, dtype=torch.bool)
+@@ -534,10 +538,12 @@ class Layer:
+             h = weight * h
+         return linear(h, down_w)
+ 
+-    def moe(self, x: torch.Tensor, routes: list):
++    def moe(self, x: torch.Tensor, routes: list, image_mask: torch.Tensor | None = None):
+         cfg = self.cfg
+         scores = F.softplus(linear(x, self.t("ffn_gate_inp"))).sqrt()
+         bias = self.w.f(self.p + "exp_probs_b.bias")
++        if image_mask is not None:
++            bias = torch.where(image_mask.unsqueeze(-1), self.w.f(self.p + "exp_probs_b_vl.bias"), bias)
+         indices = (scores + bias).topk(cfg.n_active, dim=-1)[1]
+         weights = scores.gather(1, indices)
+         weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20) * cfg.route_scale
+@@ -576,7 +582,7 @@ class Layer:
+         return hc_split_sinkhorn(mixes, self.t(f"hc_{kind}_scale"), self.t(f"hc_{kind}_base"), cfg.hc_mult,
+                                  cfg.hc_iters, cfg.hc_eps)
+ 
+-    def forward(self, h, start_pos, pre_mix, shared: Shared, routes: list):
++    def forward(self, h, start_pos, pre_mix, shared: Shared, routes: list, image_mask=None):
+         cfg = self.cfg
+         residual = h
+         attn_pre, attn_post, attn_comb = self.mixes(h, "attn")
+@@ -589,7 +595,7 @@ class Layer:
+         ffn_pre, ffn_post, ffn_comb = self.mixes(h, "ffn")
+         x = (attn_pre.unsqueeze(-1) * h).sum(1)
+         x = rms_norm(x, self.t("ffn_norm"), cfg.norm_eps)
+-        x = self.moe(x, routes)
++        x = self.moe(x, routes, image_mask)
+         h = ffn_post.unsqueeze(-1) * x.unsqueeze(-2) + (ffn_comb.unsqueeze(-1) * residual.unsqueeze(-2)).sum(1)
+         return h, ffn_pre
+ 
+@@ -603,22 +609,35 @@ class Transformer:
+         self.shared = Shared()
+         self.pos = 0
+ 
+-    def forward(self, tokens: list[int], dump=None, score=False):
++    def forward(self, tokens: list[int], dump=None, score=False, images=None):
+         """Returns last-position logits and per-layer routes; ``dump(layer, h)`` sees each block output.
+-        With ``score``, also returns per-position (argmax, NLL of the next prompt token)."""
++        With ``score``, also returns per-position (argmax, NLL of the next prompt token). ``images``
++        lists (start, rows) image spans of this forward, as merge_image_embeddings writes them."""
+         cfg, w = self.cfg, self.w
+         start_pos = self.pos
+-        hashes = self.engram_hash(tokens) if self.engram_hash else None
++        image_mask = None
++        if images:
++            image_mask = torch.zeros(len(tokens), dtype=torch.bool)
++            for start, rows in images:
++                image_mask[start:start + len(rows)] = True
++        dead = None if image_mask is None else image_mask.tolist()
++        hashes = self.engram_hash(tokens, dead) if self.engram_hash else None
+         h = w.rows("token_embd.weight", tokens)
++        for start, rows in images or ():
++            h[start:start + len(rows)] = torch.from_numpy(rows).to(h)
+         h = h.unsqueeze(1).repeat(1, cfg.hc_mult, 1)
++        if image_mask is not None:
++            image_mask = image_mask.to(h.device)
+         pre_mix = torch.zeros(len(tokens), cfg.hc_mult, device=h.device)
+         pre_mix[:, 0] = 1.0
+         routes: list = []
+         t_start = time.time()
+         for i, layer in enumerate(self.layers):
+             if layer.has_engram:
+-                h = layer.engram(h, hashes[:, cfg.engram_layers.index(i)].to(h.device))
+-            h, pre_mix = layer.forward(h, start_pos, pre_mix, self.shared, routes)
++                engrammed = layer.engram(h, hashes[:, cfg.engram_layers.index(i)].to(h.device))
++                # image positions get no Engram contribution
++                h = engrammed if image_mask is None else torch.where(image_mask[:, None, None], h, engrammed)
++            h, pre_mix = layer.forward(h, start_pos, pre_mix, self.shared, routes, image_mask)
+             if dump is not None:
+                 dump(i, h)
+             if len(tokens) > 1:
+@@ -741,6 +760,12 @@ def run(args) -> int:
+     device = torch.device(args.device)
+     model = Model(args.model)
+     tokens = encode(args)
++    images = []
++    for spec in args.image:
++        start, path = spec.split("=", 1)
++        rows = np.load(path).astype(np.float32)
++        assert all(t == IMAGE_TOKEN for t in tokens[int(start):int(start) + len(rows)]), spec
++        images.append((int(start), rows))
+     max_seq = len(tokens) + args.decode + 1
+     net = Transformer(model, device, getattr(torch, args.weight_dtype), args.threads, max_seq)
+     out = Path(args.output)
+@@ -758,7 +783,7 @@ def run(args) -> int:
+ 
+     t0 = time.time()
+     if args.score:
+-        logits, routes, (argmax, nll) = net.forward(tokens, dump, score=True)
++        logits, routes, (argmax, nll) = net.forward(tokens, dump, score=True, images=images)
+         targets = np.array(tokens[1:])
+         np.savez_compressed(out / "score.npz", argmax=argmax, nll=nll, targets=targets)
+         score_report = {"positions": int(targets.size), "top1": float((argmax == targets).mean()),
+@@ -770,7 +795,7 @@ def run(args) -> int:
+                 score_report[f"nll_{lo}"] = float(nll[part].mean())
+         print(json.dumps(score_report))
+     else:
+-        logits, routes = net.forward(tokens, dump)
++        logits, routes = net.forward(tokens, dump, images=images)
+     timings = [time.time() - t0]
+     all_logits = [logits.cpu().numpy()]
+     all_routes = [routes]
+@@ -833,6 +858,8 @@ def main() -> int:
+     r.add_argument("--max-tokens", type=int, help="truncate the encoded prompt")
+     r.add_argument("--dump-layers", action="store_true", help="save every block output per step")
+     r.add_argument("--dump-positions", type=int, nargs="*", help="prefill positions to keep (negative ok)")
++    r.add_argument("--image", action="append", default=[], metavar="START=SPAN.npy",
++                   help="an image span at prompt position START (vision_reference.py span.npy); repeatable")
+     args = parser.parse_args()
+     return verify_engram(args) if args.command == "verify-engram" else run(args)
+ 
