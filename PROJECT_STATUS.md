@@ -236,7 +236,8 @@ The first V0.3 measurement campaign re-scoped the roadmap; the evidence is in
   sampled 97.5% median GPU use during a decode burst.
 - No post-prefill decode cliff: ten decodes immediately after a fresh 32K
   prefill measured 35.7–38.4 tok/s. The cold-start effect is real and is the
-  first requests after a process start (55–75% of steady state).
+  first requests after a process start (55–75% of steady state without the
+  fork's persisted hotness seed; within ~1–2% with it).
 - Expert I/O is hidden at 89.1 GiB (99.5% hits, 4.2 MiB/token) and dominant at
   40 GiB (87–91% hits, 270 MiB/token, 11.5 tok/s).
 - DSpark round: 24–26 ms drafter pass + 101 ms verification of five rows.
@@ -339,8 +340,13 @@ The first V0.3 measurement campaign re-scoped the roadmap; the evidence is in
 
 ## Known issues
 
-- Decode depends on expert-cache residency. After a 32K prefill, the next
-  several requests run at 55-75% of steady state until the process-start cache settling finishes. Measurement in `reports/v03-investigation.md` shows a long prefill on a settled server does *not* cause this.
+- Decode depends on expert-cache residency. Without the persisted routing
+  hotness seed the first requests after a process start run at 55-75% of steady
+  state until the cache settles; the lab fork's
+  `zzzzzz-local-deepriver-hotness.patch` keeps them within ~1-2% of warm after
+  a controlled restart (55.62/29.82/39.91 vs 55.78/30.20/39.54 tok/s on
+  2026-12-21). Measurement in `reports/v03-investigation.md` shows a long
+  prefill on a settled server does *not* cause this.
 - Single-fact retrieval is validated to 260K (8/8); multi-fact retrieval,
   position sensitivity and the full 1,048,576-token window are not validated.
 - Sampled decoding under speculation is not proven distributionally
@@ -363,8 +369,10 @@ the measurements show.
 - **P2 (re-scoped):** prefetch coverage, not the route copy. 63-72% of misses
   are prefetched today; the 89 GiB cache hides the rest with little margin
   (40 GiB collapses to 11.5 tok/s).
-- **P5:** process-start cost. Load is 92-102 s and the first requests run at
-  55-75% of steady state; a workload-informed seed attacks the second half.
+- **P5:** process-start cost. The lab fork's device-page path loads in 17-18 s
+  (historical managed path 92-102 s), and the persisted routing-hotness seed
+  keeps first requests within ~1-2% of warm; remaining cost is mostly the
+  88.7 GiB expert seed at NVMe read speed.
 - **P4:** 256-token prompt checkpoints for divergent agent turns.
 - **P3 (deprioritised):** Engram AIO / `O_DIRECT`. 7.3-7.5 us/row with 0.00 ms
   exposed wait; no evidence of a stall to remove.

@@ -306,7 +306,9 @@ memory, expect less and read the printed `limited by` field.
 ```
 
 Without `--yes` the script asks you to type `start`. The first start takes
-92–102 s measured: the expert seed alone reads 88.96 GiB.
+**17–18 s** on the lab fork's 2 MiB device-page path: the expert seed reads
+88.67 GiB in 14.70 s (`map=1.49s`, `read=13.22s`), and startup tensor spans
+(5.17 GiB) take 0.83 s. The historical managed-memory path took 92–102 s.
 
 Expected log lines:
 
@@ -366,8 +368,10 @@ python3 bench/bench.py --mode tools
 ```
 
 A decode median in the high teens (no DSpark) or low thirties on code (DSpark)
-means the stack is healthy. A first request much slower than the rest is the
-expert cache settling; see [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+means the stack is healthy. On the lab fork the persisted routing-hotness
+sidecar keeps first requests after a restart within ~1–2% of warm decode;
+without it a first request much slower than the rest is the expert cache
+settling (see [KNOWN_ISSUES.md](KNOWN_ISSUES.md) DR-01).
 
 ---
 

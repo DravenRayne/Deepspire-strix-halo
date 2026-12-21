@@ -64,14 +64,20 @@ Measured, same prompt, same binary:
 
 The cold figures are not noise and they are not a bug: they are the same
 machine doing more I/O. Reporting them as "decode throughput" without saying
-which one it is would misrepresent the system by up to 2x.
+which one it is would misrepresent the system by up to 2x. On the current lab
+fork the persisted routing-hotness sidecar (`patches/zzzzzz-local-deepriver-hotness.patch`)
+brings the first requests after a controlled restart within ~1–2% of warm
+decode (2026-12-21: code 55.62 vs 55.78, prose 29.82 vs 30.20, reasoning
+39.91 vs 39.54 tok/s); without the sidecar the cold-first-request caution below
+still applies.
 
 Consequences for any measurement:
 
 1. Discard warm-up runs unless you are explicitly measuring cold behaviour.
 2. Do not compare a warm number from one build with a cold number from another.
-3. Do not start measuring immediately after a 32K prefill; the next several
-   requests run at 55–75% of steady state until the cache settles (a process-start effect; a long prefill alone does not cause it).
+3. A long prefill on a settled server does not cause a decode cliff; the
+   55–75% ramp is a process-start cache-settling effect and is mitigated in
+   the lab fork by the persisted hotness sidecar.
 4. Record the phase (`warmup` or `measured`) with every record. The campaign
    does this per record, and the summary separates `cold_first_tok_s` from the
    warm median.

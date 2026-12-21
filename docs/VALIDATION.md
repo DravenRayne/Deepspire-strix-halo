@@ -554,8 +554,10 @@ tools/stats.py --from-log logs/deepriver.log
 ```
 
 Expect the warm medians to land inside the ranges in section 4 only if the
-expert cache has settled. The first few requests after a long prefill run at
-about 55–75% of steady state while the cache settles after a process start; see [KNOWN_ISSUES.md](KNOWN_ISSUES.md).
+expert cache has settled. Without the persisted hotness sidecar the first few
+requests after a process start can run at about 55–75% of steady state while
+the cache settles; the lab fork's sidecar keeps the first requests within ~1–2%
+of warm after a controlled restart (see [KNOWN_ISSUES.md](KNOWN_ISSUES.md) DR-01).
 
 ## 13. v0.4 native-precision validation
 

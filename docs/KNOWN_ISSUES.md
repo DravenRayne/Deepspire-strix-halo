@@ -10,7 +10,7 @@ a workflow or a number; **low** = cosmetic or bounded.
 
 | ID | Issue | Severity | Status |
 | --- | --- | --- | --- |
-| DR-01 | Expert cache does not settle immediately after a long prefill | high | open, measured |
+| DR-01 | First requests run below steady state until the expert cache settles on the workload | high | mitigated in fork (persisted hotness), measured |
 | DR-02 | Sampled decoding under speculation is not proven distributionally equivalent | high | open, by design |
 | DR-03 | Vision verified on one synthetic image only | medium | open, measured |
 | DR-04 | One session; no batching | high | open, by design |
@@ -18,8 +18,8 @@ a workflow or a number; **low** = cosmetic or bounded.
 | DR-06 | Host RAM headroom depends on the memory profile (4 GiB maximum, 12% of RAM workspace) | medium | open, by profile |
 | DR-07 | DSpark is useless, and can be slower, on low-acceptance prose | medium | open, measured |
 | DR-08 | Long-context retrieval is single-fact only (validated 32K–1M, depth 0.5 at 1M in v0.5) | medium | validated-with-limits |
-| DR-09 | First load takes 92–102 s and is SSD-bound | low | open, measured |
-| DR-10 | Wide prefill maps up to 9.5 GiB (partial, prompt-sized) while a long prompt runs | low | open, budgeted 9.5 GiB |
+| DR-09 | First load is SSD-bound (17–18 s on device pages; historical 92–102 s) | low | mitigated in fork, measured |
+| DR-10 | Wide prefill maps transient scratch (active fork cap 4096 rows ≈ 1.4 GiB; upstream 16K worst case 9.5 GiB) | low | open, budgeted |
 | DR-11 | No thermal or power data | low | open, not measured |
 | DR-12 | A second GPU workload collapses the expert cache | medium | open, gated by preflight |
 | DR-13 | Custom v0.4 LoRA attention guard | low | **superseded** in v0.5 by upstream request-scoped LoRA |
@@ -30,13 +30,14 @@ a workflow or a number; **low** = cosmetic or bounded.
 
 ---
 
-## DR-01 — The first requests of a session run below steady state
+## DR-01 — First requests run below steady state until the expert cache settles
 
-**Symptom.** The first decode requests after a process start decode at about
-55–75% of the warm figures: measured 27.8 tok/s code, 13.7 tok/s prose and
-21.3 tok/s reasoning on the first request of a session, against 36.0 / 21.2 /
-30.3 warm (`benchmarks/data/20261215-053434-v0.3-baseline.json`). Throughput
-recovers within a few requests as the cache settles on the workload.
+**Symptom (without a persisted routing seed).** The first decode requests after
+a process start decode at about 55–75% of the warm figures: measured 27.8 tok/s
+code, 13.7 tok/s prose and 21.3 tok/s reasoning on the first request of a
+session, against 36.0 / 21.2 / 30.3 warm
+(`benchmarks/data/20261215-053434-v0.3-baseline.json`). Throughput recovers
+within a few requests as the cache settles on the workload.
 
 **Correction.** Earlier revisions of this page, and of the README, blamed a
 long prefill. That was wrong. `benchmarks/regression_probe.py` runs ten decodes
@@ -44,10 +45,10 @@ immediately after a fresh 32K prefill and measures 35.7–38.4 tok/s with no
 recovery ramp; see `reports/v03-investigation.md` §3. The effect is the process
 start, not the prefill.
 
-**Impact.** The first agent turn of a session is 25–45% slower than the rest.
-A benchmark that starts measuring immediately after a load reports a number
-well below steady state, and two runs can differ by more than the effect being
-tested.
+**Impact.** Without the hotness seed the first agent turn of a session is
+25–45% slower than the rest. A benchmark that starts measuring immediately
+after a load reports a number well below steady state, and two runs can differ
+by more than the effect being tested.
 
 **Why.** The cache is seeded at load from the built-in global expert ranking
 (11,124 of 15,360 experts, 72%), not from this workload's routing. The first
@@ -57,10 +58,15 @@ cache size the steady state is 99.5% route hits and 4.2 MiB read per token;
 shrinking the cache to 40 GiB takes the same workload to 87–91% hits and
 270 MiB per token (`reports/v03-investigation.md` §5).
 
-**Workaround.** Discard the first two requests after a process start before
-measuring, which is what `benchmarks/campaign.py` does (`--warmup 2`). This is what `benchmarks/campaign.py` does
-(`--warmup 2`). For interactive use, accept the slow first turn; nothing is
-misconfigured.
+**Mitigation in this fork.** `patches/zzzzzz-local-deepriver-hotness.patch`
+persists live routed `(layer,expert)` counts on graceful stop to a
+fingerprint-keyed `<first-shard>.expert-hotness` sidecar and blends them into
+the seed ranking on the next start (`DS41_EXPERT_HOTNESS=0` disables it).
+Controlled-restart first requests measured code 55.62 / prose 29.82 /
+reasoning 39.91 tok/s against warm medians 55.78 / 30.20 / 39.54 (−0.3% /
+−1.3% / +0.9%), first-interval reads 4.35 MiB/token instead of 36.86, greedy
+output byte-identical. A novel prompt stayed +2.0% with reads 39.8 → 34.0
+MiB/token. Benchmarks should still discard warm-ups (or report the phase).
 
 **Tracking.** DR-01. A per-request residency reset (re-seeding after a large
 prefill) would change eviction policy and needs its own measurement; it is not
@@ -165,6 +171,16 @@ not an oversight.
 one config line, and none changes the model. Close other heavy processes before
 a long prefill.
 
+**Current fork measurement (2026-12-21, device-page build).** After a
+controlled restart `load_completed` reported `host_available_mib=8266`
+(`MemAvailable` ≈ 8.3 GiB after warm requests) and `gpu_device_used_mib=104654`
+of `119883` (~14.9 GiB GTT free). The 1.4 GiB wide-prefill pass at the active
+`DS41_WIDE_PREFILL_ROWS=4096` cap maps and releases cleanly. Dense weight
+uploads already use unbuffered reads; model-file page cache after load/requests
+is ~3.69 GiB, of which 3.33 GiB is the Engram row cache in shard 3 and ~365 MiB
+is metadata/router/token-embedding pages, so there is no large dense-mapped
+page-cache second copy to drop.
+
 **Tracking.** DR-06.
 
 ---
@@ -209,37 +225,52 @@ read ~2.5 TB through the 64 GiB expert cache on Native.
 
 ---
 
-## DR-09 — First load takes 92–102 s and is SSD-bound
+## DR-09 — First load is SSD-bound (17–18 s on device pages; historical 92–102 s)
 
-**Symptom.** `load_completed` elapsed 91,687 ms and 101,981 ms in two runs.
-The seed phase alone is 79.51 s (61.64 s mapping, 17.87 s reading 88.96 GiB).
+**Symptom.** On the historical managed-memory path `load_completed` elapsed
+91,687 ms and 101,981 ms in two runs; the seed phase alone was 79.51 s
+(61.64 s mapping, 17.87 s reading 88.96 GiB). On the current fork's 2 MiB
+device-page path, controlled restarts on 2026-12-21 measured **17.0–18.1 s**
+total load: 5.17 GiB startup tensor spans in 0.83 s, DSpark 3.98 GiB resident,
+expert seed 11,097 of 11,109 experts (88.67 GiB) in **14.70 s**
+(`map=1.49s`, `read=13.22s`, ~6.71 GiB/s, 16-worker O_DIRECT), and
+`host_available_mib=8266` at `load_completed`. The remaining cost is the
+NVMe-bound expert read; seed mapping is no longer the bottleneck.
 
-**Impact.** A restart costs over a minute before `/ready`. `start.sh --wait`
-waits up to `LOAD_TIMEOUT` (900 s); a client that assumes fast startup will time
-out.
+**Impact.** A restart takes ~17–18 s on the lab NVMe before `/ready`; on the
+managed fallback or a slower device it grows. `start.sh --wait` waits up to
+`LOAD_TIMEOUT` (900 s).
 
-**Workaround.** Use `--wait`, or poll `/ready`. Keep the model files on NVMe;
-on a slower device the seed grows proportionally.
+**Workaround.** Use `--wait`, or poll `/ready`. Keep the model files on NVMe and
+use the device-page path (current default; falls back to managed memory if the
+explicit cache budget does not fit the GTT heap with the 4 GiB reserve).
 
 **Tracking.** DR-09.
 
 ---
 
-## DR-10 — Wide prefill maps up to 9.5 GiB transiently (v0.5: partial, released per prompt)
+## DR-10 — Wide prefill maps transient scratch (fork cap 4096 rows ≈ 1.4 GiB)
 
-**Symptom.** While a long prompt runs, upstream's partial mapping maps the extra
-rows up to 16,384 rows (about 2.1 GiB for a 4K prompt, up to ~9.5 GiB for a
->=16K prompt; measured 9358–9574 MiB at 32K–1M context). The mapping is
-released when the prompt ends; the v0.4 30-minute persistent retention is
-superseded.
+**Symptom.** While a long prompt runs, the partial mapping maps the extra rows
+up to `DS41_WIDE_PREFILL_ROWS` (upstream default 16,384 rows: about 2.1 GiB for
+a 4K prompt, up to ~9.5 GiB for a >=16K prompt; measured 9358–9574 MiB at
+32K–1M context). The active lab fork caps this at **4096 rows** (~1.4 GiB
+mapped transiently per long prompt; the log reports `batch scratch 2048 rows,
+4096 for long prompts (1400 MiB while they run)`). The mapping is released when
+the prompt ends; the v0.4 30-minute persistent retention is superseded.
 
 **Impact.** A long prompt needs wide-row memory; BlackRiver's always-on wide
-policy maps it even on cache-heavy models. `tools/memory_budget.py` reserves
-the 9.5 GiB worst case in the cache calculation so RuntimeAdmission headroom is
-not consumed; if host memory is tight the store gives memory back.
+policy maps it even on cache-heavy models. `tools/memory_budget.py` honors
+`DS41_WIDE_PREFILL_ROWS`; upstream reserves the 9.5 GiB worst case so
+RuntimeAdmission headroom is not consumed. Enlarging the cap beyond 4096 was
+measured and rejected on the lab machine: 8192/16384 caps gave +5–10% on
+16–33K fresh prefill but cost 4.1–7.0 GiB scratch, regressed 4–8.5K prompts by
+2–11% and cold 8.5K by 36%, and shrank the expert cache when not
+budget-decoupled; a memory-bounded layer-major redesign remains open.
 
-**Workaround.** None exposed. Lower context/prefill batch or restart to drop
-the mapping; this is a deliberate performance choice.
+**Workaround.** Lower context/prefill batch or restart to drop mapping;
+`DS41_WIDE_PREFILL_ROWS` can be lowered (e.g. 2048) for tighter host memory at
+a prefill-speed cost. This is a deliberate performance choice.
 
 **Tracking.** DR-10.
 
@@ -348,8 +379,13 @@ length and cache residency, not as a single throughput figure.
 
 **Next.** The lever is the read volume per token: fewer bytes per expert
 (cheaper quantisation of the routed experts is excluded by policy), better reuse
-across tokens in a batch, or prefetch that actually overlaps the reads. Nothing in
-this release changes it.
+across tokens in a batch, or prefetch that actually overlaps the reads. Warm
+cache-resident prefill measured 1,272–1,488 tok/s (≈41–48 TFLOP/s, compute-bound)
+on the lab build; existing wide-pass batching is already present at cap 4096.
+Larger caps and the bounded-mapper prototype were rejected (see DR-10); a
+memory-bounded layer-major redesign (hidden-state-only group plus narrow dense/
+attention sub-chunks and bounded MoE waves) remains the open follow-up. Nothing
+in this release changes the cold-read volume.
 
 ## DR-17 — A launcher without the ROCm library path cannot create a session
 

@@ -264,8 +264,11 @@ df -h /opt/deepriver/cache                # disk cache budget is 32 GiB
 tail -n 50 logs/deepriver.log
 ```
 
-Expect `/ready` to stay 503 for 92–102 s after a restart: the expert seed reads
-88.96 GiB before the model is ready.
+Expect `/ready` to stay 503 until the expert seed finishes reading the cache
+(~88.7 GiB). On the lab fork's 2 MiB device-page path a controlled restart
+reaches `/ready` in **17.0–18.1 s** (seed 14.7–15.1 s: map 1.5–1.9 s, read
+13.2 s at ~6.7 GiB/s; 16-worker O_DIRECT). The historical managed-memory path
+took 92–102 s.
 
 ---
 
@@ -278,8 +281,8 @@ Expect `/ready` to stay 503 for 92–102 s after a restart: the expert seed read
 | preflight exit 6 | stop or finish the other GPU job, or authorise coexistence |
 | server exits with "Engram shard …" | a shard is missing or mixed; compare sizes with `config/model-manifest.json` |
 | `no shard holds the Engram table` | wrong directory or an incomplete download |
-| load is very slow | the expert seed is reading 88.96 GiB; this is normal |
+| load is very slow | the expert seed is reading ~88.7 GiB (~17–18 s on the lab device-page path; 92–102 s on the historical managed path) |
 | first long prompt stalls | wide-prefill mapping failed and fell back; check `wide_prefill_acquire` and host `MemAvailable` |
-| the first decodes of a session are 25–45% slower | the expert cache is settling after the process start; see [KNOWN_ISSUES.md](KNOWN_ISSUES.md) DR-01 |
+| the first decodes of a session are 25–45% slower | the persisted hotness sidecar is absent/disabled or the cache is still settling after a process start; see [KNOWN_ISSUES.md](KNOWN_ISSUES.md) DR-01 |
 | `stop.sh` refuses | the pid was reused; inspect the printed command line |
 | `/metrics` has no expert-cache numbers | the summary is only written at shutdown |

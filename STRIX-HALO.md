@@ -28,6 +28,13 @@ on top of the pinned Gufo submodule (`vendor/gufo`, v0.43.0):
   2 MiB device pages on this Strix Halo (117 GiB GTT heap vs 125 GiB host RAM) when the
   explicit expert-cache budget fits in the heap with a 4 GiB reserve. Restores fast startup
   mapping and keeps the cache non-swappable; falls back to managed memory otherwise.
+- `patches/zzzzzz-local-deepriver-hotness.patch` — counts live routed `(layer,expert)`
+  pairs during a session, saves them on graceful stop to a fingerprint-keyed
+  `<first-shard>.expert-hotness` sidecar (merging earlier matching counts), verifies the
+  fingerprint on the next start and blends the hotness into the cache seed ranking.
+  `DS41_EXPERT_HOTNESS=0` disables it; `DS41_EXPERT_HOTNESS=<path>` selects another path.
+  Controlled-restart first requests reached 55.62 / 29.82 / 39.91 tok/s (code/prose/
+  reasoning) against warm medians 55.78 / 30.20 / 39.54, with greedy output byte-identical.
 
 Supporting changes outside the engine tree:
 
@@ -50,7 +57,9 @@ scripts/build.sh
 
 `scripts/check-publication.sh` verifies the patch series, SHA-256 manifests, syntax and
 JSON validity. `deepseek41flash_mmq_typed_test` covers the added Q3_K decode, grouped,
-MMoE and FP16 routed-prefill kernels.
+MMoE and FP16 routed-prefill kernels. The current fork series is 11 patches
+(`0001`–`0005` base DeepRiver plus the six local patches above); see
+`patches/SHA256SUMS` and `patches/patched-tree.sha256`.
 
 ## IQ2_XS notes
 

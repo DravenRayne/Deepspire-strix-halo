@@ -17,9 +17,10 @@ Current verified state (2026-12-21):
   `253fc5128d161f8824a2f3a52f7335dfdf71685f`
 - DSpark drafter: **MRE IQ2_XXS padded** (`3.98 GiB` resident)
 - Expert cache: **device pages** (~89–91 GiB, explicit cache budget), seed
-  load **18.1 s** (`map=1.86s`, `read=13.21s`)
-- Local patches: **10** applied by `scripts/prepare-source.sh`
-  (5 base DeepRiver + 5 fork/local patches)
+  load **17.0–18.1 s** (`map≈1.5–1.9s`, `read≈13.2s`); persisted routing
+  hotness sidecar keeps first requests after restart within ~1–2% of warm
+- Local patches: **11** applied by `scripts/prepare-source.sh`
+  (5 base DeepRiver + 6 fork/local patches)
 - `scripts/check-publication.sh`: **OK**
 
 For the fork-specific patch history and rationale, see
@@ -131,6 +132,7 @@ this tree under the local switcher; the repository build installs
 | `zzz-local-deepriver-iq2xs-q3k.patch` | Q3_K routed down-projection kernels and MMQ typed fallback |
 | `zzzz-local-deepriver-upstream-v044.patch` | Selected Gufo v0.44.0 fixes: tokenizer pre-tokenization (`a999e639`), LDS activation-chunk permutation (`481dc4ab`), host-cache GTT budget fix (`14f0789a`), expert-store ClassLRU/ranked near-miss recency (`f62f7edc`), chained decode launches and Engram/embedding read-ahead (`c8c2f019`) |
 | `zzzzz-local-deepriver-strix-device-pages.patch` | Allows the expert cache to use 2 MiB device pages on this Strix Halo when the explicit cache budget fits the GTT heap plus a 4 GiB reserve; restores fast, stable startup mapping and keeps cache pages non-swappable |
+| `zzzzzz-local-deepriver-hotness.patch` | Counts live routed `(layer,expert)` pairs into a fingerprint-keyed `<first-shard>.expert-hotness` sidecar on graceful stop, verifies it on the next start and blends it into the cache seed ranking; `DS41_EXPERT_HOTNESS=0` disables, `DS41_EXPERT_HOTNESS=<path>` overrides |
 
 The Q3_K kernel support remains useful for IQ2_XS/other mixed builds, but the
 active manifest is back on the pinned IQ2_XXS pack.
@@ -149,14 +151,23 @@ Startup dominating cost is the expert-cache seed (`Store::Fit` → `seed_cache`)
 
 Device-page load measurements on 2026-12-21:
 
-- `load_completed elapsed_ms=18145`
-- `expert seed`: cached 11,086 of 11,112 experts (88.68 GiB) in 15.07 s
-  (`map=1.86s`, `read=13.21s`)
-- After load: `MemAvailable` ≈ 8.5 GiB, GTT used 110.59 GB / 125.71 GB
-  (~14.1 GiB GTT free)
+- `load_completed elapsed_ms=18145` (18.1 s) and `17018` (17.0 s) on controlled
+  restarts; startup tensor spans (5.17 GiB) prepared in 0.83 s
+- `expert seed`: cached 11,086–11,097 of 11,109–11,112 experts (88.67–88.68 GiB)
+  in 14.70–15.07 s (`map=1.49–1.86s`, `read=13.21–13.22s`)
+- After load: `MemAvailable` ≈ 8.3–8.5 GiB, GTT used 104,654 MiB / 119,883 MiB
+  (~14.9 GiB GTT free)
+- Persisted hotness blended seed: first requests after `/ready` decoded at
+  code 55.62 / prose 29.82 / reasoning 39.91 tok/s against warm medians
+  55.78 / 30.20 / 39.54 tok/s (−0.3% / −1.3% / +0.9%; no slow-start ramp)
 - An 8,562-token cold prefill after load ran at **1,158 tok/s**; the 1.37 GiB
   wide-prefill scratch mapped and released cleanly, with ~7.7 GiB host
   `MemAvailable` and ~14.5 GB GTT free afterwards
+- Model-file page cache after load/requests is ~3.69 GiB, mostly the 3.33 GiB
+  Engram row cache in shard 3; dense weight uploads already use unbuffered
+  reads, and the non-Engram residual is ~365 MiB of
+  metadata/router/token-embedding pages (see the 2026-12-21 optimization
+  campaign below)
 
 The device-page path falls back to managed memory if the explicit cache budget
 does not fit the GTT heap with the 4 GiB reserve.
@@ -215,6 +226,29 @@ Post-port median changes were -0.27%, -0.41% and -0.59% in speed and -0.5 to
 (individual post-port runs ranged 54.17–55.95 t/s on code). Greedy output
 SHA-256 hashes are **identical** between pre-port, post-port and device-page
 builds on every measured prompt.
+
+### Optimization campaign (2026-12-21)
+
+Six bounded sessions against the local inference-optimization library kept one
+engine change (persisted routing hotness, above) and rejected the rest after
+measurement:
+
+- **Kept:** persisted routing hotness seed — controlled-restart first request
+  **+20.4% code / +11.7% prose** (default sidecar), first-interval reads
+  36.9 → 4.35 MiB/token, warm decode unchanged, greedy output byte-identical.
+- **Rejected:** tail-balanced prefill chunks (−1.0 to −3.3% on tail fixtures);
+  Engram per-chunk dedup (wall neutral/negative; host wait already 0.00 ms);
+  larger static/bounded wide-prefill caps (+5–10% on 16–33K but −2 to −11% on
+  4–8.5K and −36% cold 8.5K; transient scratch 4.1–7.0 GiB); hyper-connection
+  Q8 weight-only (≤1.5% gain, KL 0.059/top-1 88.9%); LM-head screening (exact
+  Q5_K screen reads 81.8% of head bytes, approximate bounds too loose); DSpark
+  calibration/governor (prose −3.2% / −0.6%); startup warm-up/queue priming
+  (no slow-start symptom: first requests within 1.3% of warm) and dense
+  page-cache drop (dense uploads already unbuffered; residual ~365 MiB mapped
+  pages, fadvise freed ~43 MiB with no throughput change).
+- Warm greedy decode on the current 11-patch build: code **55.8** / prose
+  **30.2** / reasoning **39.5** tok/s; load **17.0 s**; warm prefill
+  1,272–1,488 tok/s (fresh cold is SSD-bound, see `docs/KNOWN_ISSUES.md`).
 
 ### Validation run
 
