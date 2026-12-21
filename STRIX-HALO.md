@@ -1,0 +1,50 @@
+# Deepspire Strix Halo fork
+
+Fork of [BlackRiver-AI/DeepRiver-Flash-Server](https://github.com/BlackRiver-AI/DeepRiver-Flash-Server)
+carrying the local modifications used to run DeepSeek V4.1 Flash 1214 on the AMD Strix Halo
+(gfx1151) lab machine.
+
+## Patches
+
+The fork keeps its local engine changes as patches applied by `scripts/prepare-source.sh`
+on top of the pinned Gufo submodule (`vendor/gufo`, v0.43.0):
+
+- `patches/local-deepriver-perf.patch` — local performance work and telemetry
+  (`DS41_GEMM_STATS`, multi-token BF16 tile path, expert-stream/decode scheduling changes).
+- `patches/zz-local-deepriver-mia.patch` — optional lossy expert tail pruning
+  (`DS41_EXPERT_TOPP`, `DS41_DS_EXPERT_TOPP`, minimum-k controls), the
+  `DS41_WIDE_PREFILL_ROWS` wide-prefill capacity cap, and proposal-only DSpark pruning.
+- `patches/zzz-local-deepriver-iq2xs-q3k.patch` — Q3_K routed down-projection support:
+  tensor-type admission, `Format<11>` kernels in `ds41_expert_gemv.hip.cpp` and
+  `ds41_routed_f16.hip.cpp`, Q3_K in the typed MMQ fallback, and weight-layout/kernel tests.
+
+Supporting changes outside the engine tree:
+
+- `config/model-manifest.json` pins the AtomicChat 1214 GSQ-RCO IQ2_XS pack
+  (`b2a70d8f89091a067b597504f0c937904c83813a`) and the local MRE IQ2_XXS padded DSpark drafter.
+- `tools/memory_budget.py` honors `DS41_WIDE_PREFILL_ROWS` when estimating the expert cache.
+- `tools/model_compat_check.py` accepts the Lucebox/MRE `deepseek41-dflash-draft` DSpark layout.
+
+## Build
+
+```bash
+git submodule update --init --recursive
+export ROCM_PREFIX=/path/to/rocm-sdk-devel   # TheRock ROCm SDK for gfx1151
+export ROCM_PATH="$ROCM_PREFIX"
+export PATH="$ROCM_PREFIX/bin:$PATH"
+export LD_LIBRARY_PATH="$ROCM_PREFIX/lib:$ROCM_PREFIX/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+scripts/prepare-source.sh
+scripts/build.sh
+```
+
+`scripts/check-publication.sh` verifies the patch series, SHA-256 manifests, syntax and
+JSON validity. `deepseek41flash_mmq_typed_test` covers the added Q3_K decode, grouped,
+MMoE and FP16 routed-prefill kernels.
+
+## IQ2_XS notes
+
+The IQ2_XS pack has all routed down projections in Q3_K while gate/up are IQ2_XXS/IQ2_XS/IQ2_S.
+On the Strix Halo machine with the 92 GiB expert cache it measured roughly 20-24 tok/s decode
+(story/code, DSpark low effort) and 0.8-1.1k tok/s prefill at 8k-27k tokens, versus about
+27-31 tok/s decode and 0.9-1.3k tok/s prefill for IQ2_XXS. IQ2_XXS remains available as the
+fallback configuration if the decode drop outweighs the quality gain.

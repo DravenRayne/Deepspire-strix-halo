@@ -1,0 +1,328 @@
+--- a/src/models/deepseek41flash/runtime/tensor_types.h
++++ b/src/models/deepseek41flash/runtime/tensor_types.h
+@@ -7,6 +7,7 @@
+ inline constexpr uint32_t DS41_TENSOR_F16 = 1;
+ inline constexpr uint32_t DS41_TENSOR_Q8_0 = 8;
+ inline constexpr uint32_t DS41_TENSOR_Q2_K = 10;
++inline constexpr uint32_t DS41_TENSOR_Q3_K = 11;
+ inline constexpr uint32_t DS41_TENSOR_Q4_K = 12;
+ inline constexpr uint32_t DS41_TENSOR_Q5_K = 13;
+ inline constexpr uint32_t DS41_TENSOR_Q6_K = 14;
+--- a/src/models/deepseek41flash/runtime/model_data.cpp
++++ b/src/models/deepseek41flash/runtime/model_data.cpp
+@@ -1056,7 +1056,8 @@
+ 
+ static bool tensor_is_routed_down_type(uint32_t type) {
+   return tensor_is_routed_gate_up_type(type) || type == DS41_TENSOR_IQ3_S ||
+-         type == DS41_TENSOR_MXFP4 || type == DS41_TENSOR_Q2_K;
++         type == DS41_TENSOR_MXFP4 || type == DS41_TENSOR_Q2_K ||
++         type == DS41_TENSOR_Q3_K;
+ }
+ 
+ /* Weight types the dense projections may use; the graph dispatches on them. */
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp
+@@ -2101,7 +2101,7 @@
+ /* Down projections also take IQ3_S and Q2_K (the Unsloth Dynamic builds). */
+ bool routed_f16_down_type(int type) {
+   return routed_f16_type(type) || type == (int)DS41_TENSOR_IQ3_S ||
+-         type == (int)DS41_TENSOR_Q2_K;
++         type == (int)DS41_TENSOR_Q2_K || type == (int)DS41_TENSOR_Q3_K;
+ }
+ 
+ /* Routed experts per layer of the loaded build. */
+@@ -2130,6 +2130,8 @@
+       return 82;
+     case DS41_TENSOR_Q2_K:
+       return 84;
++    case DS41_TENSOR_Q3_K:
++      return 110;
+     case DS41_TENSOR_IQ3_XXS:
+       return 98;
+     case DS41_TENSOR_IQ3_S:
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp
+@@ -967,6 +967,94 @@
+   }
+ };
+ 
++/* Q3_K (110 bytes): hmask[32], qs[64], scales[12], d. Task t is one 32-value
++ * sub-block (half = t >> 2, scale pair = t & 3): qs[half*32 + lane] holds the
++ * 2-bit codes at shift 2 * (t & 3), hmask[lane] bit t is the sign bit, and
++ * the two signed 6-bit scales (indices 2t, 2t + 1) cover lanes 0-15 and
++ * 16-31. weight = d * scale * quant with quant in -4..3. */
++template<>
++struct Format<11> {
++  static constexpr int kBlockBytes = 110;
++  static constexpr bool kIq1Grid = false;
++  static constexpr int kIq2Words = 0;
++  static constexpr bool kXReg = false;
++  struct Raw {
++    uint32_t codes[2];
++    uint32_t signs;
++    float scale0, scale1;
++  };
++  static __device__ __forceinline__ float Scale(const uint8_t* sc, float d,
++                                                int idx) {
++    const int lo = idx < 8 ? (sc[idx] & 0x0Fu) : ((sc[idx - 8] >> 4) & 0x0Fu);
++    const int hi = (sc[8 + (idx & 3)] >> (2 * (idx >> 2))) & 0x03;
++    return d * static_cast<float>((lo | (hi << 4)) - 32);
++  }
++  static __device__ __forceinline__ Raw Load(const uint8_t* b, int t) {
++    Raw r{};
++    const int half = t >> 2;
++    const uint8_t* q = b + 32 + half * 32;
++    const uint32_t shift = 2u * static_cast<uint32_t>(t & 3);
++    /* Four 2-bit codes per qs word (bytes 0..3), packed into eight bytes. */
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      uint32_t qw;
++      __builtin_memcpy(&qw, q + 4 * i, 4);
++      const uint32_t e = (qw >> shift) & 0x03030303u;
++      const uint32_t byte = (e | (e >> 6) | (e >> 12) | (e >> 18)) & 0xFFu;
++      r.codes[i >> 2] |= byte << (8 * (i & 3));
++    }
++    /* Bit t of each of the 32 hmask bytes, packed into one 32-bit mask. */
++    uint32_t signs = 0;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      uint32_t hw;
++      __builtin_memcpy(&hw, b + 4 * i, 4);
++      const uint32_t e = (hw >> t) & 0x01010101u;
++      const uint32_t nibble = (e | (e >> 7) | (e >> 14) | (e >> 21)) & 0xFu;
++      signs |= nibble << (4 * i);
++    }
++    r.signs = signs;
++    uint16_t dm;
++    __builtin_memcpy(&dm, b + 108, 2);
++    const float d = HalfBits(dm);
++    r.scale0 = Scale(b + 96, d, 2 * t);
++    r.scale1 = Scale(b + 96, d, 2 * t + 1);
++    return r;
++  }
++  struct Decoded {
++    float w[32];
++  };
++  static __device__ __forceinline__ Decoded Decode(const Raw& a, int,
++                                                   const uint32_t*,
++                                                   const Iq2Tab&) {
++    Decoded r;
++#pragma unroll
++    for (int i = 0; i < 32; ++i) {
++      const uint32_t code = (a.codes[i >> 4] >> (2 * (i & 15))) & 3u;
++      const int qv =
++          static_cast<int>(code) - (((a.signs >> i) & 1u) ? 0 : 4);
++      r.w[i] = (i < 16 ? a.scale0 : a.scale1) * static_cast<float>(qv);
++    }
++    return r;
++  }
++  static __device__ __forceinline__ float AccDecoded(float acc,
++                                                     const Decoded& r, int,
++                                                     const float* x) {
++    return acc + Accumulate<32>(0.0f, r.w, x);
++  }
++  static __device__ __forceinline__ float Acc(float acc, const Raw& a, int t,
++                                              const float* x, const uint32_t* g,
++                                              const Iq2Tab& tab) {
++    return AccDecoded(acc, Decode(a, t, g, tab), t, x);
++  }
++  static __device__ __forceinline__ float AccR(float acc, const Raw& a, int t,
++                                               const float (&xr)[32],
++                                               const uint32_t* grid,
++                                               const Iq2Tab& tab) {
++    return Acc(acc, a, t, xr, grid, tab);
++  }
++};
++
+ /* Eight MXFP4 values from two qs words, the low (kHigh false) or high
+  * nibbles of their eight bytes, as signed doubled E2M1 magnitudes
+  * {0, 1, 2, 3, 4, 6, 8, 12}. Each is an FP16 value with a zero low byte:
+@@ -1971,6 +2059,10 @@
+       return launch<10, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                            expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+                            m, k, zero_dropped);
++    case 11:
++      return launch<11, 1>(w, w_up, w_table, w_up_table, route_w, limit,
++                           expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
++                           m, k, zero_dropped);
+     case 12:
+       return launch<12, 1>(w, w_up, w_table, w_up_table, route_w, limit,
+                            expert_bytes, ids, slots, x, x_slot, slots_per_x, y,
+@@ -2135,6 +2227,10 @@
+       return dispatch_group<10, 1>(
+           w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan,
+           slots, cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols);
++    case 11:
++      return dispatch_group<11, 1>(
++          w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan,
++          slots, cols, x, x_slot, slots_per_x, y, m, k, zero_dropped, min_cols);
+     case 12:
+       return dispatch_group<12, 1>(
+           w, w_up, w_table, w_up_table, route_w, limit, expert_bytes, plan,
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
+@@ -553,6 +553,81 @@
+   }
+ };
+ 
++/* Q3_K (110 bytes, 2-byte aligned): hmask[32], qs[64], scales[12], d.
++ * Sub-block ib is one 32-value group (half = ib >> 2, scale pair = ib & 3):
++ * qs[half*32 + lane] holds the 2-bit codes at shift 2 * (ib & 3), hmask[lane]
++ * bit ib is the sign bit, and the two signed 6-bit scales (indices 2 ib,
++ * 2 ib + 1) cover lanes 0-15 and 16-31. weight = d * scale * quant, quant in
++ * -4..3. The codes and sign bits are packed once per sub-block so decode is
++ * only shifts and multiplies. */
++template<>
++struct Format<11> {
++  static constexpr int kBytes = 110, kWords = 28;
++  static constexpr bool kAligned = false;
++  static constexpr bool kShareActivations = false;
++  struct Tables {
++    uint32_t unused;
++  };
++  static __device__ void fill(Tables&, int) {}
++  struct Sub {
++    uint32_t codes[2];
++    uint32_t signs;
++    float scale0, scale1;
++  };
++  static __device__ __forceinline__ uint32_t byte_at(const Raw<kWords>& b,
++                                                     int off) {
++    return (b.w[off >> 2] >> (8 * (off & 3))) & 0xFFu;
++  }
++  static __device__ __forceinline__ float scale_at(const Raw<kWords>& b,
++                                                   float d, int idx) {
++    const int lo = idx < 8 ? (byte_at(b, 96 + idx) & 0x0Fu)
++                           : ((byte_at(b, 96 + idx - 8) >> 4) & 0x0Fu);
++    const int hi = (byte_at(b, 96 + 8 + (idx & 3)) >> (2 * (idx >> 2))) & 0x03;
++    return d * static_cast<float>((lo | (hi << 4)) - 32);
++  }
++  static __device__ __forceinline__ Sub sub(const Raw<kWords>& b, int ib) {
++    const int half = ib >> 2, sp = ib & 3;
++    Sub s{};
++    const uint32_t shift = 2u * static_cast<uint32_t>(sp);
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      const uint32_t qw = b.w[8 + half * 8 + i];
++      const uint32_t e = (qw >> shift) & 0x03030303u;
++      const uint32_t byte = (e | (e >> 6) | (e >> 12) | (e >> 18)) & 0xFFu;
++      s.codes[i >> 2] |= byte << (8 * (i & 3));
++    }
++    uint32_t signs = 0;
++#pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      const uint32_t e = (b.w[i] >> ib) & 0x01010101u;
++      const uint32_t nibble = (e | (e >> 7) | (e >> 14) | (e >> 21)) & 0xFu;
++      signs |= nibble << (4 * i);
++    }
++    s.signs = signs;
++    const float d = half_bits(b.w[27] & 0xFFFFu);
++    s.scale0 = scale_at(b, d, 2 * ib);
++    s.scale1 = scale_at(b, d, 2 * ib + 1);
++    return s;
++  }
++  static __device__ __forceinline__ void decode(const Sub& s, int l,
++                                                const Tables&, uint32_t* out) {
++    const float sc = l < 2 ? s.scale0 : s.scale1;
++    const uint32_t codes = s.codes[l >> 1] >> ((l & 1) * 16);
++    const uint32_t signs = s.signs >> (l * 8);
++    float w[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++      const int code = static_cast<int>((codes >> (2 * j)) & 3u);
++      const int qv = code - (((signs >> j) & 1u) ? 0 : 4);
++      w[j] = sc * static_cast<float>(qv);
++    }
++    out[0] = pack_half2(w[0], w[1]);
++    out[1] = pack_half2(w[2], w[3]);
++    out[2] = pack_half2(w[4], w[5]);
++    out[3] = pack_half2(w[6], w[7]);
++  }
++};
++
+ /* MXFP4 (17-byte blocks of 32: an E8M0 exponent, then 16 qs bytes with value
+  * j in the low nibble of byte j and value j + 16 in its high nibble), eight
+  * blocks per 136-byte, word-aligned 256-value block. Sub-block ib is MXFP4
+@@ -979,6 +1054,13 @@
+                         bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+                         lo, hi, sorted);
+       break;
++    case 11:
++      if (b)
++        return 1;
++      launch_routed<11>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
++                        bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
++                        lo, hi, sorted);
++      break;
+     case 39:
+       launch_routed<39>(tile_slots, a, b, ta, tb, expert_bytes, x, x_div, rows,
+                         bounds, tiles, n_tiles, route_w, limit, y, y_half, m, k,
+--- a/src/models/deepseek41flash/kernels/rocm/mmq/ds41_mmq.hip.cpp
++++ b/src/models/deepseek41flash/kernels/rocm/mmq/ds41_mmq.hip.cpp
+@@ -368,6 +368,7 @@
+   X(GGML_TYPE_IQ3_S)            \
+   X(GGML_TYPE_IQ4_NL)           \
+   X(GGML_TYPE_Q2_K)             \
++  X(GGML_TYPE_Q3_K)             \
+   X(GGML_TYPE_Q4_K)             \
+   X(GGML_TYPE_MXFP4)
+ 
+--- a/src/models/deepseek41flash/tests/mmq_typed_test.cpp
++++ b/src/models/deepseek41flash/tests/mmq_typed_test.cpp
+@@ -37,6 +37,7 @@
+     {"IQ3_XXS", 18, 98, 256},
+     {"IQ3_S", 21, 110, 256},
+     {"Q2_K", 10, 84, 256},
++    {"Q3_K", 11, 110, 256},
+ };
+ // MXFP4 routed experts (UD-Q4_K_XL's gate, up and down; UD-Q2_K_XL's down in
+ // some layers): eight 17-byte blocks of 32 values per 256-value block, as the
+@@ -103,6 +104,8 @@
+     } else if (t.type == 10) {
+       put(80, RandomHalf(rng));  // Q2_K keeps d and dmin after its codes
+       put(82, RandomHalf(rng));
++    } else if (t.type == 11) {
++      put(108, RandomHalf(rng));  // Q3_K keeps d after its scales
+     } else {
+       put(0, RandomHalf(rng));
+       if (t.type == 13 || t.type == 12)
+@@ -301,6 +304,9 @@
+     case 10:
+       q::DequantizeQ2_K(src, dst, k);
+       return true;
++    case 11:
++      q::DequantizeQ3_K(src, dst, k);
++      return true;
+     case 12:
+       q::DequantizeQ4_K(src, dst, k);
+       return true;
+--- a/src/models/deepseek41flash/tests/weights_layout_test.cpp
++++ b/src/models/deepseek41flash/tests/weights_layout_test.cpp
+@@ -38,7 +38,7 @@
+       {"F32", DS41_TENSOR_F32},         {"BF16", DS41_TENSOR_BF16},
+       {"Q8_0", DS41_TENSOR_Q8_0},       {"Q5_K", DS41_TENSOR_Q5_K},
+       {"Q6_K", DS41_TENSOR_Q6_K},       {"Q2_K", DS41_TENSOR_Q2_K},
+-      {"Q4_K", DS41_TENSOR_Q4_K},       {"IQ1_S", DS41_TENSOR_IQ1_S},
++      {"Q3_K", DS41_TENSOR_Q3_K},       {"Q4_K", DS41_TENSOR_Q4_K},       {"IQ1_S", DS41_TENSOR_IQ1_S},
+       {"IQ2_XXS", DS41_TENSOR_IQ2_XXS}, {"IQ2_XS", DS41_TENSOR_IQ2_XS},
+       {"IQ2_S", DS41_TENSOR_IQ2_S},     {"IQ3_XXS", DS41_TENSOR_IQ3_XXS},
+       {"IQ3_S", DS41_TENSOR_IQ3_S},     {"MXFP4", DS41_TENSOR_MXFP4},
+@@ -158,12 +158,18 @@
+   refuses("an IQ3_S gate", "blk.7.ffn_gate_exps.weight", DS41_TENSOR_IQ3_S);
+   refuses("an IQ3_S up", "blk.7.ffn_up_exps.weight", DS41_TENSOR_IQ3_S);
+   refuses("a Q2_K gate", "blk.7.ffn_gate_exps.weight", DS41_TENSOR_Q2_K);
++  refuses("a Q3_K gate", "blk.7.ffn_gate_exps.weight", DS41_TENSOR_Q3_K);
+   refuses("a Q4_K down", "blk.7.ffn_down_exps.weight", DS41_TENSOR_Q4_K);
+   refuses(
+       "a gate that differs from its up", "blk.7.ffn_gate_exps.weight",
+       gate == DS41_TENSOR_IQ2_XXS ? DS41_TENSOR_IQ2_S : DS41_TENSOR_IQ2_XXS);
+   refuses("an MXFP4 shared expert", "blk.7.ffn_up_shexp.weight",
+           DS41_TENSOR_MXFP4);
++
++  Directory q3k(ReadTable(file));
++  q3k.Find("blk.7.ffn_down_exps.weight")->type = DS41_TENSOR_Q3_K;
++  auto q3k_weights = std::make_unique<ds41_weights>();
++  Expect(Bind(q3k, q3k_weights.get()).empty(), file + " binds a Q3_K down");
+ }
+ 
+ // The fixture of each build the lock installs: the weights directory of a

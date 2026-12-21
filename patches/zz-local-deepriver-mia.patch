@@ -1,0 +1,462 @@
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
+@@ -490,6 +490,13 @@
+ int ds41_v41_route(const float* logits, const float* bias, int32_t* ids,
+                    float* weights, uint32_t n_experts, uint32_t k,
+                    float route_scale, uint32_t n);
++/* Lossy top-p tail prune: keep experts with rank < min_k or cumulative
++ * higher-ranked mass < topp; dropped slots get id -1 and zero weight, kept
++ * weights are renormalized. topp outside (0,1) is exactly ds41_v41_route. */
++int ds41_v41_route_ex(const float* logits, const float* bias, int32_t* ids,
++                      float* weights, uint32_t n_experts, uint32_t k,
++                      float route_scale, uint32_t n, float topp,
++                      uint32_t min_k);
+ /* Decode BF16 router matvec + top-k route for n <= 32 tokens and
+  * n_experts <= 512. Writes logits as matmul_bf16_vec8 and selects ids/weights
+  * bit-identically to ds41_v41_route. Runs on `stream`. */
+@@ -499,6 +506,11 @@
+                                uint32_t n_experts, uint32_t dim, uint32_t k,
+                                float route_scale, uint32_t n,
+                                hipStream_t stream);
++int ds41_v41_router_bf16_route_ex(
++    const uint16_t* w, const float* x, float* logits, const float* bias,
++    int32_t* ids, float* weights, uint32_t n_experts, uint32_t dim, uint32_t k,
++    float route_scale, uint32_t n, hipStream_t stream, float topp,
++    uint32_t min_k);
+ 
+ /* out[s, i] = weight[s] * silu(min(gate, limit)) * clamp(up, -limit, limit);
+  * weight may be NULL. */
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
+@@ -3921,10 +3921,68 @@
+ }
+ constexpr uint32_t kRouteMaxExperts = 512, kRouteMaxK = 16,
+                    kRouteWaves = kRouteMaxExperts / 32;
++/* Optional lossy top-p tail pruning (Mia recipe EXPERT_TOPP analogue): keep
++ * experts with rank < min_k or cumulative higher-ranked mass < topp; dropped
++ * slots become -1 (the kernels and expert store already zero -1 rows), and
++ * kept weights are renormalized to sum route_scale. topp outside (0,1) leaves
++ * the exact route unchanged. */
++__device__ __forceinline__ void route_finish_lane0(
++    int32_t* ids, float* weights, const int32_t* picked_id,
++    const float* picked, uint32_t k, float route_scale, float topp,
++    uint32_t min_k) {
++  float total = 0.0f;
++#pragma unroll
++  for (uint32_t s = 0; s < kRouteMaxK; ++s)
++    if (s < k) total += picked[s];
++  uint32_t keep_min = min_k < 1u ? 1u : (min_k > k ? k : min_k);
++  bool keep[kRouteMaxK];
++#pragma unroll
++  for (uint32_t s = 0; s < kRouteMaxK; ++s) keep[s] = s < k;
++  float kept_total = total;
++  if (topp > 0.0f && topp < 1.0f && k > 1u && keep_min < k) {
++    uint32_t rank[kRouteMaxK];
++#pragma unroll
++    for (uint32_t s = 0; s < kRouteMaxK; ++s) {
++      uint32_t r = 0;
++      if (s < k)
++#pragma unroll
++        for (uint32_t j = 0; j < kRouteMaxK; ++j)
++          if (j < k)
++            r += (picked[j] > picked[s]) || (picked[j] == picked[s] && j < s);
++      rank[s] = r;
++    }
++#pragma unroll
++    for (uint32_t s = 0; s < kRouteMaxK; ++s) {
++      if (s >= k) break;
++      if (rank[s] >= keep_min) {
++        float excl = 0.0f;
++#pragma unroll
++        for (uint32_t j = 0; j < kRouteMaxK; ++j)
++          if (j < k && rank[j] < rank[s]) excl += picked[j];
++        if (!(excl / (total + 1.0e-20f) < topp)) keep[s] = false;
++      }
++    }
++    kept_total = 0.0f;
++#pragma unroll
++    for (uint32_t s = 0; s < kRouteMaxK; ++s)
++      if (s < k && keep[s]) kept_total += picked[s];
++  }
++#pragma unroll
++  for (uint32_t s = 0; s < kRouteMaxK; ++s) {
++    if (s >= k) break;
++    if (keep[s]) {
++      ids[s] = picked_id[s];
++      weights[s] = picked[s] / (kept_total + 1.0e-20f) * route_scale;
++    } else {
++      ids[s] = -1;
++      weights[s] = 0.0f;
++    }
++  }
++}
+ __global__ void __launch_bounds__(kRouteMaxExperts)
+     route_kernel(const float* all_logits, const float* bias, int32_t* all_ids,
+                  float* all_weights, uint32_t n_experts, uint32_t k,
+-                 float route_scale) {
++                 float route_scale, float topp, uint32_t min_k) {
+   __shared__ float cand_v[kRouteWaves][kRouteMaxK];
+   __shared__ float cand_s[kRouteWaves][kRouteMaxK];
+   __shared__ uint32_t cand_i[kRouteWaves][kRouteMaxK];
+@@ -3984,6 +4042,7 @@
+     }
+   }
+   float picked[kRouteMaxK];
++  int32_t picked_id[kRouteMaxK];
+   for (uint32_t s = 0; s < k; s++) {
+     float v = -INFINITY, sc = 0.0f;
+     uint32_t at = 0xffffffffu;
+@@ -4011,16 +4070,11 @@
+         ci[j] = 0xffffffffu;
+       }
+     picked[s] = sc;
+-    if (lane == 0)
+-      ids[s] = (int32_t)at;
+-  }
+-  if (lane == 0) {
+-    float sum = 0.0f;
+-    for (uint32_t s = 0; s < k; s++)
+-      sum += picked[s];
+-    for (uint32_t s = 0; s < k; s++)
+-      weights[s] = picked[s] / (sum + 1.0e-20f) * route_scale;
++    picked_id[s] = (int32_t)at;
+   }
++  if (lane == 0)
++    route_finish_lane0(ids, weights, picked_id, picked, k, route_scale, topp,
++                       min_k);
+ }
+ 
+ __global__ void swiglu_kernel(const float* gate, const float* up,
+@@ -4860,17 +4914,27 @@
+   return launch_ok("attention qrope");
+ }
+ 
+-extern "C" int ds41_v41_route(const float* logits, const float* bias,
+-                              int32_t* ids, float* weights, uint32_t n_experts,
+-                              uint32_t k, float route_scale, uint32_t n) {
++extern "C" int ds41_v41_route_ex(const float* logits, const float* bias,
++                                 int32_t* ids, float* weights,
++                                 uint32_t n_experts, uint32_t k,
++                                 float route_scale, uint32_t n, float topp,
++                                 uint32_t min_k) {
+   if (n_experts == 0 || n_experts > kRouteMaxExperts || k == 0 ||
+       k > kRouteMaxK)
+     return 1;
+   route_kernel<<<n, (n_experts + 31) / 32 * 32>>>(logits, bias, ids, weights,
+-                                                  n_experts, k, route_scale);
++                                                  n_experts, k, route_scale,
++                                                  topp, min_k);
+   return launch_ok("route");
+ }
+ 
++extern "C" int ds41_v41_route(const float* logits, const float* bias,
++                              int32_t* ids, float* weights, uint32_t n_experts,
++                              uint32_t k, float route_scale, uint32_t n) {
++  return ds41_v41_route_ex(logits, bias, ids, weights, n_experts, k,
++                           route_scale, n, 0.0f, 0u);
++}
++
+ extern "C" int ds41_v41_swiglu(const float* gate, const float* up,
+                                const float* weight, float* out, uint32_t rows,
+                                uint32_t n, float limit) {
+@@ -5115,7 +5179,8 @@
+                                     float* logits, const float* bias,
+                                     int32_t* ids, float* weights,
+                                     uint32_t n_experts, uint32_t dim,
+-                                    uint32_t k, float route_scale) {
++                                    uint32_t k, float route_scale, float topp,
++                                    uint32_t min_k) {
+   constexpr uint32_t kThreads = 128;
+   constexpr uint32_t kWaves = kThreads / 32;
+   constexpr uint32_t kPerT = (kRouteMaxExperts + kThreads - 1u) / kThreads;
+@@ -5230,6 +5295,7 @@
+     }
+   }
+   float picked[kRouteMaxK];
++  int32_t picked_id[kRouteMaxK];
+   for (uint32_t s = 0; s < k; s++) {
+     float v = -INFINITY, sc = 0.0f;
+     uint32_t at = 0xffffffffu;
+@@ -5257,16 +5323,11 @@
+         ci[j] = 0xffffffffu;
+       }
+     picked[s] = sc;
+-    if (lane == 0)
+-      ids[s] = (int32_t)at;
+-  }
+-  if (lane == 0) {
+-    float sum = 0.0f;
+-    for (uint32_t s = 0; s < k; s++)
+-      sum += picked[s];
+-    for (uint32_t s = 0; s < k; s++)
+-      weights[s] = picked[s] / (sum + 1.0e-20f) * route_scale;
++    picked_id[s] = (int32_t)at;
+   }
++  if (lane == 0)
++    route_finish_lane0(ids, weights, picked_id, picked, k, route_scale, topp,
++                       min_k);
+ }
+ 
+ /* The DS41 embedding width, whose router rows the matvec preloads. */
+@@ -5376,12 +5437,11 @@
+   return launch_ok("hc expand sum collapse norm");
+ }
+ 
+-extern "C" int ds41_v41_router_bf16_route(const uint16_t* w, const float* x,
+-                                          float* logits, const float* bias,
+-                                          int32_t* ids, float* weights,
+-                                          uint32_t n_experts, uint32_t dim,
+-                                          uint32_t k, float route_scale,
+-                                          uint32_t n, hipStream_t stream) {
++extern "C" int ds41_v41_router_bf16_route_ex(
++    const uint16_t* w, const float* x, float* logits, const float* bias,
++    int32_t* ids, float* weights, uint32_t n_experts, uint32_t dim, uint32_t k,
++    float route_scale, uint32_t n, hipStream_t stream, float topp,
++    uint32_t min_k) {
+   if (n == 0)
+     return 0;
+   if (n > DS41_V41_ROUTER_FUSED_MAX_TOKENS || n_experts == 0 ||
+@@ -5391,7 +5451,8 @@
+   if (n == 1) {
+     const uint32_t gx = (n_experts + 3u) / 4u;
+     router_bf16_route_single_kernel<<<gx, 128, 0, stream>>>(
+-        w, x, logits, bias, ids, weights, n_experts, dim, k, route_scale);
++        w, x, logits, bias, ids, weights, n_experts, dim, k, route_scale, topp,
++        min_k);
+     return launch_ok("router bf16 route");
+   }
+   const uint32_t threads = (n_experts + 31u) / 32u * 32u;
+@@ -5405,6 +5466,17 @@
+         <<<dim3(gx, (n + 7u) / 8u), threads, 0, stream>>>(w, x, logits,
+                                                           n_experts, dim, n);
+   route_kernel<<<n, threads, 0, stream>>>(logits, bias, ids, weights, n_experts,
+-                                          k, route_scale);
++                                          k, route_scale, topp, min_k);
+   return launch_ok("router bf16 route");
+ }
++
++extern "C" int ds41_v41_router_bf16_route(const uint16_t* w, const float* x,
++                                          float* logits, const float* bias,
++                                          int32_t* ids, float* weights,
++                                          uint32_t n_experts, uint32_t dim,
++                                          uint32_t k, float route_scale,
++                                          uint32_t n, hipStream_t stream) {
++  return ds41_v41_router_bf16_route_ex(w, x, logits, bias, ids, weights,
++                                       n_experts, dim, k, route_scale, n,
++                                       stream, 0.0f, 0u);
++}
+--- a/src/models/deepseek41flash/runtime/expert_store.cpp
++++ b/src/models/deepseek41flash/runtime/expert_store.cpp
+@@ -24,6 +24,17 @@
+ namespace {
+ 
+ constexpr uint64_t kGiB = 1ull << 30;
++
++uint32_t wide_prefill_cap_rows() {
++  static const uint32_t rows = [] {
++    const char* e = std::getenv("DS41_WIDE_PREFILL_ROWS");
++    long v = e ? std::strtol(e, nullptr, 10) : DS41_WIDE_PREFILL_BATCH;
++    if (v < DS41_DEFAULT_PREFILL_BATCH) v = DS41_DEFAULT_PREFILL_BATCH;
++    if (v > DS41_WIDE_PREFILL_BATCH) v = DS41_WIDE_PREFILL_BATCH;
++    return static_cast<uint32_t>(v / 16 * 16);
++  }();
++  return rows;
++}
+ /* Headroom kept above the cache for everything allocated after it, when the
+  * cache is sized before the sessions exist (tools, benches): the shared batch
+  * scratch (~1.4 GiB at 1M context), one session's FP4 state (~0.9 GiB at 1M)
+@@ -141,7 +152,7 @@
+   layout.experts = owner->n_expert;
+   layout.top_k = DS41_N_EXPERT_USED;
+   layout.pieces = 3;
+-  layout.max_batch_tokens = DS41_WIDE_PREFILL_BATCH;
++  layout.max_batch_tokens = wide_prefill_cap_rows();
+   layout.table_experts = DS41_MAX_EXPERT;  // kernels index a fixed-width table
+   layout.layers.resize(DS41_N_LAYER);
+   for (uint32_t layer = 0; layer < DS41_N_LAYER; ++layer) {
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp
+@@ -54,6 +54,44 @@
+ constexpr uint32_t kEngramIn = DS41_ENGRAM_COLS * DS41_ENGRAM_HEAD_DIM;
+ constexpr uint32_t kEngramOut = kDim * (kHc + 1);
+ constexpr uint32_t kMinCapacity = 16;  // the smallest batch capacity
++
++/* Optional lossy backbone MoE top-p pruning (Mia recipe EXPERT_TOPP analogue).
++ * DS41_EXPERT_TOPP in (0,1) enables it; DS41_EXPERT_MIN_K defaults to 3.
++ * Unset/out of range leaves the exact router unchanged. */
++struct RoutePruneSettings {
++  float topp = 0.0f;
++  uint32_t min_k = 3;
++};
++/* Optional cap on the wide-prefill capacity (Mia- recipe memory reclaim
++ * analogue): DS41_WIDE_PREFILL_ROWS in [2048,16384], rounded down to 16.
++ * A smaller cap maps fewer transient rows and lets the planner grant a larger
++ * expert cache; prompts above it simply take more wide passes. */
++uint64_t wide_prefill_cap_rows() {
++  static const uint64_t rows = [] {
++    const char* e = std::getenv("DS41_WIDE_PREFILL_ROWS");
++    long v = e ? std::strtol(e, nullptr, 10) : DS41_WIDE_PREFILL_BATCH;
++    if (v < DS41_DEFAULT_PREFILL_BATCH) v = DS41_DEFAULT_PREFILL_BATCH;
++    if (v > DS41_WIDE_PREFILL_BATCH) v = DS41_WIDE_PREFILL_BATCH;
++    return static_cast<uint64_t>(v / 16 * 16);
++  }();
++  return rows;
++}
++
++const RoutePruneSettings& backbone_route_prune() {
++  static const RoutePruneSettings p = [] {
++    RoutePruneSettings r;
++    if (const char* v = std::getenv("DS41_EXPERT_TOPP")) {
++      const double x = std::atof(v);
++      if (x > 0.0 && x < 1.0) r.topp = static_cast<float>(x);
++    }
++    if (const char* v = std::getenv("DS41_EXPERT_MIN_K")) {
++      const long n = std::strtol(v, nullptr, 10);
++      if (n >= 1 && n <= 16) r.min_k = static_cast<uint32_t>(n);
++    }
++    return r;
++  }();
++  return p;
++}
+ /* Bytes per FP4 compressed row (ds41_fp4_rows): KV block 16, index-K block 32.
+  */
+ constexpr uint32_t kCompCodeBytes = kHeadDim / 2,
+@@ -2227,18 +2265,21 @@
+   const uint32_t used = DS41_N_EXPERT_USED;
+   const uint64_t rows = (uint64_t)d->capacity * DS41_N_EXPERT_USED;
+   int32_t* ids = d->pred_pinned + (size_t)target * rows;
++  const RoutePruneSettings& prune = backbone_route_prune();
+   const bool routed =
+       w->router_bf16 && n <= d->decode_rows &&
+               n <= DS41_V41_ROUTER_FUSED_MAX_TOKENS
+-          ? ds41_v41_router_bf16_route(
++          ? ds41_v41_router_bf16_route_ex(
+                 w->router_bf16 + (uint64_t)target * n_expert(d) * DS41_N_EMBD,
+                 d->xn, d->router, f32(d, nl->ffn_exp_probs_b), d->pred_ids,
+                 d->pred_w, n_expert(d), DS41_N_EMBD, used,
+-                DS41_EXPERT_WEIGHT_SCALE, n, nullptr) == 0
++                DS41_EXPERT_WEIGHT_SCALE, n, nullptr, prune.topp,
++                prune.min_k) == 0
+           : (router_logits(d, target, n) &&
+-             ds41_v41_route(d->router, f32(d, nl->ffn_exp_probs_b), d->pred_ids,
+-                            d->pred_w, n_expert(d), used,
+-                            DS41_EXPERT_WEIGHT_SCALE, n) == 0);
++             ds41_v41_route_ex(d->router, f32(d, nl->ffn_exp_probs_b),
++                               d->pred_ids, d->pred_w, n_expert(d), used,
++                               DS41_EXPERT_WEIGHT_SCALE, n, prune.topp,
++                               prune.min_k) == 0);
+   if (!routed ||
+       hipMemcpyAsync(ids, d->pred_ids, (size_t)n * used * sizeof(int32_t),
+                      hipMemcpyDeviceToHost, nullptr) != hipSuccess ||
+@@ -2338,6 +2379,7 @@
+                            d->engine->expert_store && small && !tp &&
+                            !d->tracing &&
+                            !(il + 1 == DS41_N_LAYER && d->last_ffn_rows < n);
++  const RoutePruneSettings& route_prune = backbone_route_prune();
+   if (fused_router) {
+     hipStream_t stream = side_router ? d->router_stream : nullptr;
+     hipEvent_t start = input_ready ? input_ready : d->router_start;
+@@ -2345,18 +2387,19 @@
+         ((!input_ready && hipEventRecord(start, nullptr) != hipSuccess) ||
+          hipStreamWaitEvent(stream, start, 0) != hipSuccess))
+       return false;
+-    if (ds41_v41_router_bf16_route(
++    if (ds41_v41_router_bf16_route_ex(
+             w->router_bf16 + (uint64_t)il * n_expert(d) * DS41_N_EMBD, d->xn,
+             d->router, f32(d, l->ffn_exp_probs_b), d->route_ids, d->route_w,
+             n_expert(d), DS41_N_EMBD, used, DS41_EXPERT_WEIGHT_SCALE, n,
+-            stream) ||
++            stream, route_prune.topp, route_prune.min_k) ||
+         (side_router && hipEventRecord(d->routes_ready, stream) != hipSuccess))
+       return false;
+   } else {
+     if (!router_logits(d, il, n) ||
+-        ds41_v41_route(d->router, f32(d, l->ffn_exp_probs_b), d->route_ids,
+-                       d->route_w, n_expert(d), used, DS41_EXPERT_WEIGHT_SCALE,
+-                       n))
++        ds41_v41_route_ex(d->router, f32(d, l->ffn_exp_probs_b), d->route_ids,
++                          d->route_w, n_expert(d), used,
++                          DS41_EXPERT_WEIGHT_SCALE, n, route_prune.topp,
++                          route_prune.min_k))
+       return false;
+   }
+   /* Image positions select with the image bias (the gate's bias_vl). */
+@@ -2366,10 +2409,11 @@
+     if (lo >= hi)
+       continue;
+     const uint64_t r = lo - d->pos;
+-    if (ds41_v41_route(d->router + r * n_expert(d),
+-                       d->engine->image_bias + (uint64_t)il * n_expert(d),
+-                       d->route_ids + r * used, d->route_w + r * used,
+-                       n_expert(d), used, DS41_EXPERT_WEIGHT_SCALE, hi - lo))
++    if (ds41_v41_route_ex(d->router + r * n_expert(d),
++                          d->engine->image_bias + (uint64_t)il * n_expert(d),
++                          d->route_ids + r * used, d->route_w + r * used,
++                          n_expert(d), used, DS41_EXPERT_WEIGHT_SCALE,
++                          hi - lo, route_prune.topp, route_prune.min_k))
+       return false;
+   }
+   /* Rows whose last-layer output nothing reads skip their routed experts:
+@@ -3490,7 +3534,7 @@
+    * batch's smaller buffers are allocated wide; the score groups stay narrow.
+    */
+   const uint64_t wide_cap =
+-      engine->expert_store ? DS41_WIDE_PREFILL_BATCH : kMaxBatch;
++      engine->expert_store ? wide_prefill_cap_rows() : kMaxBatch;
+   const bool wide = ok && !engine->tp &&
+                     cap == engine->prefill_batch / 16 * 16 && cap < wide_cap;
+   const uint64_t wcap = wide ? wide_cap : cap;
+--- a/src/models/deepseek41flash/runtime/v41_dspark.cpp
++++ b/src/models/deepseek41flash/runtime/v41_dspark.cpp
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ #include <gufo/ext/platform/fs.hpp>
+ #include <vector>
+@@ -17,6 +18,29 @@
+ 
+ namespace {
+ 
++/* Optional proposal-only DSpark MoE top-p pruning: DS41_DS_EXPERT_TOPP in
++ * (0,1), DS41_DS_EXPERT_MIN_K defaults to 2. Output quality is unchanged
++ * because the target verifies every draft; unset leaves routes exact. */
++struct DSparkPruneSettings {
++  float topp = 0.0f;
++  uint32_t min_k = 2;
++};
++const DSparkPruneSettings& dspark_route_prune() {
++  static const DSparkPruneSettings p = [] {
++    DSparkPruneSettings r;
++    if (const char* v = std::getenv("DS41_DS_EXPERT_TOPP")) {
++      const double x = std::atof(v);
++      if (x > 0.0 && x < 1.0) r.topp = static_cast<float>(x);
++    }
++    if (const char* v = std::getenv("DS41_DS_EXPERT_MIN_K")) {
++      const long n = std::strtol(v, nullptr, 10);
++      if (n >= 1 && n <= 16) r.min_k = static_cast<uint32_t>(n);
++    }
++    return r;
++  }();
++  return p;
++}
++
+ constexpr uint32_t kHc = DS41_N_HC;
+ constexpr uint32_t kDim = DS41_N_EMBD;
+ constexpr uint32_t kHeadDim = DS41_N_HEAD_DIM;
+@@ -460,9 +484,11 @@
+       routed_f16_ok(gu_type) && routed_f16_ok((int)st.down_exps.type) &&
+       expert_block_bytes(gu_type) != 0 &&
+       expert_block_bytes(st.down_exps.type) != 0;
++  const DSparkPruneSettings& prune = dspark_route_prune();
+   if (!lin_rows(st.gate_inp, s.xn, s.router, n) ||
+-      ds41_v41_route(s.router, f32(st.probs_b), s.route_ids, s.route_w,
+-                     DS41_DSPARK_EXPERTS, kRouted, DS41_EXPERT_WEIGHT_SCALE, n))
++      ds41_v41_route_ex(s.router, f32(st.probs_b), s.route_ids, s.route_w,
++                        DS41_DSPARK_EXPERTS, kRouted, DS41_EXPERT_WEIGHT_SCALE,
++                        n, prune.topp, prune.min_k))
+     return false;
+   /* For concurrent DSpark batches wider than the 16-row GEMV plan (C4=20,
+    * C8=40), run the full routed MoE in one FP16 WMMA pass instead of 2-3

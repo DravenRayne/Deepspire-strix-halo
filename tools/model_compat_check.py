@@ -362,25 +362,43 @@ def main(argv=None):
     if args.dspark:
         d = inspect(args.dspark, keep_arrays=True)
         dkv = d["kv"]
-        c.check(dkv.get("general.architecture") == "dflash", "dspark arch")
-        c.check(dkv.get("dflash.block_count") == DSPARK_STAGES, "dspark stages")
-        c.check(dkv.get("dflash.block_size") == DSPARK_BLOCK, "dspark block size")
-        c.check(dkv.get("dflash.expert_count") == DSPARK_EXPERTS, "dspark experts")
-        c.check(dkv.get("dflash.expert_used_count") == DSPARK_EXPERTS_USED,
+        arch = dkv.get("general.architecture")
+        lucebox = arch == "deepseek41-dflash-draft"
+        c.check(arch == "dflash" or lucebox, "dspark arch")
+        kp = arch + "."
+        c.check(dkv.get(kp + "block_count") == DSPARK_STAGES, "dspark stages")
+        c.check(dkv.get(kp + ("dflash.block_size" if lucebox else "block_size")) == DSPARK_BLOCK,
+                "dspark block size")
+        c.check(dkv.get(kp + "expert_count") == DSPARK_EXPERTS, "dspark experts")
+        c.check(dkv.get(kp + "expert_used_count") == DSPARK_EXPERTS_USED,
                 "dspark used experts")
-        c.check(array_values(dkv, "dflash.target_layers") == list(DSPARK_TARGET_LAYERS),
-                f"dspark target layers {array_values(dkv, 'dflash.target_layers')}")
-        mask = dkv.get("dflash.mask_token_id", dkv.get("tokenizer.ggml.mask_token_id"))
+        target_key = kp + ("dflash.target_layer_ids" if lucebox else "target_layers")
+        c.check(array_values(dkv, target_key) == list(DSPARK_TARGET_LAYERS),
+                f"dspark target layers {array_values(dkv, target_key)}")
+        mask = dkv.get(kp + "dflash.mask_token_id",
+                       dkv.get(kp + "mask_token_id",
+                               dkv.get("tokenizer.ggml.mask_token_id")))
         c.check(mask == DSPARK_NOISE_TOKEN, f"dspark mask token {mask}")
         names = {t["name"]: t for t in d["tensors"]}
         c.check(len(names) == d["n_tensors"], "dspark tensor names unique")
-        for n, dims in {
-            "fc.weight": (len(DSPARK_TARGET_LAYERS) * N_EMBD, N_EMBD),
-            "enc.output_norm.weight": (N_EMBD,),
-            "markov_w1.weight": (DSPARK_MARKOV_RANK, N_VOCAB),
-            "markov_w2.weight": (DSPARK_MARKOV_RANK, N_VOCAB),
-            "conf_proj.weight": (N_EMBD + DSPARK_MARKOV_RANK, 1),
-        }.items():
+        if lucebox:
+            top = {
+                "dflash.fc.weight": (len(DSPARK_TARGET_LAYERS) * N_EMBD, N_EMBD),
+                "dflash.hidden_norm.weight": (N_EMBD,),
+                "output_norm.weight": (N_EMBD,),
+                "dflash.dspark.markov.w1": (DSPARK_MARKOV_RANK, N_VOCAB),
+                "dflash.dspark.markov.w2": (DSPARK_MARKOV_RANK, N_VOCAB),
+                "dflash.dspark.confidence.weight": (N_EMBD + DSPARK_MARKOV_RANK,),
+            }
+        else:
+            top = {
+                "fc.weight": (len(DSPARK_TARGET_LAYERS) * N_EMBD, N_EMBD),
+                "enc.output_norm.weight": (N_EMBD,),
+                "markov_w1.weight": (DSPARK_MARKOV_RANK, N_VOCAB),
+                "markov_w2.weight": (DSPARK_MARKOV_RANK, N_VOCAB),
+                "conf_proj.weight": (N_EMBD + DSPARK_MARKOV_RANK, 1),
+            }
+        for n, dims in top.items():
             t = names.get(n)
             c.check(t is not None and tuple(t["dims"]) == dims,
                     f"dspark {n}: {None if t is None else t['dims']} != {dims}")

@@ -234,8 +234,17 @@ def main(argv=None):
     # Upstream maps the extra rows of a 16K-row wide prompt on demand; when
     # the default batch is already 16K rows no extra wide allocation exists.
     pb = args.prefill_batch or 2048
-    wide_scale = max(0.0, min(1.25, (WIDE_PREFILL_BATCH - pb) /
-                               (WIDE_PREFILL_BATCH - 2048))) if pb < WIDE_PREFILL_BATCH else 0.0
+    # Optional wide-prefill capacity cap from the engine (DS41_WIDE_PREFILL_ROWS):
+    # maps fewer transient rows and leaves the reclaimed room to the expert cache.
+    wide_cap = WIDE_PREFILL_BATCH
+    raw_cap = os.environ.get("DS41_WIDE_PREFILL_ROWS", "").strip()
+    if raw_cap:
+        try:
+            wide_cap = max(2048, min(WIDE_PREFILL_BATCH, int(raw_cap) // 16 * 16))
+        except ValueError:
+            wide_cap = WIDE_PREFILL_BATCH
+    wide_scale = max(0.0, min(1.25, (wide_cap - pb) /
+                               (WIDE_PREFILL_BATCH - 2048))) if pb < wide_cap else 0.0
     wide_scratch = int(WIDE_PREFILL_SCRATCH_GIB * GIB * wide_scale)
     dspark_bytes = 0
     if args.dspark:
