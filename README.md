@@ -19,8 +19,8 @@ Current verified state (2026-12-21):
 - Expert cache: **device pages** (~89–91 GiB, explicit cache budget), seed
   load **17.0–18.1 s** (`map≈1.5–1.9s`, `read≈13.2s`); persisted routing
   hotness sidecar keeps first requests after restart within ~1–2% of warm
-- Local patches: **11** applied by `scripts/prepare-source.sh`
-  (5 base DeepRiver + 6 fork/local patches)
+- Local patches: **12** applied by `scripts/prepare-source.sh`
+  (5 base DeepRiver + 7 fork/local patches)
 - `scripts/check-publication.sh`: **OK**
 
 For the fork-specific patch history and rationale, see
@@ -104,7 +104,8 @@ CACHE_RAM_BYTES=1073741824
 
 DS41_DS_EXPERT_TOPP=0.60
 DS41_DS_EXPERT_MIN_K=2
-DS41_WIDE_PREFILL_ROWS=4096
+DS41_WIDE_PREFILL_ROWS=9216
+DS41_WIDE_SPLIT=1
 DSPARK_ENABLED=1
 ```
 
@@ -133,6 +134,7 @@ this tree under the local switcher; the repository build installs
 | `zzzz-local-deepriver-upstream-v044.patch` | Selected Gufo v0.44.0 fixes: tokenizer pre-tokenization (`a999e639`), LDS activation-chunk permutation (`481dc4ab`), host-cache GTT budget fix (`14f0789a`), expert-store ClassLRU/ranked near-miss recency (`f62f7edc`), chained decode launches and Engram/embedding read-ahead (`c8c2f019`) |
 | `zzzzz-local-deepriver-strix-device-pages.patch` | Allows the expert cache to use 2 MiB device pages on this Strix Halo when the explicit cache budget fits the GTT heap plus a 4 GiB reserve; restores fast, stable startup mapping and keeps cache pages non-swappable |
 | `zzzzzz-local-deepriver-hotness.patch` | Counts live routed `(layer,expert)` pairs into a fingerprint-keyed `<first-shard>.expert-hotness` sidecar on graceful stop, verifies it on the next start and blends it into the cache seed ranking; `DS41_EXPERT_HOTNESS=0` disables, `DS41_EXPERT_HOTNESS=<path>` overrides |
+| `zzzzzzz-local-deepriver-bounded-wide-prefill.patch` | `DS41_WIDE_SPLIT=1`: bounded wide-pass layout — attention/Engram/score/candidate scratch stays at the 2048-row narrow batch and runs in row slices, while the group-wide streams and exact slot-ordered MoE buffers are VMM-mapped for up to `DS41_WIDE_PREFILL_ROWS` (9216 active) rows; bit-identical greedy/logprobs, ~2.65 GiB transient scratch at cap 9216; LoRA/exact/trace prompts keep the narrow pass path |
 
 The Q3_K kernel support remains useful for IQ2_XS/other mixed builds, but the
 active manifest is back on the pinned IQ2_XXS pack.

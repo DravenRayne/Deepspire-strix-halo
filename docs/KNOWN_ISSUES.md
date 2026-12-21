@@ -19,7 +19,7 @@ a workflow or a number; **low** = cosmetic or bounded.
 | DR-07 | DSpark is useless, and can be slower, on low-acceptance prose | medium | open, measured |
 | DR-08 | Long-context retrieval is single-fact only (validated 32K–1M, depth 0.5 at 1M in v0.5) | medium | validated-with-limits |
 | DR-09 | First load is SSD-bound (17–18 s on device pages; historical 92–102 s) | low | mitigated in fork, measured |
-| DR-10 | Wide prefill maps transient scratch (active fork cap 4096 rows ≈ 1.4 GiB; upstream 16K worst case 9.5 GiB) | low | open, budgeted |
+| DR-10 | Wide prefill maps transient scratch (active bounded layout cap 9216 rows ≈ 2.65 GiB; old layout cap 4096 ≈ 1.4 GiB; upstream 16K worst case 9.5 GiB) | low | mitigated in fork (bounded wide layout), budgeted |
 | DR-11 | No thermal or power data | low | open, not measured |
 | DR-12 | A second GPU workload collapses the expert cache | medium | open, gated by preflight |
 | DR-13 | Custom v0.4 LoRA attention guard | low | **superseded** in v0.5 by upstream request-scoped LoRA |
@@ -249,28 +249,34 @@ explicit cache budget does not fit the GTT heap with the 4 GiB reserve).
 
 ---
 
-## DR-10 — Wide prefill maps transient scratch (fork cap 4096 rows ≈ 1.4 GiB)
+## DR-10 — Wide prefill maps transient scratch (bounded layout cap 9216 rows ≈ 2.65 GiB; old layout cap 4096 ≈ 1.4 GiB)
 
 **Symptom.** While a long prompt runs, the partial mapping maps the extra rows
 up to `DS41_WIDE_PREFILL_ROWS` (upstream default 16,384 rows: about 2.1 GiB for
 a 4K prompt, up to ~9.5 GiB for a >=16K prompt; measured 9358–9574 MiB at
-32K–1M context). The active lab fork caps this at **4096 rows** (~1.4 GiB
-mapped transiently per long prompt; the log reports `batch scratch 2048 rows,
-4096 for long prompts (1400 MiB while they run)`). The mapping is released when
+32K–1M context). With `DS41_WIDE_SPLIT=0` (old monolithic layout) the lab
+caps this at 4096 rows (~1.4 GiB transient). With the active bounded layout
+(`DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`) attention, Engram,
+candidate and score scratch stay at 2048 rows, and only the group-wide streams
+plus the exact-MoE buffers (~0.38 MiB per extra row) are mapped: **2.65 GiB**
+at the 9216-row prompt cap (the log reports `split batch scratch 2048 rows,
+9216 for long prompts (2716 MiB while they run)`). The mapping is released when
 the prompt ends; the v0.4 30-minute persistent retention is superseded.
 
 **Impact.** A long prompt needs wide-row memory; BlackRiver's always-on wide
 policy maps it even on cache-heavy models. `tools/memory_budget.py` honors
-`DS41_WIDE_PREFILL_ROWS`; upstream reserves the 9.5 GiB worst case so
-RuntimeAdmission headroom is not consumed. Enlarging the cap beyond 4096 was
-measured and rejected on the lab machine: 8192/16384 caps gave +5–10% on
-16–33K fresh prefill but cost 4.1–7.0 GiB scratch, regressed 4–8.5K prompts by
-2–11% and cold 8.5K by 36%, and shrank the expert cache when not
-budget-decoupled; a memory-bounded layer-major redesign remains open.
+`DS41_WIDE_PREFILL_ROWS` and the small bounded-layout margin; upstream reserves
+the 9.5 GiB worst case. Enlarging the cap in the old layout beyond 4096 was
+rejected (8192/16384 caps cost 4.1–7.0 GiB scratch and regressed 4–8.5K prompts
+2–11%). The Session 7 bounded layout redesign was kept: paired A/B/B/A
+measured +5–12% on 4–33K fresh prefill at ≤2.65 GiB transient scratch with
+bit-identical greedy/top-10 logprobs and no cache release events; its target
+of ~0.25–0.3 MiB/extra row is only partially met (~0.38 MiB/extra row, ~0.30
+MiB per mapped row).
 
-**Workaround.** Lower context/prefill batch or restart to drop mapping;
-`DS41_WIDE_PREFILL_ROWS` can be lowered (e.g. 2048) for tighter host memory at
-a prefill-speed cost. This is a deliberate performance choice.
+**Workaround.** `DS41_WIDE_SPLIT=0` returns to the 4096-row monolithic layout;
+`DS41_WIDE_PREFILL_ROWS` can be lowered for tighter host memory at a
+prefill-speed cost.
 
 **Tracking.** DR-10.
 
@@ -381,11 +387,13 @@ length and cache residency, not as a single throughput figure.
 (cheaper quantisation of the routed experts is excluded by policy), better reuse
 across tokens in a batch, or prefetch that actually overlaps the reads. Warm
 cache-resident prefill measured 1,272–1,488 tok/s (≈41–48 TFLOP/s, compute-bound)
-on the lab build; existing wide-pass batching is already present at cap 4096.
-Larger caps and the bounded-mapper prototype were rejected (see DR-10); a
-memory-bounded layer-major redesign (hidden-state-only group plus narrow dense/
-attention sub-chunks and bounded MoE waves) remains the open follow-up. Nothing
-in this release changes the cold-read volume.
+on the lab build. Session 7 kept the bounded wide-pass layout
+(`DS41_WIDE_SPLIT=1`, cap 9216), which raises the wide pass from 4096 to 9216
+rows at 2.65 GiB transient scratch and measured +5–12% on 4–33K fresh prefill
+with bit-identical outputs; larger groups in the monolithic layout were rejected
+(see DR-10). The remaining follow-up would be expert-major MoE waves that
+shrink the exact-MoE buffers further (~0.38 → ≤0.25 MiB/extra row). Nothing
+in this release changes the cold-read volume per token beyond the wider pass.
 
 ## DR-17 — A launcher without the ROCm library path cannot create a session
 
@@ -393,7 +401,7 @@ in this release changes the cold-read volume.
 login shell's `LD_LIBRARY_PATH` fails during session creation with
 `ds41: decoder allocation failed`, roughly 13 s after the model begins loading,
 while the identical command typed into a terminal succeeds. The log stops one
-line earlier than a successful start: the `batch scratch … 1400 MiB` allocation
+line earlier than a successful start: the `batch scratch …` allocation
 never happens.
 
 **Cause.** The 1.4 GiB batch scratch is a shared allocation that only succeeds

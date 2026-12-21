@@ -347,6 +347,12 @@ The first V0.3 measurement campaign re-scoped the roadmap; the evidence is in
   a controlled restart (55.62/29.82/39.91 vs 55.78/30.20/39.54 tok/s on
   2026-12-21). Measurement in `reports/v03-investigation.md` shows a long
   prefill on a settled server does *not* cause this.
+- Wide fresh prefill uses the bounded layout (`DS41_WIDE_SPLIT=1`, cap 9216)
+  in the lab overlay: attention/Engram/score/candidate scratch stays at 2048
+  rows while group-wide streams and exact-MoE buffers map for up to 9216 rows
+  (2.65 GiB transient, no cache releases). Session 7 paired A/B/B/A measured
+  +5-12% fresh prefill at 4-33K with bit-identical greedy/top-10 logprobs;
+  `DS41_WIDE_SPLIT=0` keeps the old cap-4096 layout.
 - Single-fact retrieval is validated to 260K (8/8); multi-fact retrieval,
   position sensitivity and the full 1,048,576-token window are not validated.
 - Sampled decoding under speculation is not proven distributionally

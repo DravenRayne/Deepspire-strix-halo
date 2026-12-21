@@ -63,6 +63,12 @@ ENGRAM_ROW_CACHE_GIB = 0.25  # EngramRowCache: 256 MiB host row cache (engram_ro
 # ~9,406 MiB at 256K, ~9,574 MiB at 1M). Reserve the worst case so a long
 # prompt does not take it out of RuntimeAdmission headroom.
 WIDE_PREFILL_SCRATCH_GIB = 9.5
+# Bounded wide prefill layout (DS41_WIDE_SPLIT=1): the wide rows are VMM-mapped
+# on demand (2.65 GiB measured at the 9216-row cap) and WidePrefill::Acquire
+# maps only within live available memory without releasing the cache; the
+# static planner keeps a small margin (0.25 GiB at 9216 rows) so the cache
+# grant stays at the ~88 GiB baseline.
+SPLIT_WIDE_PREFILL_SCRATCH_GIB = 0.5
 WIDE_PREFILL_BATCH = 16384
 VISION_SCRATCH_GIB = 0.5     # encoder activations up to 1024 image tokens
 DSPARK_EXTRA_GIB = 0.5       # draft head (Q2) + per-batch verification scratch
@@ -245,7 +251,10 @@ def main(argv=None):
             wide_cap = WIDE_PREFILL_BATCH
     wide_scale = max(0.0, min(1.25, (wide_cap - pb) /
                                (WIDE_PREFILL_BATCH - 2048))) if pb < wide_cap else 0.0
-    wide_scratch = int(WIDE_PREFILL_SCRATCH_GIB * GIB * wide_scale)
+    split_layout = os.environ.get("DS41_WIDE_SPLIT", "").strip() == "1"
+    wide_scratch = int(
+        (SPLIT_WIDE_PREFILL_SCRATCH_GIB if split_layout
+         else WIDE_PREFILL_SCRATCH_GIB) * GIB * wide_scale)
     dspark_bytes = 0
     if args.dspark:
         dspark_bytes = inspect(args.dspark)["tensor_bytes"] + int(DSPARK_EXTRA_GIB * GIB)

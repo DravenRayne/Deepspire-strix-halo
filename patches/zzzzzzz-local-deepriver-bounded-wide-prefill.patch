@@ -1,0 +1,831 @@
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp
+@@ -78,6 +78,18 @@
+   return rows;
+ }
+ 
++/* Bounded wide prefill layout (DS41_WIDE_SPLIT=1): a wide pass holds the
++ * group-wide residual streams and the exact slot-ordered MoE buffers at the
++ * wide row count, while attention, Engram and the remaining phase scratch
++ * stay at the narrow batch size and run over row slices. */
++bool wide_split_enabled() {
++  static const bool on = [] {
++    const char* e = std::getenv("DS41_WIDE_SPLIT");
++    return e && e[0] == '1';
++  }();
++  return on;
++}
++
+ const RoutePruneSettings& backbone_route_prune() {
+   static const RoutePruneSettings p = [] {
+     RoutePruneSettings r;
+@@ -438,7 +450,7 @@
+   ~EngramPool() { Shutdown(); }
+ 
+   uint64_t Submit(const ds41_engine* engine, const int64_t* rows, uint32_t n,
+-                  HostRows out) {
++                  HostRows out, hipEvent_t reuse_event = nullptr) {
+     const uint64_t count = (uint64_t)n * DS41_ENGRAM_COLS;
+     std::unique_lock<std::mutex> lock(mu_);
+     EnsureWorkersLocked();
+@@ -457,6 +469,7 @@
+     j.count = count;
+     j.chunk = Chunk(count);
+     j.in_flight = 0;
++    j.reuse_event = reuse_event;
+     j.next.store(0, std::memory_order_relaxed);
+     j.ok.store(true, std::memory_order_relaxed);
+     if (head_ + 1 == ticket) {
+@@ -547,6 +560,7 @@
+     const ds41_engine* engine = nullptr;
+     const int64_t* rows = nullptr;
+     HostRows out;
++    hipEvent_t reuse_event = nullptr;
+     uint64_t count = 0;
+     uint64_t chunk = kEngramRowsPerThread;
+     uint32_t in_flight = 0;
+@@ -623,6 +637,22 @@
+ 
+       if (raw.size() < row_bytes)
+         raw.resize(row_bytes);
++      if (job->reuse_event && hipEventSynchronize(job->reuse_event) != hipSuccess) {
++        lock.lock();
++        job->ok.store(false, std::memory_order_relaxed);
++        // fall through to the completion bookkeeping below
++        --job->in_flight;
++        if (job->in_flight == 0) {
++          ok_ring_[head_ % kRing] = false;
++          ++head_;
++          completed_ = head_;
++          DrainEmptyLocked();
++          done_cv_.notify_all();
++          if (head_ < tail_)
++            WakeForLocked(ring_[head_ % kRing].count);
++        }
++        continue;
++      }
+       for (;;) {
+         const uint64_t i0 =
+             job->next.fetch_add(chunk, std::memory_order_relaxed);
+@@ -848,6 +878,11 @@
+   /* Pinned host rows past narrow.capacity for each Engram buffer set and
+    * slot, allocated while mapped. */
+   float* engram_wide[2][DS41_N_ENGRAM_LAYER] = {};
++  /* Split wide layout (DS41_WIDE_SPLIT): only the group streams are wide. */
++  bool split = false;
++  /* Per buffer-set, per Engram layer upload events: the split pass reuses a
++   * pinned row buffer for a later row slice once its upload finished. */
++  hipEvent_t engram_reuse[2][DS41_N_ENGRAM_LAYER] = {};
+   bool wide_mapped = false;
+   ~SharedActivations() {
+     engram_pool.Wait(ahead.tickets[DS41_N_ENGRAM_LAYER - 1]);
+@@ -856,11 +891,15 @@
+       for (float* p : set)
+         if (p)
+           (void)hipHostFree(p);
+-    if (wide.embd_pinned)
++    if (!split && wide.embd_pinned)
+       (void)hipHostFree(wide.embd_pinned);
+     for (float* p : engram_ahead)
+       if (p)
+         (void)hipHostFree(p);
++    for (auto& set : engram_reuse)
++      for (hipEvent_t e : set)
++        if (e)
++          (void)hipEventDestroy(e);
+     for (void* p : device)
+       (void)hipFree(p);
+     for (float* p : narrow.engram_pinned)
+@@ -909,6 +948,8 @@
+   if (!sh.wide_va)
+     return 0;
+   const uint32_t mapped = wide_map_rows(sh, rows);
++  if (sh.split)
++    return sh.tail_pages.bytes(wide_fraction(sh, mapped));
+   const uint64_t extra = mapped - sh.narrow.capacity;
+   return sh.tail_pages.bytes(wide_fraction(sh, mapped)) +
+          2 * DS41_N_ENGRAM_LAYER * extra * kEngramIn * sizeof(float) +
+@@ -2135,11 +2176,13 @@
+ /* attention() with the request's update of its output projection. */
+ bool adapted_attention(ds41_decoder* d, uint32_t il, uint32_t n,
+                        const Joint* joint) {
+-  return attention(d, il, n, joint) &&
+-         lora_add(
+-             d, il, DS41_LORA_ATTN_OUTPUT_B, d->oa,
+-             attention_oa_half(d, &d->engine->weights->layer[il], n, joint),
+-             d->attn_out, n);
++  const bool ok =
++      attention(d, il, n, joint) &&
++      lora_add(
++          d, il, DS41_LORA_ATTN_OUTPUT_B, d->oa,
++          attention_oa_half(d, &d->engine->weights->layer[il], n, joint),
++          d->attn_out, n);
++  return ok;
+ }
+ 
+ /* Batched routed projections on the FP16 matrix cores (ds41_v41_routed_f16). */
+@@ -3621,6 +3664,192 @@
+   const bool wide = ok && !engine->tp &&
+                     cap == engine->prefill_batch / 16 * 16 && cap < wide_cap;
+   const uint64_t wcap = wide ? wide_cap : cap;
++  if (wide && wide_split_enabled()) {
++    /* Bounded wide-pass layout: attention, Engram, candidates and score
++     * scratch stay at the narrow cap; the group-wide streams and the exact
++     * slot-ordered MoE buffers are mapped for the wide rows. */
++    sh->split = true;
++    const uint64_t S = cap, W = wcap;
++    const uint64_t mask_bytes = (block_stride + 31) / 32 * sizeof(uint32_t);
++    struct Buf2 {
++      float** p;
++      uint64_t n;
++      Phase phase;
++    };
++    const std::vector<Buf2> scratch = {
++        {&a.pre[1], S * kHc, kOwn},
++        {&a.post, S * kHc, kOwn},
++        {&a.comb, S * kHc * kHc, kOwn},
++        {&a.qa, S * DS41_N_LORA_Q, kAttention},
++        {&a.qr, S * DS41_N_LORA_Q, kAttention},
++        {&a.q, S * kQDim, kAttention},
++        {&a.kv, S * kHeadDim, kAttention},
++        {&a.kvn, S * kHeadDim, kAttention},
++        {&a.ckv, S * kHeadDim, kAttention},
++        {&a.cscore, S * kHeadDim, kAttention},
++        {&a.craw, S * kHeadDim, kAttention},
++        {&a.latent, S * kHeadDim, kAttention},
++        {&a.ik, S * DS41_N_INDEXER_HEAD_DIM, kAttention},
++        {&a.ikn, S * DS41_N_INDEXER_HEAD_DIM, kAttention},
++        {&a.iq, S * kIndexQDim, kAttention},
++        {&a.iw, S * DS41_N_INDEXER_HEAD, kAttention},
++        {&a.scores, rows * score_stride, kAttention},
++        {&a.block_scores, rows * block_stride, kAttention},
++        {&a.o, S * kQDim, kAttention},
++        {&a.o_group, S * kGroupDim, kAttention},
++        {&a.oa_group, S * DS41_N_LORA_O, kAttention},
++        {&a.oa, S * DS41_N_OUT_GROUP * DS41_N_LORA_O, kAttention},
++        {&a.attn_out, S * kDim, kAttention},
++        {&a.rope, S * kRot, kAttention},
++        {&a.mid6, S * routed, kOwn},
++        {&a.engram_in, S * kEngramIn, kEngram},
++        {&a.engram_kv, S * kEngramOut, kEngram},
++        {&a.logits, (uint64_t)kLogitRows * DS41_N_VOCAB, kOwn},
++        {&a.attn_partial, (uint64_t)DS41_V41_ATTN_SPLIT_MAX_TOKENS *
++                              DS41_N_HEAD * DS41_V41_ATTN_PARTIAL_PER_HEAD,
++         kOwn},
++    };
++    const auto padded256 = [](uint64_t n) { return (n + 63) / 64 * 64; };
++    uint64_t phase_bytes[kPhases] = {}, region_bytes = 0;
++    for (const Buf2& b : scratch)
++      if (b.phase != kOwn)
++        phase_bytes[b.phase] += padded256(b.n);
++    region_bytes = std::max({phase_bytes[kAttention], phase_bytes[kFfn],
++                             phase_bytes[kEngram]});
++    uint8_t* region =
++        region_bytes
++            ? alloc<uint8_t>(sh->device, region_bytes * sizeof(float))
++            : nullptr;
++    ok = ok && (region || !region_bytes);
++    uint64_t region_off[kPhases] = {};
++    for (const Buf2& b : scratch) {
++      if (!ok)
++        break;
++      if (b.phase == kOwn) {
++        *b.p = reinterpret_cast<float*>(
++            alloc<uint8_t>(sh->device, b.n * sizeof(float)));
++        ok = *b.p != nullptr;
++      } else {
++        *b.p = reinterpret_cast<float*>(region + region_off[b.phase] * 4);
++        region_off[b.phase] += padded256(b.n);
++      }
++    }
++    /* The group-wide streams and exact-MoE buffers: VMM aliased, narrow
++     * rows permanent and the wide tail mapped while a long prompt runs. */
++    struct VBuf {
++      void** dst;
++      uint64_t row_bytes;
++    };
++    const std::vector<VBuf> vb = {
++        {reinterpret_cast<void**>(&a.h), (uint64_t)kHc * kDim * 4},
++        {reinterpret_cast<void**>(&a.h2), (uint64_t)kHc * kDim * 4},
++        {reinterpret_cast<void**>(&a.xn), (uint64_t)kDim * 4},
++        {reinterpret_cast<void**>(&a.topk), (uint64_t)DS41_N_INDEXER_TOP_K * 4},
++        {reinterpret_cast<void**>(&a.mixes), (uint64_t)kMixes * 4},
++        {reinterpret_cast<void**>(&a.pre[0]), (uint64_t)kHc * 4},
++        {reinterpret_cast<void**>(&a.ffn_post), (uint64_t)kHc * 4},
++        {reinterpret_cast<void**>(&a.ffn_comb), (uint64_t)kHc * kHc * 4},
++        {reinterpret_cast<void**>(&a.route_w), (uint64_t)DS41_N_EXPERT_USED * 4},
++        {reinterpret_cast<void**>(&a.route_ids),
++         (uint64_t)DS41_N_EXPERT_USED * 4},
++        {reinterpret_cast<void**>(&a.router), (uint64_t)DS41_MAX_EXPERT * 4},
++        {reinterpret_cast<void**>(&a.g6), (uint64_t)kDim * 2},
++        {reinterpret_cast<void**>(&a.u6),
++         (uint64_t)DS41_N_EXPERT_USED * DS41_N_FF_EXP * 2},
++        {reinterpret_cast<void**>(&a.down6),
++         (uint64_t)DS41_N_EXPERT_USED * kDim * 4},
++        {reinterpret_cast<void**>(&a.sd), (uint64_t)kDim * 4},
++        {reinterpret_cast<void**>(&a.sg), (uint64_t)DS41_N_FF_EXP * 4},
++        {reinterpret_cast<void**>(&a.su), (uint64_t)DS41_N_FF_EXP * 4},
++        {reinterpret_cast<void**>(&a.sm), (uint64_t)DS41_N_FF_EXP * 4},
++    };
++    const auto pages = [](uint64_t bytes) {
++      return (bytes + kAliasPage - 1) / kAliasPage * kAliasPage;
++    };
++    uint64_t va_bytes = 0;
++    struct Seg {
++      void** dst;
++      uint64_t narrow, wide, off;
++    };
++    std::vector<Seg> segs;
++    for (const VBuf& b : vb) {
++      const uint64_t narrow = pages(S * b.row_bytes);
++      const uint64_t wide = pages(W * b.row_bytes);
++      segs.push_back({b.dst, narrow, wide, va_bytes});
++      va_bytes += wide;
++    }
++    if (ok) {
++      ok = hipMemAddressReserve(reinterpret_cast<void**>(&sh->wide_va),
++                                va_bytes, kAliasPage, nullptr, 0) == hipSuccess;
++      if (ok)
++        sh->wide_va_bytes = va_bytes;
++    }
++    for (const Seg& g : segs) {
++      if (!ok)
++        break;
++      char* p = sh->wide_va + g.off;
++      *g.dst = p;
++      sh->narrow_pages.Add(p, g.off, g.narrow);
++      sh->tail_pages.Add(p + g.narrow, g.off + g.narrow, g.wide - g.narrow);
++      sh->wide_rows.emplace_back(p + g.narrow, g.wide - g.narrow);
++    }
++    if (ok)
++      ok = sh->narrow_pages.Map();
++    for (const Seg& g : segs)
++      if (ok)
++        ok = hipMemset(sh->wide_va + g.off, 0, g.narrow) == hipSuccess;
++    if (ok) {
++      a.candidates = reinterpret_cast<uint32_t*>(
++          alloc<uint8_t>(sh->device, (size_t)S * mask_bytes));
++      a.routed_plan =
++          alloc<int32_t>(sh->device, routed_plan_ints(W));
++      a.block_select = alloc<uint32_t>(
++          sh->device, (uint64_t)a.score_rows * DS41_CANDIDATE_TOPK_BLOCKS);
++      a.expert_plan = alloc<int32_t>(
++          sh->device, DS41_V41_EXPERT_PLAN_INTS(DS41_V41_EXPERT_PLAN_SLOTS));
++      a.expert_plan_split[0] = alloc<int32_t>(
++          sh->device, DS41_V41_EXPERT_PLAN_INTS(DS41_V41_EXPERT_PLAN_SLOTS));
++      a.expert_plan_split[1] = alloc<int32_t>(
++          sh->device, DS41_V41_EXPERT_PLAN_INTS(DS41_V41_EXPERT_PLAN_SLOTS));
++      a.wave_ids = alloc<int32_t>(sh->device, kWaveMaxRows);
++      ok = a.candidates && a.routed_plan && a.block_select && a.expert_plan &&
++           a.expert_plan_split[0] && a.expert_plan_split[1] && a.wave_ids;
++    }
++    for (uint32_t slot = 0; slot < DS41_N_ENGRAM_LAYER && ok; slot++)
++      ok = hipHostMalloc(&a.engram_pinned[slot],
++                         cap * kEngramIn * sizeof(float)) == hipSuccess &&
++           hipHostMalloc(&sh->engram_ahead[slot],
++                         cap * kEngramIn * sizeof(float)) == hipSuccess;
++    ok = ok && hipHostMalloc(&a.embd_pinned,
++                             cap * (kDim + kHc) * sizeof(float)) == hipSuccess;
++    if (ok) {
++      ok = hipHostMalloc(&a.wave_pinned,
++                         (uint64_t)kWaveRing * kWaveMaxRows * sizeof(int32_t)) ==
++           hipSuccess;
++      for (uint32_t i = 0; i < kWaveRing && ok; ++i)
++        ok = hipEventCreateWithFlags(&a.wave_events[i],
++                                     hipEventDisableTiming) == hipSuccess;
++    }
++    for (uint32_t set = 0; set < 2 && ok; ++set)
++      for (uint32_t slot = 0; slot < DS41_N_ENGRAM_LAYER && ok; ++slot)
++        ok = hipEventCreateWithFlags(&sh->engram_reuse[set][slot],
++                                     hipEventDisableTiming) == hipSuccess &&
++             hipEventRecord(sh->engram_reuse[set][slot], nullptr) == hipSuccess;
++    sh->narrow = a;
++    sh->wide = a;
++    sh->wide.capacity = (uint32_t)W;
++    sh->views = sh->narrow;
++    if (!ok) {
++      fprintf(stderr, "ds41: split batch scratch allocation failed\n");
++      return nullptr;
++    }
++    fprintf(stderr,
++            "ds41: split batch scratch %u rows, %u for long prompts (%llu MiB "
++            "while they run)\n",
++            a.capacity, sh->wide.capacity,
++            (unsigned long long)(wide_extra_bytes(*sh) >> 20));
++    return sh;
++  }
+   struct Plan {
+     void** p;
+     uint64_t narrow, wide;
+@@ -3998,6 +4227,11 @@
+           ? kMaxBatch
+           : (wide_prefill_tokens ? wide_prefill_tokens
+                                  : (uint64_t)d->shared->narrow.capacity + 1);
++  if (d->shared->split &&
++      (d->lora || d->engine->exact_prefill ||
++       (d->engine->expert_store &&
++        ds41_expert_store_tracing(d->engine->expert_store))))
++    return ds41_decoder_batch_capacity(d);
+   return ds41_decoder_wide_bytes(d, 0) && remaining >= threshold
+              ? d->shared->wide.capacity
+              : ds41_decoder_batch_capacity(d);
+@@ -4018,9 +4252,9 @@
+         (void)hipHostFree(p);
+       p = nullptr;
+     }
+-  if (sh.wide.embd_pinned)
++  if (!sh.split && sh.wide.embd_pinned)
+     (void)hipHostFree(sh.wide.embd_pinned);
+-  sh.wide.embd_pinned = nullptr;
++  if (!sh.split) sh.wide.embd_pinned = nullptr;
+   sh.tail_pages.Unmap();
+   sh.wide_mapped = false;
+ }
+@@ -4047,12 +4281,15 @@
+   const double fraction = wide_fraction(sh, mapped);
+   const uint64_t extra = mapped - sh.narrow.capacity;
+   bool ok = sh.tail_pages.Map(fraction);
+-  for (auto& set : sh.engram_wide)
+-    for (float*& p : set)
+-      ok = ok &&
+-           hipHostMalloc(&p, extra * kEngramIn * sizeof(float)) == hipSuccess;
+-  ok = ok && hipHostMalloc(&sh.wide.embd_pinned,
+-                           mapped * (kDim + kHc) * sizeof(float)) == hipSuccess;
++  if (!sh.split) {
++    for (auto& set : sh.engram_wide)
++      for (float*& p : set)
++        ok = ok && hipHostMalloc(&p, extra * kEngramIn * sizeof(float)) ==
++                       hipSuccess;
++    ok = ok && hipHostMalloc(&sh.wide.embd_pinned,
++                             mapped * (kDim + kHc) * sizeof(float)) ==
++                   hipSuccess;
++  }
+   for (const auto& [p, bytes] : sh.wide_rows)
+     ok =
+         ok && hipMemset(p, 0, AliasPool::Prefix(bytes, fraction)) == hipSuccess;
+@@ -4325,6 +4562,454 @@
+   return true;
+ }
+ 
++/* ---- Bounded wide pass (DS41_WIDE_SPLIT) ----
++ *
++ * The group-wide residual streams (h, h2, xn, pre-mix, FFN close mixes,
++ * topk, routes) and the exact-MoE buffers (x16, mid16, down6, shared expert
++ * output and its gate/up, router) are sized for the wide rows. Attention,
++ * Engram, candidates and the score groups stay at the narrow batch size and
++ * each layer runs those phases over row slices of at most that size, keeping
++ * per-row arithmetic bit-identical to an unsliced pass. */
++
++Activations split_slice_view(const SharedActivations& sh, uint32_t mask_words,
++                             uint64_t r) {
++  Activations v = sh.narrow;
++  v.capacity = sh.views.capacity;
++  const uint64_t hd = (uint64_t)kHc * kDim;
++  const Activations& g = sh.wide;
++  v.h = g.h + r * hd;
++  v.h2 = g.h2 + r * hd;
++  v.xn = g.xn + r * kDim;
++  v.mixes = g.mixes + r * kMixes;
++  v.pre[0] = g.pre[0] + r * kHc;
++  v.ffn_post = g.ffn_post + r * kHc;
++  v.ffn_comb = g.ffn_comb + r * kHc * kHc;
++  v.topk = g.topk + r * DS41_N_INDEXER_TOP_K;
++  v.down6 = g.down6 + r * DS41_N_EXPERT_USED * kDim;
++  v.sd = g.sd + r * kDim;
++  /* Slice-local state stays in the narrow scratch. */
++  v.pre[1] = sh.narrow.pre[1];
++  v.post = sh.narrow.post;
++  v.comb = sh.narrow.comb;
++  v.candidates = sh.narrow.candidates;
++  return v;
++}
++
++/* Row slices of a group pass, at most S rows each, with a last slice of at
++ * least 16 rows so every slice takes the batched paths. */
++std::vector<std::pair<uint32_t, uint32_t>> split_slices(uint32_t n,
++                                                        uint32_t S) {
++  std::vector<std::pair<uint32_t, uint32_t>> out;
++  uint32_t t0 = 0;
++  while (n - t0 > S) {
++    uint32_t m = S;
++    if (n - t0 - S < 16) m = (n - t0) - 16;
++    out.push_back({t0, m});
++    t0 += m;
++  }
++  if (n > t0) out.push_back({t0, n - t0});
++  return out;
++}
++
++/* Attention head, attention and FFN-input state passes for layer il over the
++ * group, one row slice at a time, into the group-wide streams the exact MoE
++ * consumes. When `entered`, the previous layer's fused close already wrote
++ * this layer's attention input and pre-mix. */
++bool split_attention_head_layer(ds41_decoder* d, uint32_t il, uint32_t n,
++                                uint32_t pos0, bool entered) {
++  const ds41_layer_weights* l = &d->engine->weights->layer[il];
++  const float eps = DS41_RMS_EPS;
++  SharedActivations& sh = *d->shared;
++  const uint32_t S = sh.narrow.capacity;
++  for (const auto& [t0, m] : split_slices(n, S)) {
++    static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, t0);
++    d->pos = pos0 + t0;
++    bool ok = entered ||
++              ds41_v41_hc_state_pass(
++                  nullptr, nullptr, 0, nullptr, nullptr, d->h, nullptr,
++                  d->pre[0], f32(d, l->attn_norm), d->xn,
++                  f32(d, l->hc_attn_fn), d->mixes, kHc, kDim, eps, m) == 0;
++    ok = ok &&
++         ds41_v41_hc_sinkhorn(d->mixes, f32(d, l->hc_attn_scale),
++                              f32(d, l->hc_attn_base), d->pre[1], d->post,
++                              d->comb, kHc, DS41_N_HC_SINKHORN_ITER,
++                              DS41_HC_EPS, m) == 0 &&
++         adapted_attention(d, il, m, nullptr) &&
++         ds41_v41_hc_state_pass(
++             d->attn_out, nullptr, 0, d->post, d->comb, d->h, d->h2,
++             d->pre[1], f32(d, l->ffn_norm), d->xn, f32(d, l->hc_ffn_fn),
++             d->mixes, kHc, kDim, eps, m) == 0 &&
++         ds41_v41_hc_sinkhorn(d->mixes, f32(d, l->hc_ffn_scale),
++                              f32(d, l->hc_ffn_base), d->pre[0],
++                              d->ffn_post, d->ffn_comb, kHc,
++                              DS41_N_HC_SINKHORN_ITER, DS41_HC_EPS, m) == 0;
++    if (!ok) return false;
++  }
++  static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, 0);
++  d->pos = pos0;
++  return true;
++}
++
++/* The exact MoE over the whole group (original buffer layout, slot-ordered
++ * down rows), closed into h one row slice at a time; the closing slice of a
++ * fused layer also computes the next layer's attention input and pre-mix. */
++bool split_moe_layer(ds41_decoder* d, uint32_t il, uint32_t n, uint32_t pos0) {
++  SharedActivations& sh = *d->shared;
++  const float eps = DS41_RMS_EPS;
++  static_cast<Activations&>(*d) = sh.views;
++  d->pos = pos0;
++  if (!moe(d, il, n)) return false;
++  const ds41_layer_weights* then = next_layer(d, il, true);
++  const uint32_t S = sh.narrow.capacity;
++  for (const auto& [t0, m] : split_slices(n, S)) {
++    static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, t0);
++    d->pos = pos0 + t0;
++    const bool ok =
++        then ? ds41_v41_hc_state_pass(
++                   d->sd, d->down6, ffn_rows(d), d->ffn_post, d->ffn_comb,
++                   d->h2, d->h, d->pre[0], f32(d, then->attn_norm), d->xn,
++                   f32(d, then->hc_attn_fn), d->mixes, kHc, kDim, eps, m) == 0
++             : ds41_v41_hc_expand_sum(d->down6, d->sd, ffn_rows(d), d->h2,
++                                      d->ffn_post, d->ffn_comb, d->h, kHc, kDim,
++                                      m) == 0;
++    if (!ok) return false;
++  }
++  static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, 0);
++  d->pos = pos0;
++  return true;
++}
++
++/* Engram add for layer il over the group, one slice at a time, with the
++ * pinned host rows of the two narrow sets ping-ponged between slices. */
++bool split_engram_layer(ds41_decoder* d, uint32_t il, uint32_t slot, uint32_t n,
++                        uint32_t pos0,
++                        const std::vector<int64_t>& engram_rows) {
++  SharedActivations& sh = *d->shared;
++  const uint32_t S = sh.narrow.capacity;
++  const auto slices = split_slices(n, S);
++  const ds41_layer_weights* l = &d->engine->weights->layer[il];
++  const int64_t* rows =
++      engram_rows.data() + (uint64_t)slot * n * DS41_ENGRAM_COLS;
++  std::vector<uint64_t> tickets(slices.size(), 0);
++  const auto submit = [&](size_t i) {
++    const auto [t0, m] = slices[i];
++    const int set = (int)(i & 1);
++    HostRows out = engram_host_rows(sh, set, slot);
++    tickets[i] = sh.engram_pool.Submit(
++        d->engine, rows + (uint64_t)t0 * DS41_ENGRAM_COLS, m, out,
++        sh.engram_reuse[set][slot]);
++  };
++  if (!slices.empty()) submit(0);
++  if (slices.size() > 1) submit(1);
++  const uint64_t row_bytes = (uint64_t)kEngramIn * sizeof(float);
++  for (size_t i = 0; i < slices.size(); i++) {
++    const auto [t0, m] = slices[i];
++    const int set = (int)(i & 1);
++    if (!sh.engram_pool.Wait(tickets[i])) return false;
++    static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, t0);
++    d->pos = pos0 + t0;
++    HostRows src = engram_host_rows(sh, set, slot);
++    if (hipMemcpyAsync(d->engram_in, src.lo, (uint64_t)m * row_bytes,
++                       hipMemcpyHostToDevice, nullptr) != hipSuccess ||
++        hipEventRecord(sh.engram_reuse[set][slot], nullptr) != hipSuccess)
++      return false;
++    if (!linear(d, l->engram_kv, d->engram_in, d->engram_kv, m) ||
++        !lora_add(d, il, DS41_LORA_ENGRAM_KV, d->engram_in, false,
++                  d->engram_kv, m))
++      return false;
++    if (ds41_v41_engram_gate(d->h, d->engram_kv, f32(d, l->engram_gate), kHc,
++                             kDim, DS41_RMS_EPS, m) != 0)
++      return false;
++    if (i + 2 < slices.size()) submit(i + 2);
++  }
++  static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, 0);
++  d->pos = pos0;
++  return true;
++}
++
++/* Compresses the skipped rows of the split pass into layer 20's compressed
++ * KV/index state before the decoder layers replay on the kept rows. */
++bool split_replay_compress(ds41_decoder* d, uint32_t il, uint32_t skip,
++                           uint32_t pos0) {
++  const ds41_layer_weights* l = &d->engine->weights->layer[il];
++  SharedActivations& sh = *d->shared;
++  const uint32_t S = sh.narrow.capacity;
++  const float eps = DS41_RMS_EPS;
++  for (const auto& [t0, m] : split_slices(skip, S)) {
++    static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, t0);
++    d->pos = pos0 + t0;
++    const bool collapsed =
++        m >= kStatePassTokens && m > d->decode_rows
++            ? ds41_v41_hc_state_pass(nullptr, nullptr, 0, nullptr, nullptr,
++                                     d->h, nullptr, d->pre[0],
++                                     f32(d, l->attn_norm), d->xn,
++                                     f32(d, l->hc_attn_fn), d->mixes, kHc, kDim,
++                                     eps, m) == 0
++            : ds41_v41_hc_collapse_norm(d->h, d->pre[0],
++                                        f32(d, l->attn_norm), d->xn, kHc, kDim,
++                                        eps, m) == 0;
++    if (!collapsed || !linear(d, l->attn_compressor_kv, d->xn, d->ckv, m) ||
++        ds41_v41_rms_norm(d->ckv, f32(d, l->attn_compressor_norm), d->latent,
++                          m, kHeadDim, DS41_RMS_EPS) ||
++        !store_compressed(d, il, pos0 + t0, m, 1))
++      return false;
++  }
++  static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, 0);
++  d->pos = pos0;
++  return true;
++}
++
++int eval_rows_split(ds41_decoder* d, const int* tokens, uint32_t n,
++                    uint32_t keep_from, float* logits, uint32_t logit_rows) {
++  SharedActivations& sh = *d->shared;
++  const uint32_t pos0 = d->pos;
++  const uint32_t skip = std::clamp(keep_from, pos0, pos0 + n) - pos0;
++  const uint32_t kept = n - skip;
++  const uint64_t hd = (uint64_t)kHc * kDim;
++  if (logit_rows > kept) return 1;
++  d->lora_nonfinite = false;
++  const auto lora_use = lora_submission(d);
++  const ds41_weights* w = d->engine->weights;
++  const size_t history = d->engram_history.size();
++  const uint32_t S = sh.narrow.capacity;
++
++  d->image_runs.clear();
++  for (uint32_t t = 0; t < n; t++) {
++    if (is_image(d, tokens[t])) {
++      if (!d->image_runs.empty() && d->image_runs.back().second == pos0 + t)
++        d->image_runs.back().second++;
++      else
++        d->image_runs.emplace_back(pos0 + t, pos0 + t + 1);
++    }
++  }
++  /* Pending lookahead rows cannot serve a group wider than the narrow set. */
++  join_engram_ahead(sh);
++
++  std::vector<int64_t> engram_rows(
++      (uint64_t)DS41_N_ENGRAM_LAYER * n * DS41_ENGRAM_COLS);
++  for (uint32_t t = 0; t < n; t++) {
++    int64_t rows[DS41_N_ENGRAM_LAYER][DS41_ENGRAM_COLS];
++    engram_hash(d, tokens[t], rows);
++    if (is_image(d, tokens[t]))
++      std::fill_n(&rows[0][0], DS41_N_ENGRAM_LAYER * DS41_ENGRAM_COLS,
++                  int64_t{-1});
++    for (uint32_t layer = 0; layer < DS41_N_ENGRAM_LAYER; layer++)
++      memcpy(&engram_rows[((uint64_t)layer * n + t) * DS41_ENGRAM_COLS],
++             rows[layer], sizeof(rows[layer]));
++  }
++
++  /* Embedding dequantization and layer-0 init, one narrow buffer slice at a
++   * time into the group's xn/h/pre[0]. */
++  const ds41_tensor* embd = w->token_embd;
++  const uint64_t row_bytes = embd->bytes / DS41_N_VOCAB;
++  float* embd_rows = sh.narrow.embd_pinned;
++  embd_will_need(d, embd, tokens, n);
++  bool ok = true;
++  hipEvent_t embed_done = nullptr;
++  (void)hipEventCreateWithFlags(&embed_done, hipEventDisableTiming);
++  bool embed_first = true;
++  for (const auto& [t0, m] : split_slices(n, S)) {
++    /* The narrow pinned embedding rows are reused for the next slice only
++     * after the previous slice's upload finished reading them. */
++    if (!embed_first && embed_done)
++      (void)hipEventSynchronize(embed_done);
++    embed_first = false;
++    auto dequant_rows = [&](uint32_t begin, uint32_t end) {
++      bool rows_ok = true;
++      for (uint32_t t = begin; t < end && rows_ok; t++)
++        rows_ok = dequant_row(embd->type,
++                              host(d, embd) +
++                                  (uint64_t)tokens[t0 + t] * row_bytes,
++                              embd_rows + t * kDim, kDim);
++      return rows_ok;
++    };
++    constexpr uint32_t kDequantThreads = 4, kDequantMinRows = 256;
++    const uint32_t parts = m >= kDequantMinRows ? kDequantThreads : 1,
++                   step = (m + parts - 1) / parts;
++    std::future<bool> dequant_parts[kDequantThreads - 1];
++    for (uint32_t i = 1; i < parts; i++)
++      dequant_parts[i - 1] =
++          std::async(std::launch::async, dequant_rows, std::min(m, i * step),
++                     std::min(m, (i + 1) * step));
++    ok = dequant_rows(0, std::min(m, step));
++    for (uint32_t i = 1; i < parts; i++)
++      ok = dequant_parts[i - 1].get() && ok;
++    float* gxn = sh.wide.xn + (uint64_t)t0 * kDim;
++    if (ok)
++      ok = hipMemcpyAsync(gxn, embd_rows, (uint64_t)m * kDim * sizeof(float),
++                          hipMemcpyHostToDevice, nullptr) == hipSuccess &&
++           (!embed_done ||
++            hipEventRecord(embed_done, nullptr) == hipSuccess);
++    for (const ds41_image_span& image : d->images) {
++      const uint32_t first = std::max(image.pos, pos0 + t0),
++                     end = std::min(image.pos + image.rows, pos0 + t0 + m);
++      if (first < end && ok)
++        ok = hipMemcpyAsync(
++                 gxn + (uint64_t)(first - (pos0 + t0)) * kDim,
++                 image.data + (uint64_t)(first - image.pos) * kDim,
++                 (uint64_t)(end - first) * kDim * sizeof(float),
++                 hipMemcpyDeviceToDevice, nullptr) == hipSuccess;
++    }
++    if (ok)
++      ok = ds41_v41_init_hc(gxn, sh.wide.h + (uint64_t)t0 * hd,
++                            sh.wide.pre[0] + (uint64_t)t0 * kHc, kHc, kDim,
++                            m) == 0;
++  }
++  if (embed_done) (void)hipEventDestroy(embed_done);
++  d->pass_end = kept ? DS41_N_LAYER : DS41_FIRST_DECODER_LAYER;
++  d->trace_tail = 0;
++  ok = ok && !d->tracing;
++  static_cast<Activations&>(*d) = sh.views;
++  d->pos = pos0;
++  predict_first_layer(d, n);
++
++  const uint32_t feature_rows = std::min(kept, DS41_DSPARK_FEATURE_ROWS);
++  d->feature_rows = 0;
++  d->window_floor = keep_from;
++  d->last_ffn_rows = logit_rows;
++  uint32_t rows = n;
++  bool mixed = false;
++
++  for (uint32_t il = 0; il < DS41_FIRST_DECODER_LAYER && ok; ++il) {
++    const int slot = ds41_layer_engram_slot(il);
++    if (slot >= 0)
++      ok = split_engram_layer(d, il, (uint32_t)slot, n, pos0, engram_rows);
++    const bool entered = il > 0 && ds41_layer_engram_slot(il) < 0;
++    if (ok)
++      ok = split_attention_head_layer(d, il, n, pos0, entered) &&
++           split_moe_layer(d, il, n, pos0);
++  }
++
++  /* Layer 20 (the replay boundary): compress the skipped rows, move the kept
++   * rows to the front and run the decoder layers on them. */
++  if (ok) {
++    const uint32_t il = DS41_FIRST_DECODER_LAYER;
++    if (skip > 0)
++      ok = split_replay_compress(d, il, skip, pos0);
++    if (ok && kept > 0) {
++      float* gh = sh.wide.h;
++      float* gh2 = sh.wide.h2;
++      float* gp0 = sh.wide.pre[0];
++      float* tmp = sh.narrow.pre[1];
++      ok = copy_dev(gh2, gh + (uint64_t)skip * hd, (uint64_t)kept * hd) &&
++           copy_dev(gh, gh2, (uint64_t)kept * hd) &&
++           copy_dev(tmp, gp0 + (uint64_t)skip * kHc,
++                    (uint64_t)kept * kHc) &&
++           copy_dev(gp0, tmp, (uint64_t)kept * kHc);
++    }
++    static_cast<Activations&>(*d) = sh.views;
++    d->pos = pos0 + skip;
++    rows = kept;
++    if (ok && kept) {
++      for (uint32_t il2 = il; il2 < DS41_N_LAYER && ok; ++il2) {
++        if (d->features) {
++          for (uint32_t f = 0; f < DS41_DSPARK_TARGET_LAYERS && ok; f++)
++            if (il2 == DS41_DSPARK_TARGET_LAYER[f])
++              ok = ds41_v41_hc_mean(
++                       d->h + (uint64_t)(rows - feature_rows) * hd,
++                       d->features +
++                           (uint64_t)f * DS41_DSPARK_TARGET_LAYERS * kDim,
++                       (uint64_t)DS41_DSPARK_TARGET_LAYERS * kDim, kHc, kDim,
++                       feature_rows) == 0;
++        }
++        ok = ok && block(d, il2, 0, 1, rows, nullptr, &mixed,
++                         next_layer(d, il2, skip != 0));
++      }
++    }
++  }
++  d->window_floor = 0;
++  d->pass_end = DS41_N_LAYER;
++  d->trace_tail = 0;
++  d->last_ffn_rows = UINT32_MAX;
++
++  /* Final mix, norm and output projection for the requested rows. */
++  const uint32_t first = rows - logit_rows;
++  if (ok && logit_rows) {
++    ok = ds41_v41_hc_collapse_norm(
++             d->h + (uint64_t)first * hd,
++             d->pre[0] + (uint64_t)first * kHc, f32(d, w->output_norm),
++             d->xn, kHc, kDim, DS41_RMS_EPS, logit_rows) == 0;
++    for (uint32_t r = 0; r < logit_rows && ok; r += kLogitRows) {
++      const uint32_t lr = std::min(kLogitRows, logit_rows - r);
++      ok = linear(d, w->output, d->xn + (uint64_t)r * kDim, d->logits, lr);
++      if (ok && d->argmax_out) {
++        ok = ds41_v41_argmax_rows(d->logits, DS41_N_VOCAB, lr,
++                                  d->row_argmax + r) == 0 &&
++             lora_queue_check(d, lr,
++                              reinterpret_cast<uint32_t*>(d->row_argmax + r));
++      } else if (ok) {
++        ok = lora_queue_check(d, lr, nullptr);
++      }
++      ok = ok &&
++           (!logits || hipMemcpy(logits + (uint64_t)r * DS41_N_VOCAB,
++                                 d->logits,
++                                 (uint64_t)lr * DS41_N_VOCAB * sizeof(float),
++                                 hipMemcpyDeviceToHost) == hipSuccess);
++      if (ok && !d->argmax_out) ok = lora_read_status(d, lr);
++    }
++    if (ok && d->argmax_out) {
++      ok = hipMemcpy(d->argmax_out, d->row_argmax, logit_rows * sizeof(int32_t),
++                     hipMemcpyDeviceToHost) == hipSuccess;
++      if (ok && d->lora &&
++          std::any_of(d->argmax_out, d->argmax_out + logit_rows,
++                      [](int32_t id) { return id < 0; })) {
++        d->lora_nonfinite = true;
++        ok = false;
++      }
++    }
++  }
++  ok = ok && ((logit_rows && (logits || d->argmax_out || d->lora)) ||
++              hipDeviceSynchronize() == hipSuccess);
++  if (!ok) {
++    d->engram_history.resize(history);
++    d->pos = pos0;
++    static_cast<Activations&>(*d) = sh.views;
++    return 1;
++  }
++  d->resident_logits = logit_rows <= kLogitRows ? logit_rows : 0;
++  d->logits_row0 = 0;
++  d->logits_gen = ++sh.logits_gen;
++  if (d->features) {
++    d->feature_pos0 = pos0 + n - feature_rows;
++    d->feature_rows = feature_rows;
++  }
++  d->pos = pos0 + n;
++  static_cast<Activations&>(*d) = sh.views;
++  /* Queue the next batch's Engram rows in the narrow set when they fit. */
++  if (kept && !d->lookahead.empty() && d->images.empty() &&
++      d->lookahead.size() <= S) {
++    const uint32_t m = (uint32_t)d->lookahead.size();
++    const size_t tail_keep =
++        std::min<size_t>(d->engram_history.size(), DS41_ENGRAM_MAX_NGRAM - 1);
++    std::vector<int64_t> hist;
++    hist.reserve(tail_keep + m);
++    hist.insert(hist.end(),
++                d->engram_history.end() - (std::ptrdiff_t)tail_keep,
++                d->engram_history.end());
++    EngramAhead& ahead = sh.ahead;
++    ahead.rows.assign((uint64_t)DS41_N_ENGRAM_LAYER * m * DS41_ENGRAM_COLS, 0);
++    for (uint32_t t = 0; t < m; t++) {
++      int64_t rws[DS41_N_ENGRAM_LAYER][DS41_ENGRAM_COLS];
++      engram_hash_on(d, hist, d->lookahead[t], rws);
++      for (uint32_t layer = 0; layer < DS41_N_ENGRAM_LAYER; layer++)
++        memcpy(&ahead.rows[((uint64_t)layer * m + t) * DS41_ENGRAM_COLS],
++               rws[layer], sizeof(rws[layer]));
++    }
++    ahead.owner = d;
++    ahead.pos = pos0 + n;
++    ahead.history = d->engram_history.size();
++    engram_tail(d->engram_history, ahead.history, ahead.tail);
++    ahead.tokens = d->lookahead;
++    ahead.set = 0;
++    for (uint32_t slot = 0; slot < DS41_N_ENGRAM_LAYER; slot++)
++      ahead.tickets[slot] = sh.engram_pool.Submit(
++          d->engine,
++          ahead.rows.data() + (uint64_t)slot * m * DS41_ENGRAM_COLS, m,
++          engram_host_rows(sh, 0, slot), sh.engram_reuse[0][slot]);
++  }
++  return 0;
++}
++
+ /* Evaluates n tokens; the decoder layers run the positions from keep_from
+  * on (bounded replay; 0 runs every row), whose windows start there. */
+ int eval_rows(ds41_decoder* d, const int* tokens, uint32_t n,
+@@ -4347,6 +5032,10 @@
+   for (uint32_t t = 0; t < n; t++)
+     if (tokens[t] < 0 || tokens[t] >= (int)DS41_N_VOCAB)
+       return 1;
++  if (d->shared->split && n > d->shared->narrow.capacity && !layer_fn &&
++      !d->spec_n && !d->engine->exact_prefill && wide_split_enabled() &&
++      !d->lora && !d->tracing && n <= d->shared->views.capacity)
++    return eval_rows_split(d, tokens, n, keep_from, logits, logit_rows);
+   const auto lora_use = lora_submission(d);
+   const ds41_weights* w = d->engine->weights;
+   const uint64_t hd = (uint64_t)kHc * kDim;
