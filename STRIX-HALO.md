@@ -24,6 +24,10 @@ on top of the pinned Gufo submodule (`vendor/gufo`, v0.43.0):
   cycle shift and ranked near-miss recency (`f62f7edc`), and chained decode launches plus
   Engram/embedding read-ahead (`c8c2f019`). TP=2-only and refactor-only upstream changes
   are intentionally left out.
+- `patches/zzzzz-local-deepriver-strix-device-pages.patch` — allows the expert cache to use
+  2 MiB device pages on this Strix Halo (117 GiB GTT heap vs 125 GiB host RAM) when the
+  explicit expert-cache budget fits in the heap with a 4 GiB reserve. Restores fast startup
+  mapping and keeps the cache non-swappable; falls back to managed memory otherwise.
 
 Supporting changes outside the engine tree:
 

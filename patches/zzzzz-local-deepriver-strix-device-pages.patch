@@ -1,0 +1,41 @@
+--- a/src/runtime/hip/expert_stream/store.cpp	2026-12-21 11:22:24.851491632 -0600
++++ b/src/runtime/hip/expert_stream/store.cpp	2026-12-21 11:22:24.852040449 -0600
+@@ -109,7 +109,7 @@
+   return prop;
+ }
+ 
+-bool DevicePagesAvailable(int device) {
++bool DevicePagesAvailable(int device, uint64_t cache_limit_bytes) {
+   if (!platform::DevicePagesUseHostMemory())
+     return false;
+   int supported = 0;
+@@ -138,7 +138,18 @@
+     (void)hipGetLastError();
+     return false;
+   }
+-  return mem::HeapCoversHost(heap_total, host ? host->total_bytes : 0);
++  if (mem::HeapCoversHost(heap_total, host ? host->total_bytes : 0))
++    return true;
++  // DeepSpire Strix Halo: the 117 GiB GTT heap is ~8 GiB below host RAM
++  // (125 GiB), so HeapCoversHost rejects device pages even with the
++  // background floor. With an explicit cache budget, allow device pages when
++  // the heap can hold that cache plus a 4 GiB reserve after current
++  // allocations (sessions, wide-prefill scratch and other GPU work).
++  constexpr uint64_t kDevicePageReserveBytes = 4ull << 30;
++  if (cache_limit_bytes == 0 || cache_limit_bytes > heap_total)
++    return false;
++  const uint64_t need = cache_limit_bytes + kDevicePageReserveBytes;
++  return need <= heap_total && heap_free >= need;
+ }
+ 
+ /* Unmaps `mapped_bytes` from `at` and releases `count` page handles. */
+@@ -1675,7 +1686,8 @@
+     return nullptr;
+   }
+   store->device = device;
+-  store->device_pages = DevicePagesAvailable(device);
++  store->device_pages =
++      DevicePagesAvailable(device, policy.cache_limit_bytes);
+   // A cache that lost pages maps new ones at the same addresses, which must
+   // wait for the device's work (RemapBarrier), as Gufo's page pool does.
+   if (store->device_pages)
