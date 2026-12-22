@@ -279,8 +279,11 @@ def cache_record() -> dict:
 
 
 def main() -> int:
+    global URL, DEFAULT_MODEL
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", required=True)
+    ap.add_argument("--base", default="http://127.0.0.1:8091")
+    ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--out", default=os.path.join(ROOT, "benchmarks", "data"))
     ap.add_argument("--phase", default="all",
                     choices=("all", "prefill", "decode", "agent", "cache"))
@@ -292,7 +295,10 @@ def main() -> int:
     ap.add_argument("--agent-turns", type=int, default=4)
     args = ap.parse_args()
 
-    with urllib.request.urlopen("http://127.0.0.1:8091/health", timeout=5):
+    base = args.base.rstrip("/")
+    URL = base + "/v1/chat/completions"
+    DEFAULT_MODEL = args.model
+    with urllib.request.urlopen(base + "/health", timeout=5):
         pass
 
     records = []

@@ -1,6 +1,99 @@
 # Benchmarking
 
-> **v0.5 note.** The v0.5 migration used the same `benchmarks/profile_bench.py` workload set as the v0.4.1 comparison runs (code/prose/reasoning/ocean/agent/prefill at 32K context, greedy, thinking disabled, 85 GiB explicit expert cache) plus the long-context needle, multi-turn agent and cache-restoration probes recorded in `benchmarks/data/20261218-v05-*.json` and `reports/0028-v05-gufo-043-migration.md`. The v0.2/v0.3 protocol below remains the historical baseline protocol.
+> **Current fork benchmarks (2026-12-22, Session 14; released as v0.6.0).**
+> The Deepspire Strix Halo fork's frozen greedy results are in §0 below and in
+> `README.md` §5. The v0.5 note and the v0.2/v0.3 material that follow are
+> historical upstream protocol/records, not current fork headline numbers.
+
+## 0. Deepspire fork frozen greedy benchmark (2026-12-22)
+
+**Protocol.** `temperature: 0`, `top_p: 1.0`, thinking disabled, fixed prompts
+in `benchmarks/campaign.py`, **128 generated tokens**; decode uses 2 warm-up
+runs discarded + **6 measured** runs per workload (median, min–max); fresh
+prefill uses a unique UUID prefix and `cache_prompt: false` (cached tokens must
+be 0); warm cache with a **fixed hotness-sidecar snapshot**
+(sha256 `1893020f8cd67a98e82dd14c5ccd661a017b7bcd570170b8111fa50c3ed2cbe0`),
+DSpark on, GPU DPM `auto`. Measured on the Session 14 clean build
+`fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`
+(14 patches, `gufo version 0.43.0-deepriver (b4ffa66…)`); the Session 15
+release rebuild of the same source is
+`9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730` and its
+smoke matrix reproduced the same greedy output hashes. Pinned model revision
+`253fc5128d161f8824a2f3a52f7335dfdf71685f`, at `http://127.0.0.1:13305` with
+`SERVED_MODEL_NAME=ds-v4.1-flash-1214`.
+
+**Environment.** `DS41_DS_EXPERT_TOPP=0.60`, `DS41_DS_EXPERT_MIN_K=2`,
+`DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`, `DS41_LOOKUP_SHADOWS` at
+its default on for greedy, `DSPARK_ENABLED=1`, context 1,048,576, one session,
+expert-cache argument `95340676601` (88.79 GiB allocated). The lab deployment
+also enables the optional `DEEPRIVER_CONSTRUCT` working-protocol block (~393
+prompt tokens); prompt-token counts below are actual counts with it enabled.
+The hotness snapshot is a fixed local sidecar passed via
+`DS41_EXPERT_HOTNESS=<snapshot copy>` for the frozen restarts.
+
+**Results (this binary/config; the eight frozen raw JSONs are tracked in
+`benchmarks/data/` and indexed in `benchmarks/data/index.csv`):**
+
+| Workload | Median tok/s | Min–max | Acceptance | Median TTFT | Cold first tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| code-greedy | 51.62 | 49.81–51.76 | 88.0% | 1.9 ms | 37.96 |
+| prose-greedy | 31.60 | 31.17–31.81 | 68.4% | 2.0 ms | 25.70 |
+| reasoning-greedy | 44.23 | 42.50–44.98 | 84.1% | 2.2 ms | 35.90 |
+
+Warm TTFT reflects component prompt-cache restore (`cached_tokens` 430/415/431);
+the cold-first column is the first warm-up request of each workload in the same
+process. Greedy output SHA-256 prefixes are `99f7730d509e…` (code),
+`d9f6289a5834…` (prose), `44428c7eb02c…` (reasoning), identical across all
+measured runs.
+
+| Fresh prefill (unique prompt, cached=0) | Actual prompt tokens | Prefill tok/s |
+| --- | ---: | ---: |
+| cold first request after `/ready`, requested 8,192 | 8,563 | 1,249.44 |
+| warm fresh, requested 4,096 | 4,490 | 1,172.94 |
+| warm fresh, requested 8,192 | 8,557 | 1,326.37 |
+| warm fresh, requested 16,384 | 16,701 | 1,558.01 |
+| warm fresh, requested 32,768 | 32,982 | 1,594.13 |
+
+Prompt cache `repeat-4k`: 4,518/4,518 warm cached tokens, 0 prefilled. 4-turn
+growing agent: 1,998 prompt tokens / 143 generated in 7.95 s = 17.98 tok/s
+overall (per-turn decode 27.34/30.07/24.13/23.03 tok/s; cached 0/450/510/562).
+
+Load/seed on the frozen restart: `load_completed` 16.62 s; 11,234 of 11,254
+experts from 88.60 GiB in 14.25 s (`map=1.05 s`, `read=13.20 s`); host
+`MemAvailable` 11,135 MiB at load, ~11.2 GiB after the suite; GTT used
+105,152/119,883 MiB; expert cache 88.79 GiB allocated; wide-prefill maps
+0.85–2.23 GB transient with `released_bytes=0` and zero cache releases.
+
+**Reproduce** (start the server with the environment above first):
+
+```bash
+python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
+  --model ds-v4.1-flash-1214 --tag s14-frozen-decode --phase decode \
+  --repeats 6 --warmup 2 --decode-tokens 128
+python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
+  --model ds-v4.1-flash-1214 --tag s14-frozen-prefill --phase prefill \
+  --prompt-tokens 4096,8192,16384,32768
+python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
+  --model ds-v4.1-flash-1214 --tag s14-frozen-cache --phase cache
+python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
+  --model ds-v4.1-flash-1214 --tag s14-frozen-agent --phase agent --agent-turns 4
+```
+
+**Raw records:** `benchmarks/data/20261222-120645-s14-frozen-decode.json`,
+`20261222-120727-s14-frozen-prefill.json`,
+`20261222-120503-s14-cold-first-prefill.json`,
+`20261222-120732-s14-frozen-cache.json`,
+`20261222-120740-s14-frozen-agent.json`,
+`20261222-120356-s14-fresh-install-probe.json`,
+`20261222-120430-s14-sidecar-restart-probe.json`,
+`20261222-120845-s14-frozen-summary.json`; appended rows in
+`benchmarks/data/index.csv`. Fresh-install smoke without sidecar measured first
+requests at 83.1% / 88.6% / 86.1% of warm; restart with the saved sidecar
+measured 95.0% / 98.1% / 94.5% of warm with byte-identical greedy output.
+
+---
+
+> **v0.5 note (historical upstream).** The v0.5 migration used the same `benchmarks/profile_bench.py` workload set as the v0.4.1 comparison runs (code/prose/reasoning/ocean/agent/prefill at 32K context, greedy, thinking disabled, 85 GiB explicit expert cache) plus the long-context needle, multi-turn agent and cache-restoration probes recorded in `benchmarks/data/20261218-v05-*.json` and `reports/0028-v05-gufo-043-migration.md`. The v0.2/v0.3 protocol below remains the historical baseline protocol.
 
 How the published numbers were produced, how to reproduce each one, and the
 rules that keep them honest.

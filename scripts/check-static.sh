@@ -23,18 +23,21 @@ if [[ -r config/deepriver.local.env ]]; then
   source config/deepriver.local.env
 fi
 set +a
+DSPARK_PATH="${DSPARK_MODEL:-$MODEL_HOME/DeepSeek-V4.1-Flash-1214-DSpark.gguf}"
+MMPROJ_PATH="${MMPROJ_MODEL:-$MODEL_HOME/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf}"
 ARGS=(--model-root "$MODEL_ROOT")
-[[ -f "$MODEL_HOME/DeepSeek-V4.1-Flash-1214-DSpark.gguf" ]] && ARGS+=(--dspark "$MODEL_HOME/DeepSeek-V4.1-Flash-1214-DSpark.gguf")
-[[ -f "$MODEL_HOME/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf" ]] && ARGS+=(--mmproj "$MODEL_HOME/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf")
+[[ -f "$DSPARK_PATH" ]] && ARGS+=(--dspark "$DSPARK_PATH")
+[[ -f "$MMPROJ_PATH" ]] && ARGS+=(--mmproj "$MMPROJ_PATH")
 python3 tools/model_compat_check.py "${ARGS[@]}"
 
 echo
 echo "== memory budget (default profile and context from config)"
 CTX="${CONTEXT:-1048576}"
 PROFILE="${MEMORY_PROFILE:-maximum}"
-python3 tools/memory_budget.py --model-root "$MODEL_ROOT" --context "${CTX:-1048576}" \
-  --profile "${PROFILE:-maximum}" --dspark "$MODEL_HOME/DeepSeek-V4.1-Flash-1214-DSpark.gguf" \
-  --mmproj "$MODEL_HOME/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
+MEM_ARGS=(--model-root "$MODEL_ROOT" --context "${CTX:-1048576}" --profile "${PROFILE:-maximum}")
+[[ -f "$DSPARK_PATH" ]] && MEM_ARGS+=(--dspark "$DSPARK_PATH")
+[[ -f "$MMPROJ_PATH" ]] && MEM_ARGS+=(--mmproj "$MMPROJ_PATH")
+python3 tools/memory_budget.py "${MEM_ARGS[@]}"
 
 echo
 echo "static checks: OK"

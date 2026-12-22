@@ -27,13 +27,14 @@ Current fork state (2026-12-22):
 
 | Item | Value |
 | --- | --- |
+| Release | **v0.6.0** — first Deepspire Strix Halo release; [release notes](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
 | Upstream engine | Gufo v0.43.0 (`b4ffa663343bc76d565d554a91a4985e8fe005e7`) |
 | Fork patch series | **14 patches** (`0001`–`0005` base DeepRiver + 9 fork/local patches), applied by `scripts/prepare-source.sh` |
-| Release binary (Session 14 clean build) | `bin/gufo` SHA-256 `fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87` |
+| Release binary (Session 15 clean build) | `bin/gufo` SHA-256 `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730` |
 | Checkpoint | `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`, revision `253fc5128d161f8824a2f3a52f7335dfdf71685f` (pinned historical revision, not `main`) |
 | Active model configuration | IQ2_XXS backbone + embedded IQ4_NL Engram (103.00 GiB), MRE IQ2_XXS padded DSpark (3.98 GiB resident), BF16 vision (927 MiB lazy upload) |
-| Validation | clean-tree `scripts/prepare-source.sh` + `BUILD_TESTS=1 scripts/build.sh`; 10 engine tests + real-model LoRA runtime test; `scripts/check-static.sh`; `scripts/check-publication.sh` — all pass |
-| Frozen benchmarks | 2026-12-22 greedy protocol below; raw session records were archived locally (gitignored), not tracked in this repository |
+| Validation | clean-tree `scripts/prepare-source.sh` + `BUILD_TESTS=1 scripts/build.sh`; 10 engine tests + real-model LoRA runtime test; `scripts/check-static.sh`; `scripts/check-publication.sh`; release smoke matrix (fresh-install, sidecar restart, health/greedy/cache/sampled, live LoRA profile, launcher path) — all pass |
+| Frozen benchmarks | 2026-12-22 greedy protocol below; the eight Session 14 frozen raw records are tracked in `benchmarks/data/` and indexed in `benchmarks/data/index.csv` |
 
 Fork-specific patch history is in [`STRIX-HALO.md`](STRIX-HALO.md); general
 benchmark protocol is in [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md).
@@ -218,11 +219,16 @@ All headline numbers below are **greedy** (`temperature: 0`, `top_p: 1.0`),
 thinking disabled, fixed prompts in `benchmarks/campaign.py`, **128 generated
 tokens**, two warm-up requests discarded, six measured runs per decode workload
 (median with min–max), warm expert cache with the fixed hotness snapshot. The
-protocol and reproduction commands are below; raw session records with full
-provenance were archived locally (gitignored), not tracked in this repository.
+protocol and reproduction commands are below; the eight frozen raw records
+with full provenance are tracked in `benchmarks/data/` (Session 1–13
+exploratory optimization records remain archived locally and are not tracked).
 
-Provenance: binary SHA-256 `fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`
-(14 patches, clean build), Gufo `0.43.0-deepriver` at upstream commit
+Provenance: the frozen suite was measured on the Session 14 clean build,
+binary SHA-256 `fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`
+(14 patches). The Session 15 release rebuild of the same 14-patch source is
+`9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`; its release
+smoke matrix reproduced the same greedy output hashes. Gufo `0.43.0-deepriver`
+at upstream commit
 `b4ffa663343bc76d565d554a91a4985e8fe005e7`, model revision
 `253fc5128d161f8824a2f3a52f7335dfdf71685f`, server on `127.0.0.1:13305`,
 config in §3, hotness snapshot SHA-256
@@ -294,7 +300,15 @@ that sidecar, the first requests measured **50.50 / 31.47 / 42.64** tok/s =
 **95.0% / 98.1% / 94.5%** of the fresh warm medians (97.8% / 99.6% / 96.4% of
 the frozen warm medians), with byte-identical greedy output. The production lab
 sidecar is kept separately and is the source of the fixed frozen snapshot
-above.
+above. The Session 15 release-build smoke repeated this matrix on the new clean
+build: fresh-install first requests 44.87 / 29.26 / 40.20 tok/s against warm
+medians 54.06 / 32.75 / 46.45 (83.0% / 89.3% / 86.5%); restart with the saved
+sidecar 50.97 / 32.63 / 43.45 tok/s (94.3% / 99.6% / 93.5% of fresh warm,
+98.7% / 103.3% / 98.2% of the frozen medians), identical greedy hashes.
+`/health`, `/ready`, `/v1/models`, `/slots`, a greedy chat request, prompt-cache
+restore (2,506/2,506 warm cached tokens, 0 prefilled), one sampled request and a
+live `flash-uncensored` LoRA profile request (`/lora-adapters` + HTTP 200) all
+passed; the final state is ready via the `deepriver-run flash` launcher path.
 
 ### 5.6 Reproducing the frozen suite
 
@@ -313,9 +327,10 @@ python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
   --model ds-v4.1-flash-1214 --tag s14-frozen-agent --phase agent --agent-turns 4
 ```
 
-Session 14 raw records (decode, prefill, cache, agent, cold-first, fresh-install
-and sidecar-restart probes, summary) and the session report were archived
-locally in the gitignored session archive.
+The eight Session 14 frozen raw records (decode, prefill, cache, agent,
+cold-first, fresh-install and sidecar-restart probes, summary) are tracked in
+`benchmarks/data/` and indexed in `benchmarks/data/index.csv`; the Session 14
+report is [`docs/2026-12-22-deepriver-session14-readme-benchmarks.md`](docs/2026-12-22-deepriver-session14-readme-benchmarks.md).
 
 Numbers move run to run with draft acceptance and cache warmth (DR-15); compare
 medians from the same protocol and do not read a small single-run difference as
@@ -403,12 +418,19 @@ not active.
 
 ---
 
-## 10. Validation run (Session 14, clean tree)
+## 10. Validation run (Session 15 release, clean tree)
 
-- `scripts/prepare-source.sh`: 14 patches applied with no rejects.
-- `BUILD_TESTS=1 JOBS=8 scripts/build.sh`: pass; `bin/gufo` SHA-256
-  `fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`,
+- `scripts/prepare-source.sh`: 14 patches applied with no rejects to pinned
+  `vendor/gufo` (`b4ffa663…`).
+- `BUILD_TESTS=1 JOBS=8 scripts/build.sh`: pass from a fresh `build/out`;
+  `bin/gufo` SHA-256
+  `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`,
   `bin/gufo --version` → `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
+  (`build.sh` now also builds `expert_stream_test` in `BUILD_TESTS=1` mode.)
+  The Session 14 frozen suite was measured on the same 14-patch clean build
+  `fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`; the two
+  clean builds differ in bytes but produced identical greedy output hashes in
+  the release smoke matrix.
 - Engine tests (all exit 0): `expert_stream_test`,
   `deepseek41flash_expert_store_test`, `deepseek41flash_hc_state_pass_test`,
   `deepseek41flash_attention_test`, `deepseek41flash_tp_dspark_test`,
@@ -422,8 +444,16 @@ not active.
 - `scripts/check-static.sh`: **static checks: OK** (`check-static.sh` now honors
   `DSPARK_MODEL`/`MMPROJ_MODEL` from the local overlay instead of assuming the
   older drafter filename).
-- Fresh-install smoke without sidecar, sidecar restart, and frozen greedy
-  benchmarks: §5; greedy output hashes matched across all arms.
+- Frozen greedy benchmarks: §5; recorded raw files are tracked under
+  `benchmarks/data/` and the Session 15 smoke matrix (§5.5) repeated the
+  fresh-install/sidecar checks on the release rebuild with identical greedy
+  hashes.
+- Live `flash-uncensored` LoRA profile via the `deepriver-run` launcher:
+  adapter listed by `/lora-adapters` and greedy chat HTTP 200 (`OK`).
+- Release published from this tree: tag `v0.6.0`, release notes at
+  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0>;
+  full Session 15 record:
+  [`docs/2026-12-22-deepriver-session15-release.md`](docs/2026-12-22-deepriver-session15-release.md).
 
 ---
 

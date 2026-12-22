@@ -1,0 +1,78 @@
+{
+  "provenance": {
+    "tag": "s14-frozen-agent",
+    "timestamp": "2026-12-22T12:07:40-0600",
+    "git_commit": "185779d54103e8da85ba49222cfeeb9a96f0e8e4",
+    "git_describe": "v0.5.0-13-g185779d-dirty",
+    "engine_version": [],
+    "engine_binary_sha256": "fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87",
+    "model_manifest_sha256": "43aea569de615e7eba3504c0da8a257a177a982e3851488714c7d21f6d8e4138",
+    "server_cmdline": "/home/<user>/deepriver/bin/gufo serve llm --model /opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --served-model-name ds-v4.1-flash-1214 --host 127.0.0.1 --port 13305 --context 1048576 --sessions 1 --log-level info --stream-experts --expert-cache-bytes 95340676601 --cache-disk /home/<user>/deepriver/cache --cache-disk-bytes 34359738368 --cache-ram-bytes 1073741824 --think auto --reasoning-effort auto --speculative dspark --dspark-model /opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf --mmproj /opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+    "hostname": "<host>",
+    "sanitized": "absolute user paths and hostname rewritten",
+    "kernel": "7.3.6-17-omarchy",
+    "distribution": "",
+    "machine": "x86_64",
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "hip_version": ""
+  },
+  "measurement": {
+    "phase": "agent",
+    "decode_tokens": 128,
+    "repeats": 6,
+    "warmup": 2,
+    "agent_turns": 4,
+    "sampling": {
+      "temperature": 0.0,
+      "top_p": 1.0
+    },
+    "thinking": "disabled",
+    "cache_busting": "unique UUID prefix per prefill request"
+  },
+  "records": [
+    {
+      "workload": "agent",
+      "name": "4-turn-growing-chat",
+      "turns": 4,
+      "prompt_tokens": 1998,
+      "generated_tokens": 143,
+      "total_s": 7.952506077002909,
+      "agent_tok_s": 17.981752999036118,
+      "per_turn": [
+        {
+          "turn": 0,
+          "prompt_tokens": 419,
+          "cached_tokens": 0,
+          "generated_tokens": 31,
+          "turn_s": 2.7175731970055494,
+          "decode_tok_s": 27.34028869395763
+        },
+        {
+          "turn": 1,
+          "prompt_tokens": 469,
+          "cached_tokens": 450,
+          "generated_tokens": 41,
+          "turn_s": 1.7074711360037327,
+          "decode_tok_s": 30.06590173600788
+        },
+        {
+          "turn": 2,
+          "prompt_tokens": 529,
+          "cached_tokens": 510,
+          "generated_tokens": 33,
+          "turn_s": 1.6371239529980812,
+          "decode_tok_s": 24.125779020764888
+        },
+        {
+          "turn": 3,
+          "prompt_tokens": 581,
+          "cached_tokens": 562,
+          "generated_tokens": 38,
+          "turn_s": 1.8902723689971026,
+          "decode_tok_s": 23.034564662091338
+        }
+      ]
+    }
+  ],
+  "summary": {}
+}

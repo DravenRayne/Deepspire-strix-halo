@@ -1,0 +1,289 @@
+{
+  "schema": "deepspire-s14-frozen-summary-v1",
+  "date": "2026-12-22",
+  "session": "s14",
+  "scope": "release benchmark freeze and README rework",
+  "binary": {
+    "sha256": "fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87",
+    "version": "gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)",
+    "patches": 14,
+    "base_commit": "185779d54103e8da85ba49222cfeeb9a96f0e8e4"
+  },
+  "config": {
+    "DS41_DS_EXPERT_TOPP": "0.60",
+    "DS41_DS_EXPERT_MIN_K": "2",
+    "DS41_WIDE_PREFILL_ROWS": "9216",
+    "DS41_WIDE_SPLIT": "1",
+    "DS41_LOOKUP_SHADOWS": "default on",
+    "DSPARK_ENABLED": "1",
+    "DEEPRIVER_CONSTRUCT": "enabled (lab working-protocol block, ~393 prompt tokens)",
+    "expert_cache_bytes_arg": "95340676601",
+    "model_revision": "253fc5128d161f8824a2f3a52f7335dfdf71685f",
+    "gpu_dpm": "auto",
+    "protocol": "greedy temperature 0, top_p 1.0, thinking disabled, 128 output tokens; decode 2 warm-up + 6 measured; fresh prefill unique UUID prefix cache_prompt=false"
+  },
+  "hotness": {
+    "fixed_snapshot_sha256": "1893020f8cd67a98e82dd14c5ccd661a017b7bcd570170b8111fa50c3ed2cbe0",
+    "snapshot_bytes": 175741,
+    "fresh_smoke_sidecar_sha256": "4e9671bc9971d41e54bfc50215d3f31b724dbf46bf0f9e29b7a0509b0c2caecb",
+    "fresh_smoke_sidecar_bytes": 112379
+  },
+  "load": {
+    "load_completed_line": "event=load_completed kind=text elapsed_ms=16618 monotonic_us=56809070909 model=ds-v4.1-flash-1214 sessions=1 context_tokens=1048576 speculative=dspark draft_limit=7 disk_cache=enabled rss_mib=2399 host_available_mib=11135 gpu_device_used_mib=105152 gpu_device_total_mib=119883",
+    "expert_seed_line": "expert seed (session14/hotness.frozen-run2 (blended)): cached 11234 of 11254 experts (11254 ranked) from 88.60 GiB in 14.25 s (map=1.05s read=13.20s)",
+    "expert_cache_grant_line": "event=expert_cache_grant cached_bytes=0 available_bytes=108439625728 headroom_bytes=2147483648 prompt_cache_budget_bytes=1073741824 prompt_cache_committed_bytes=947716096 prompt_cache_pending_bytes=0 grant_bytes=106292142080",
+    "host_available_mib_at_load": 11135,
+    "gpu_device_used_mib": 105152,
+    "gpu_device_total_mib": 119883,
+    "expert_cache_allocated_gib": 88.79,
+    "route_hits_pct_final": 98.9,
+    "read_mib_per_token_final": 1.45
+  },
+  "frozen_decode": {
+    "code-greedy": {
+      "warm_median_tok_s": 51.62144954235751,
+      "warm_min_tok_s": 49.80541762632962,
+      "warm_max_tok_s": 51.76452182332969,
+      "warm_median_acceptance_pct": 88.00173830594184,
+      "warm_median_ttft_s": 0.0019470704974082764,
+      "cold_first_tok_s": 37.957874681076596,
+      "cold_first_acceptance_pct": 86.08695652173913,
+      "cold_first_ttft_s": 0.11609989999851678,
+      "text_sha256": "99f7730d509e2b9eac2878c313619f786a3b073a25c76e587033dcf5f5b453f7",
+      "n": 6
+    },
+    "prose-greedy": {
+      "warm_median_tok_s": 31.598830721774952,
+      "warm_min_tok_s": 31.170008216104257,
+      "warm_max_tok_s": 31.806139377872597,
+      "warm_median_acceptance_pct": 68.42105263157895,
+      "warm_median_ttft_s": 0.001995907998207258,
+      "cold_first_tok_s": 25.702110212184124,
+      "cold_first_acceptance_pct": 75.90361445783132,
+      "cold_first_ttft_s": 0.12146111299807671,
+      "text_sha256": "d9f6289a5834435269f77007e70f474800b68638f18094835caa04196c4a7ea7",
+      "n": 6
+    },
+    "reasoning-greedy": {
+      "warm_median_tok_s": 44.22938531348023,
+      "warm_min_tok_s": 42.49959219896722,
+      "warm_max_tok_s": 44.976603288705086,
+      "warm_median_acceptance_pct": 84.13799482056973,
+      "warm_median_ttft_s": 0.0021860419983568136,
+      "cold_first_tok_s": 35.90217274326275,
+      "cold_first_acceptance_pct": 83.01886792452831,
+      "cold_first_ttft_s": 0.11304645000200253,
+      "text_sha256": "44428c7eb02c4cd5f08657ca36717a11905a8f4ee0b301611d005ae139eac657",
+      "n": 6
+    }
+  },
+  "frozen_prefill": {
+    "warm_fresh": [
+      {
+        "workload": "prefill",
+        "name": "fresh-4096",
+        "requested_tokens": 4096,
+        "prompt_tokens": 4490,
+        "ttft_s": 3.8280036310025025,
+        "total_s": 3.8295002759987256,
+        "prefill_tok_s": 1172.9351465698921,
+        "cached_tokens": 0
+      },
+      {
+        "workload": "prefill",
+        "name": "fresh-8192",
+        "requested_tokens": 8192,
+        "prompt_tokens": 8557,
+        "ttft_s": 6.451444279002317,
+        "total_s": 6.452982852999412,
+        "prefill_tok_s": 1326.3696669985495,
+        "cached_tokens": 0
+      },
+      {
+        "workload": "prefill",
+        "name": "fresh-16384",
+        "requested_tokens": 16384,
+        "prompt_tokens": 16701,
+        "ttft_s": 10.71941318899917,
+        "total_s": 10.720820124995953,
+        "prefill_tok_s": 1558.01438992383,
+        "cached_tokens": 0
+      },
+      {
+        "workload": "prefill",
+        "name": "fresh-32768",
+        "requested_tokens": 32768,
+        "prompt_tokens": 32982,
+        "ttft_s": 20.68967216499732,
+        "total_s": 20.691301972001384,
+        "prefill_tok_s": 1594.1286907290284,
+        "cached_tokens": 0
+      }
+    ],
+    "cold_first_after_ready": {
+      "workload": "prefill",
+      "name": "fresh-8192",
+      "requested_tokens": 8192,
+      "prompt_tokens": 8563,
+      "ttft_s": 6.8534645670006284,
+      "total_s": 6.854858628998045,
+      "prefill_tok_s": 1249.4410551461474,
+      "cached_tokens": 0
+    }
+  },
+  "frozen_cache": {
+    "workload": "prompt-cache",
+    "name": "repeat-4k",
+    "prompt_tokens": 4518,
+    "cold_prefill_tokens": 4518,
+    "warm_cached_tokens": 4518,
+    "warm_prefill_tokens": 0
+  },
+  "frozen_agent": {
+    "workload": "agent",
+    "name": "4-turn-growing-chat",
+    "turns": 4,
+    "prompt_tokens": 1998,
+    "generated_tokens": 143,
+    "total_s": 7.952506077002909,
+    "agent_tok_s": 17.981752999036118,
+    "per_turn": [
+      {
+        "turn": 0,
+        "prompt_tokens": 419,
+        "cached_tokens": 0,
+        "generated_tokens": 31,
+        "turn_s": 2.7175731970055494,
+        "decode_tok_s": 27.34028869395763
+      },
+      {
+        "turn": 1,
+        "prompt_tokens": 469,
+        "cached_tokens": 450,
+        "generated_tokens": 41,
+        "turn_s": 1.7074711360037327,
+        "decode_tok_s": 30.06590173600788
+      },
+      {
+        "turn": 2,
+        "prompt_tokens": 529,
+        "cached_tokens": 510,
+        "generated_tokens": 33,
+        "turn_s": 1.6371239529980812,
+        "decode_tok_s": 24.125779020764888
+      },
+      {
+        "turn": 3,
+        "prompt_tokens": 581,
+        "cached_tokens": 562,
+        "generated_tokens": 38,
+        "turn_s": 1.8902723689971026,
+        "decode_tok_s": 23.034564662091338
+      }
+    ]
+  },
+  "fresh_install_smoke": {
+    "first": {
+      "code": {
+        "tok_s": 44.20460068761321,
+        "acceptance_pct": 86.08695652173913,
+        "ttft_s": 1.553563261
+      },
+      "prose": {
+        "tok_s": 28.4490945627471,
+        "acceptance_pct": 74.6987951807229,
+        "ttft_s": 1.47142697
+      },
+      "reasoning": {
+        "tok_s": 38.848051818503386,
+        "acceptance_pct": 84.46601941747574,
+        "ttft_s": 1.3467959120000002
+      }
+    },
+    "warm": {
+      "code": {
+        "median_tok_s": 53.183690074332986,
+        "min_tok_s": 52.83815800377257,
+        "max_tok_s": 53.46196415564092,
+        "acceptance_pct": 85.34482758620689,
+        "ttft_s": 1.010673622
+      },
+      "prose": {
+        "median_tok_s": 32.09649602099074,
+        "min_tok_s": 31.94348824787313,
+        "max_tok_s": 32.25744428384283,
+        "acceptance_pct": 62.264150943396224,
+        "ttft_s": 0.979391604
+      },
+      "reasoning": {
+        "median_tok_s": 45.106301580443414,
+        "min_tok_s": 45.03212567746606,
+        "max_tok_s": 45.15430897026266,
+        "acceptance_pct": 83.80952380952381,
+        "ttft_s": 1.0302679399999999
+      }
+    },
+    "ratios_pct": {
+      "code": 83.12,
+      "prose": 88.64,
+      "reasoning": 86.13
+    }
+  },
+  "sidecar_restart_smoke": {
+    "first": {
+      "code": {
+        "tok_s": 50.50006581539437,
+        "acceptance_pct": 85.34482758620689,
+        "ttft_s": 0.797300072
+      },
+      "prose": {
+        "tok_s": 31.470444029577177,
+        "acceptance_pct": 67.70833333333333,
+        "ttft_s": 0.7516491160000001
+      },
+      "reasoning": {
+        "tok_s": 42.63757601500336,
+        "acceptance_pct": 85.57692307692308,
+        "ttft_s": 0.783851097
+      }
+    },
+    "ratios_vs_fresh_warm_pct": {
+      "code": 94.95,
+      "prose": 98.05,
+      "reasoning": 94.53
+    },
+    "ratios_vs_frozen_warm_pct": {
+      "code": 97.83,
+      "prose": 99.59,
+      "reasoning": 96.4
+    }
+  },
+  "validation": {
+    "clean_prepare_source": "14 patches applied",
+    "build_tests": true,
+    "tests_passed": [
+      "expert_stream_test",
+      "deepseek41flash_expert_store_test",
+      "deepseek41flash_hc_state_pass_test",
+      "deepseek41flash_attention_test",
+      "deepseek41flash_tp_dspark_test",
+      "deepseek41flash_candidate_mask_test",
+      "deepseek41flash_gguf_loader_test",
+      "deepseek41flash_text_contract_test",
+      "deepseek41flash_tokenizer_test",
+      "deepseek41flash_mmq_typed_test",
+      "deepseek41flash_text_lora_test (real model)"
+    ],
+    "check_publication": "OK",
+    "check_static": "OK after honoring DSPARK_MODEL/MMPROJ_MODEL in scripts/check-static.sh"
+  },
+  "records": {
+    "decode": "benchmarks/data/20261222-120645-s14-frozen-decode.json",
+    "prefill": "benchmarks/data/20261222-120727-s14-frozen-prefill.json",
+    "cold_first_prefill": "benchmarks/data/20261222-120503-s14-cold-first-prefill.json",
+    "cache": "benchmarks/data/20261222-120732-s14-frozen-cache.json",
+    "agent": "benchmarks/data/20261222-120740-s14-frozen-agent.json",
+    "fresh_install_probe": "benchmarks/data/20261222-120356-s14-fresh-install-probe.json",
+    "sidecar_restart_probe": "benchmarks/data/20261222-120430-s14-sidecar-restart-probe.json"
+  }
+}

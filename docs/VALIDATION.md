@@ -640,3 +640,59 @@ vision enabled):
 
 Status: **pass**.
 
+
+---
+
+## 20. Deepspire fork release validation and benchmark freeze (Session 14, 2026-12-22)
+
+Clean-tree build and release validation for the 14-patch fork (upstream Gufo
+0.43.0 plus `0001`–`0005` and nine local patches):
+
+| Check | Result |
+| --- | --- |
+| `scripts/prepare-source.sh` | **pass**: 14 patches apply with no rejects to pinned `vendor/gufo` (`b4ffa663…`) |
+| `BUILD_TESTS=1 JOBS=8 scripts/build.sh` | **pass**: `bin/gufo` SHA-256 `fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`; `gufo version 0.43.0-deepriver (b4ffa663…)` |
+| Engine release test set | **pass** (all exit 0): `expert_stream_test`, `deepseek41flash_expert_store_test`, `deepseek41flash_hc_state_pass_test`, `deepseek41flash_attention_test`, `deepseek41flash_tp_dspark_test`, `deepseek41flash_candidate_mask_test`, `deepseek41flash_gguf_loader_test`, `deepseek41flash_text_contract_test`, `deepseek41flash_tokenizer_test`, `deepseek41flash_mmq_typed_test` |
+| Real-model LoRA runtime | **pass**: `deepseek41flash_text_lora_test` with `GUFO_DS41_MODEL` set to the pinned first shard → `DeepSeek V4.1 Flash text LoRA: ok` |
+| `scripts/check-static.sh` | **pass** after honoring `DSPARK_MODEL` / `MMPROJ_MODEL` from the local overlay (previous hardcoded drafter path failed on the MRE IQ2_XXS padded filename) |
+| `scripts/check-publication.sh` | **pass**: publication gate OK (14 patches, manifests, no personal paths/credentials/compiled artefacts, Python/shell/JSON valid) |
+| Frozen greedy decode | **measured**: code 51.62 (49.81–51.76) tok/s / 88.0% acceptance, prose 31.60 (31.17–31.81) / 68.4%, reasoning 44.23 (42.50–44.98) / 84.1%; 128 tokens, 2 warm-up + 6 measured, fixed prompts and hotness snapshot; greedy hashes identical (`99f7730d509e…` / `d9f6289a5834…` / `44428c7eb02c…`) |
+| Frozen fresh prefill | **measured**: cold first after `/ready` 8,192 requested (8,563 actual) = 1,249.44 tok/s; warm fresh 4,096 / 8,192 / 16,384 / 32,768 requested (4,490 / 8,557 / 16,701 / 32,982 actual) = 1,172.94 / 1,326.37 / 1,558.01 / 1,594.13 tok/s; cached tokens 0; zero cache releases |
+| Load / memory | **measured**: `load_completed` 16.62 s; 11,234/11,254 experts from 88.60 GiB in 14.25 s (`map=1.05 s`, `read=13.20 s`); host `MemAvailable` 11,135 MiB at load, ~11.2 GiB after suite; GTT 105,152/119,883 MiB; expert cache 88.79 GiB allocated; final 98.9% route hits, 1.45 MiB read/token, 1.62 ms host wait/token |
+| Fresh-install smoke (no sidecar) | **pass / measured**: first greedy requests 44.20 / 28.45 / 38.85 tok/s = 83.1% / 88.6% / 86.1% of warm (53.18 / 32.10 / 45.11); graceful stop wrote 112,379-byte sidecar; restart first requests 50.50 / 31.47 / 42.64 tok/s = 95.0% / 98.1% / 94.5% of warm; greedy output byte-identical |
+| Prompt cache / agent | **measured**: `repeat-4k` 4,518/4,518 warm cached (0 prefilled); 4-turn agent 1,998 prompt / 143 generated tokens in 7.95 s = 17.98 tok/s overall |
+
+Raw records: `benchmarks/data/20261222-120645-s14-frozen-decode.json`,
+`20261222-120727-s14-frozen-prefill.json`,
+`20261222-120503-s14-cold-first-prefill.json`,
+`20261222-120732-s14-frozen-cache.json`,
+`20261222-120740-s14-frozen-agent.json`,
+`20261222-120356-s14-fresh-install-probe.json`,
+`20261222-120430-s14-sidecar-restart-probe.json`,
+`20261222-120845-s14-frozen-summary.json` (tracked); appended rows in
+`benchmarks/data/index.csv`. Protocol and commands: `docs/BENCHMARKING.md` §0;
+README summary: `README.md` §5. Session report:
+`docs/2026-12-22-deepriver-session14-readme-benchmarks.md`.
+
+---
+
+## 21. Deepspire v0.6.0 release validation (Session 15, 2026-12-22)
+
+First Deepspire Strix Halo release: tag `v0.6.0`,
+<https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0>.
+
+| Check | Result |
+| --- | --- |
+| Clean-tree rebuild (fresh `build/out`) | **pass**: `scripts/prepare-source.sh` applied all 14 patches to pinned `vendor/gufo` (`b4ffa663…`); `BUILD_TESTS=1 JOBS=8 scripts/build.sh` built `bin/gufo` SHA-256 `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730` (`gufo version 0.43.0-deepriver (b4ffa663…)`); `build.sh` now also builds `expert_stream_test` |
+| Engine release tests | **pass** (all exit 0): `expert_stream_test`, `deepseek41flash_expert_store_test`, `deepseek41flash_hc_state_pass_test`, `deepseek41flash_attention_test`, `deepseek41flash_tp_dspark_test`, `deepseek41flash_candidate_mask_test`, `deepseek41flash_gguf_loader_test`, `deepseek41flash_text_contract_test`, `deepseek41flash_tokenizer_test`, `deepseek41flash_mmq_typed_test` |
+| Real-model LoRA runtime + live profile | **pass**: `deepseek41flash_text_lora_test` → `DeepSeek V4.1 Flash text LoRA: ok`; `deepriver-run flash-uncensored` listed the adapter on `/lora-adapters`, greedy chat HTTP 200 (`OK`) |
+| Static/publication gates | **pass**: `scripts/check-static.sh` OK; `scripts/check-publication.sh` OK (14 patches, manifests, no personal paths/credentials/compiled artefacts, syntax/JSON valid) |
+| Fresh-install smoke (no sidecar) | **measured**: first greedy code/prose/reasoning 44.87 / 29.26 / 40.20 tok/s vs warm medians 54.06 / 32.75 / 46.45 (83.0% / 89.3% / 86.5% of warm); graceful stop wrote 112,501-byte sidecar SHA-256 `8bf52b55…`; greedy hashes identical to frozen |
+| Sidecar restart smoke | **measured**: first requests 50.97 / 32.63 / 43.45 tok/s = 94.3% / 99.6% / 93.5% of fresh warm (98.7% / 103.3% / 98.2% of frozen warm), greedy hashes identical |
+| Endpoint/greedy/cache/sampled smoke | **pass**: `/health`, `/ready`, `/v1/models`, `/slots` HTTP 200; greedy chat returned `Paris`; prompt cache restored 2,506/2,506 tokens with 0 prefilled on repeat (0.36 ms restore, identical text); sampled request HTTP 200 (secondary, DR-02 caveat) |
+| Launcher/final state | **pass**: `deepriver-run flash` reached ready on `127.0.0.1:13305` with the production sidecar snapshot restored (`1893020f…`), `DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`, construct block enabled |
+
+Frozen benchmark records remain the eight Session 14 raw files in
+`benchmarks/data/` (indexed in `benchmarks/data/index.csv`); the release
+rebuild `9298d820…` reproduced the same greedy output hashes. Session report:
+`docs/2026-12-22-deepriver-session15-release.md`.

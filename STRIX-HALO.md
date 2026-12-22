@@ -86,6 +86,64 @@ MMoE and FP16 routed-prefill kernels. The current fork series is 14 patches
 (`0001`–`0005` base DeepRiver plus the nine local patches above); see
 `patches/SHA256SUMS` and `patches/patched-tree.sha256`.
 
+## Optimization campaign record (Sessions 1–13)
+
+Bounded experiments against the local `inference-optimization` library kept
+the changes listed above (hotness seed, bounded/aliased wide prefill, greedy
+lookup shadow views) and rejected the rest after measurement:
+
+- **Rejected:** tail-balanced prefill chunks; Engram per-chunk dedup; bare
+  wide-prefill cap increases (static/large caps regressed short prompts and
+  cold first request); HC Q8 weight-only; LM-head screening; DSpark confidence
+  calibration/ratio-of-sums governor; DSpark in-row branch/tree verification
+  (adaptive widths on prose are 0–3 where the oracle gain is ≤1.4% or
+  negative; paired prototype −0.65% median); amdgpu DPM `high` vs `auto`
+  (−0.23%/−0.30% median decode, reasoning variance; DR-11 measured); decode
+  router-wait micro-fusion (+0.33/−0.05/−0.29% paired); and all bounded
+  expert-GEMV occupancy/tiling/fold variants in Session 13 (warm expert
+  kernels sustain 190.3 GB/s: gate/up 200.7, down 171.5; sparse groups are
+  near the 225–250 GB/s practical ceiling; remaining misses are SSD read wait).
+- **Kept:** persisted routing hotness (`zzzzzz-local-deepriver-hotness.patch`),
+  bounded wide prefill (`zzzzzzz-...`), aliased wide scratch (`zzzzzzzz-...`,
+  2,126 MiB at cap 9216) and greedy lookup shadow views (`zzzzzzzzz-...`).
+
+## Release validation and frozen benchmarks (Sessions 14–15, 2026-12-22)
+
+**Release v0.6.0** (first Deepspire Strix Halo release):
+<https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0>.
+
+A fresh Session 15 clean-tree rebuild (`scripts/prepare-source.sh` →
+`BUILD_TESTS=1 JOBS=8 scripts/build.sh`, fresh `build/out`) produced `bin/gufo`
+SHA-256 `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`
+(`gufo version 0.43.0-deepriver (b4ffa66…)`). All ten engine release tests plus
+the real-model `deepseek41flash_text_lora_test` pass; `scripts/check-static.sh`
+and `scripts/check-publication.sh` pass. Session 15 also passed the release
+smoke matrix on this binary: fresh-install without sidecar first greedy
+44.87/29.26/40.20 tok/s vs warm 54.06/32.75/46.45 (83.0/89.3/86.5%); restart
+with saved sidecar 50.97/32.63/43.45 (94.3/99.6/93.5% of fresh warm, identical
+greedy hashes); health/ready/models/slots, greedy chat, prompt-cache restore
+(2,506/2,506 cached, 0 prefilled) and one sampled request (HTTP 200); live
+`flash-uncensored` LoRA profile (`/lora-adapters`, HTTP 200) and final
+`deepriver-run flash` launcher state ready.
+
+The frozen benchmark suite below was measured on the Session 14 clean build
+`fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87` of the same
+14-patch source; the Session 15 release rebuild reproduced the same greedy
+output hashes.
+
+Frozen greedy protocol (temperature 0, thinking disabled, 128 output tokens,
+2 warm-up + 6 measured, fixed hotness snapshot `1893020f…`, DSpark on,
+`DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`, lab construct block on):
+warm decode **code 51.62 / prose 31.60 / reasoning 44.23 tok/s** (acceptance
+88.0 / 68.4 / 84.1%, greedy hashes `99f7730d509e…` / `d9f6289a5834…` /
+`44428c7eb02c…`). Fresh prefill cold first 8,192-token request **1,249.44
+tok/s**; warm fresh 4,096 / 8,192 / 16,384 / 32,768 content tokens **1,172.94 /
+1,326.37 / 1,558.01 / 1,594.13 tok/s**; load **16.62 s** (88.60 GiB seed).
+Without the hotness sidecar, first requests were 83.1 / 88.6 / 86.1% of warm;
+after graceful sidecar save and restart they were 95.0 / 98.1 / 94.5% of warm
+with byte-identical output. Protocol, raw records and commands are in
+`docs/BENCHMARKING.md`, `benchmarks/data/` and `README.md` §5.
+
 ## IQ2_XS notes
 
 IQ2_XS was tested on 2026-12-20/21 and reverted: the pack has all routed down projections in

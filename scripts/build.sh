@@ -78,6 +78,7 @@ cmake --build "$BUILD_DIR" --target gufo --parallel "$JOBS"
 if [[ "$BUILD_TESTS" == 1 ]]; then
   echo "building CPU tests"
   cmake --build "$BUILD_DIR" --target deepseek41flash_tests --parallel "$JOBS" || true
+  cmake --build "$BUILD_DIR" --target expert_stream_test --parallel "$JOBS" || true
 fi
 
 cmake --install "$BUILD_DIR"

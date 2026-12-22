@@ -20,7 +20,7 @@ a workflow or a number; **low** = cosmetic or bounded.
 | DR-08 | Long-context retrieval is single-fact only (validated 32K–1M, depth 0.5 at 1M in v0.5) | medium | validated-with-limits |
 | DR-09 | First load is SSD-bound (17–18 s on device pages; historical 92–102 s) | low | mitigated in fork, measured |
 | DR-10 | Wide prefill maps transient scratch (active aliased bounded layout cap 9216 rows ≈ 2.08 GiB; Session 7 layout 2.65 GiB; old layout cap 4096 ≈ 1.4 GiB; upstream 16K worst case 9.5 GiB) | low | mitigated in fork (aliased bounded wide layout), budgeted |
-| DR-11 | No thermal or power data | low | open, not measured |
+| DR-11 | Thermal/power measured (Session 9: ~140 W/2.66 GHz initially, ~119 W/2.5–2.6 GHz after ~4.5 min sustained; edge ≤87 °C max, 71–77 °C steady; no edge thermal throttle) | low | measured |
 | DR-12 | A second GPU workload collapses the expert cache | medium | open, gated by preflight |
 | DR-13 | Custom v0.4 LoRA attention guard | low | **superseded** in v0.5 by upstream request-scoped LoRA |
 | DR-14 | Adapter and MXFP8 validation covers a fixed task battery, not a corpus | medium | open, measured |
@@ -66,7 +66,14 @@ Controlled-restart first requests measured code 55.62 / prose 29.82 /
 reasoning 39.91 tok/s against warm medians 55.78 / 30.20 / 39.54 (−0.3% /
 −1.3% / +0.9%), first-interval reads 4.35 MiB/token instead of 36.86, greedy
 output byte-identical. A novel prompt stayed +2.0% with reads 39.8 → 34.0
-MiB/token. Benchmarks should still discard warm-ups (or report the phase).
+MiB/token. Session 14 fresh-install smoke (2026-12-22, 14-patch binary, no
+sidecar present) measured first greedy requests at code 44.20 / prose 28.45 /
+reasoning 38.85 tok/s = 83.1% / 88.6% / 86.1% of warm (53.18 / 32.10 / 45.11);
+after the graceful stop wrote the sidecar and the server restarted, first
+requests were 50.50 / 31.47 / 42.64 tok/s = 95.0% / 98.1% / 94.5% of warm,
+with byte-identical greedy output. Benchmarks should still discard warm-ups
+(or report the phase) and report fresh-install/fresh-cache behaviour
+separately.
 
 **Tracking.** DR-01. A per-request residency reset (re-seeding after a large
 prefill) would change eviction policy and needs its own measurement; it is not
@@ -171,11 +178,14 @@ not an oversight.
 one config line, and none changes the model. Close other heavy processes before
 a long prefill.
 
-**Current fork measurement (2026-12-21, device-page build).** After a
-controlled restart `load_completed` reported `host_available_mib=8266`
-(`MemAvailable` ≈ 8.3 GiB after warm requests) and `gpu_device_used_mib=104654`
-of `119883` (~14.9 GiB GTT free). The 1.4 GiB wide-prefill pass at the active
-`DS41_WIDE_PREFILL_ROWS=4096` cap maps and releases cleanly. Dense weight
+**Current fork measurement (2026-12-22, device-page build, Session 14).**
+Frozen restart `load_completed` reported `host_available_mib=11135`
+(`MemAvailable` ≈ 11.2 GiB after the suite) and `gpu_device_used_mib=105152`
+of `119883` (~14.7 GiB GTT free); expert cache 88.79 GiB allocated, seed
+88.60 GiB. Wide prefill uses the active bounded aliased layout
+(`DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`): mapped 0.85–2.23 GB
+transient for 4.5K–33K prompts, releases cleanly with zero cache releases;
+`DS41_WIDE_SPLIT=0` remains the old 4096-row ~1.4 GiB path. Dense weight
 uploads already use unbuffered reads; model-file page cache after load/requests
 is ~3.69 GiB, of which 3.33 GiB is the Engram row cache in shard 3 and ~365 MiB
 is metadata/router/token-embedding pages, so there is no large dense-mapped
@@ -202,7 +212,11 @@ code and reasoning.
 **Tracking.** DR-07. v0.4/v0.5 add adaptive DSpark depth (learned confidence,
 top1–top2 logit margin and target cache residency), which reduces but does not
 eliminate low-acceptance prose cost; per-request acceptance is reported in
-`usage.draft_tokens` and `usage.draft_tokens_accepted`.
+`usage.draft_tokens` and `usage.draft_tokens_accepted`. Session 14 frozen
+greedy prose measured 31.60 tok/s median at 68.4% acceptance (two warm-ups +
+six measured runs, 128 tokens); historical low-acceptance prose prompts still
+reported 44–61%. Disable DSpark for prose-only workloads if the target prompt
+is slower with it.
 
 ---
 
@@ -234,7 +248,10 @@ device-page path, controlled restarts on 2026-12-21 measured **17.0–18.1 s**
 total load: 5.17 GiB startup tensor spans in 0.83 s, DSpark 3.98 GiB resident,
 expert seed 11,097 of 11,109 experts (88.67 GiB) in **14.70 s**
 (`map=1.49s`, `read=13.22s`, ~6.71 GiB/s, 16-worker O_DIRECT), and
-`host_available_mib=8266` at `load_completed`. The remaining cost is the
+`host_available_mib=8266` at `load_completed`. Session 14's clean-tree
+14-patch build measured `load_completed` 16.62 s on the frozen restart
+(11,234 of 11,254 experts, 88.60 GiB in 14.25 s, `map=1.05 s`,
+`read=13.20 s`, `host_available_mib=11135`). The remaining cost is the
 NVMe-bound expert read; seed mapping is no longer the bottleneck.
 
 **Impact.** A restart takes ~17–18 s on the lab NVMe before `/ready`; on the
@@ -287,18 +304,41 @@ prefill-speed cost.
 
 ---
 
-## DR-11 — No thermal or power data
+## DR-11 — Thermal and power data (measured Session 9)
 
-**Symptom.** No temperature, package power or clock measurement exists for this
-machine in this repository.
+**Previously.** No temperature, package power or clock measurement existed for
+this machine.
 
-**Impact.** Sustained-load throttling is unquantified. A 10-minute prefill loop
-may behave differently from a 30-second benchmark, and no run here went long
-enough to find out.
+**Measured (2026-12-21, Session 9, gfx1151).** amdgpu hwmon `power1_average`
+(PPT), `temp1_input` (edge), `freq1_input` / `pp_dpm_*` clocks,
+`gpu_busy_percent`, k10temp Tctl and cros_ec board sensors.
 
-**Workaround.** None. Treat all published figures as short-run figures.
+- **Decode** (code/prose/reasoning, 128 tokens): 140–147 W PPT, edge 72–79 °C,
+  2885–2899 MHz sclk, 95–97% busy; `auto` and `high` DPM identical within
+  noise.
+- **Sustained fresh 32,984-token prefill** (28 back-to-back requests over
+  10 min in both `auto` and `high`): holds ~140 W, ~2.66 GHz and
+  ~1560–1570 tok/s for ~4.5 min, then steps to ~119 W, ~2.53–2.56 GHz and
+  ~1495–1507 tok/s for the rest; edge temperature falls from ~77 °C to
+  71–72 °C, CPU Tctl ~72 °C, board ~53–54 / 49 / 48 °C, GPU 100% busy. Max
+  edge 85–87 °C transient. No kernel thermal-throttle or GPU-reset events.
+  The step is a platform power/clock policy change, not edge thermal
+  throttling, and appears at both DPM levels.
+- **Idle:** `auto` 972 MHz / 16.1 W / 41 °C edge vs `high` 2900 MHz / 19.5 W /
+  52 °C.
+- **Memory note:** the sustained wide map (2.23 GB) leaves ~1.9 GiB host
+  available with the dynamic 96.44 GiB seed; keep desktop wake/sleep inhibited
+  during long loops (a lock/wake during the pre-reboot run hit an amdgpu
+  order-3 `GFP_ATOMIC` display allocation failure under fragmented free pages).
 
-**Tracking.** DR-11.
+**Workaround.** No thermal workaround needed; use `omarchy toggle idle
+stay-awake` and `systemd-inhibit --what=sleep:idle --mode=block` for long
+unattended runs, and prefer `auto` DPM.
+
+**Tracking.** DR-11. Raw records:
+`benchmarks/data/20261221-203747-s9-sustained-high-300.json`,
+`benchmarks/data/20261221-204833-s9-sustained-auto-600.json`,
+`benchmarks/data/20261221-210025-s9-sustained-high-600.json`.
 
 ---
 
@@ -392,16 +432,21 @@ length and cache residency, not as a single throughput figure.
 (cheaper quantisation of the routed experts is excluded by policy), better reuse
 across tokens in a batch, or prefetch that actually overlaps the reads. Warm
 cache-resident prefill measured 1,272–1,488 tok/s (≈41–48 TFLOP/s, compute-bound)
-on the lab build. Session 7 kept the bounded wide-pass layout
-(`DS41_WIDE_SPLIT=1`, cap 9216), which raises the wide pass from 4096 to 9216
-rows at 2.65 GiB transient scratch and measured +5–12% on 4–33K fresh prefill
-with bit-identical outputs; larger groups in the monolithic layout were rejected
-(see DR-10). Session 8 aliases the wide tail buffers by lifetime, shrinking the
-cap-9216 scratch to 2.08 GiB (0.297 MiB/extra row) with bit-identical outputs,
-faster map, and parity prefill/decode/cold first request. The remaining follow-up
-would be expert-major MoE waves that shrink the exact-MoE `down6` buffer
-further (~0.297 → ~0.25 MiB/extra row). Nothing in this release changes the
-cold-read volume per token beyond the wider pass.
+on the lab build; Session 14 frozen fresh prefill measured 1,172.94 /
+1,326.37 / 1,558.01 / 1,594.13 tok/s at 4.5K / 8.6K / 16.7K / 33.0K prompt
+tokens, with a cold first 8,563-token request at 1,249.44 tok/s. Session 7 kept
+the bounded wide-pass layout (`DS41_WIDE_SPLIT=1`, cap 9216), which raises the
+wide pass from 4096 to 9216 rows at 2.65 GiB transient scratch and measured
++5–12% on 4–33K fresh prefill with bit-identical outputs; larger groups in the
+monolithic layout were rejected (see DR-10). Session 8 aliases the wide tail
+buffers by lifetime, shrinking the cap-9216 scratch to 2.08 GiB (0.297 MiB/extra
+row) with bit-identical outputs, faster map, and parity prefill/decode/cold
+first request. Session 13's expert-kernel profile found warm expert kernels at
+190.3 GB/s (gate/up 200.7, down 171.5) with sparse groups near the practical
+bandwidth ceiling and miss waves separated by SSD read gaps; no kernel change
+was kept. The remaining follow-up would be expert-major MoE waves that shrink
+the exact-MoE `down6` buffer further (~0.297 → ~0.25 MiB/extra row). Nothing in
+this release changes the cold-read volume per token beyond the wider pass.
 
 ## DR-17 — A launcher without the ROCm library path cannot create a session
 

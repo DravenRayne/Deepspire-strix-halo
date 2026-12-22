@@ -9,11 +9,112 @@ described in `PROJECT_STATUS.md`; a figure that does not exist is written as
 
 Scope note: the inference engine is upstream Gufo (MIT), pinned at commit
 `b4ffa663343bc76d565d554a91a4985e8fe005e7` (version 0.43.0). BlackRiver
-contributes the four-patch series in `patches/` and the launcher, preflight,
-benchmark and validation tooling. The checkpoint is AtomicChat's quantization
-of DeepSeek's model.
+contributes the launcher, preflight, benchmark and validation tooling and the
+base four-patch series; the Deepspire fork adds patch `0005` (optional construct
+hook) and nine local Strix Halo patches for **14 patches total** in `patches/`.
+The checkpoint is AtomicChat's quantization of DeepSeek's model.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-22 (first Deepspire Strix Halo release)
+
+Release: <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0>
+
+First published release of the Deepspire Strix Halo fork. Scope is one supported
+target: DeepSeek V4.1 Flash 1214 (pinned AtomicChat IQ2_XXS backbone + embedded
+IQ4_NL Engram, MRE IQ2_XXS padded DSpark, BF16 vision) on a 128 GB unified-memory
+`gfx1151` host. Historical upstream v0.2–v0.5 entries follow.
+
+- **Supported configuration / non-goals:** single-session local inference server
+  for the pinned IQ2_XXS + IQ4_NL target only; not multi-user batched serving, a
+  generic ROCm engine for other GPUs/models/quants, or a conversion/quantization
+  tool. Requirements and model acquisition: `README.md` §2 and
+  `config/model-manifest.json` (model weights are separate and are not
+  redistributed in this repository or attached to the release).
+- **Known limitations:** concise summary in `README.md` §7 and full details in
+  `docs/KNOWN_ISSUES.md` (DR-01 first-request warm-up, DR-02 sampled speculative
+  equivalence unproven, DR-03 vision synthetic-only validation, DR-04 no
+  batching, DR-06 host headroom, DR-07 weak prose acceptance, DR-10 wide-prefill
+  scratch, DR-11 sustained-prefill derate, DR-16 SSD-bound cold prefill).
+  Sampled decoding is secondary only and no sampled throughput is a headline
+  number.
+- **Checksums/validation:** release binary `bin/gufo` SHA-256
+  `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`;
+  upstream Gufo pin `b4ffa663343bc76d565d554a91a4985e8fe005e7`; patch-manifest
+  gates in `patches/SHA256SUMS` and `patches/patched-tree.sha256`; frozen
+  benchmark records and reproduction steps in `benchmarks/data/` and
+  `docs/BENCHMARKING.md` §0.
+
+### Added
+- **Release-validation tooling:** `scripts/prepare-source.sh` + `BUILD_TESTS=1
+  scripts/build.sh` now also builds `expert_stream_test` in test mode; Session
+  15 release notes record the clean-tree build, full test set, gates, smoke
+  matrix and published tag.
+- **14-patch fork series** on upstream Gufo 0.43.0 (`b4ffa66`): five base
+  DeepRiver patches plus nine local patches — performance/telemetry, optional
+  lossy pruning controls, Q3_K kernels, selected upstream v0.44 fixes,
+  Strix Halo device pages, persisted routing hotness, bounded wide prefill,
+  aliased wide scratch and greedy prompt-lookup shadow views.
+- **Persisted routing hotness** (`zzzzzz-local-deepriver-hotness.patch`):
+  fingerprint-keyed `<first-shard>.expert-hotness` sidecar blended into the
+  cache seed; `DS41_EXPERT_HOTNESS=0` disables or an explicit path overrides.
+- **Bounded/aliased wide prefill** (`DS41_WIDE_SPLIT=1`,
+  `DS41_WIDE_PREFILL_ROWS=9216`): 2,126 MiB transient scratch (0.297 MiB per
+  extra row), zero cache releases, bit-identical greedy/top-10 outputs.
+- **Greedy prompt-lookup shadow views**
+  (`zzzzzzzzz-local-deepriver-shadow-lookup.patch`): JSON-escaped, `+`-prefixed
+  and space-prefixed prompt views verified on the existing 16-row path; sampled
+  paths unchanged.
+- **Frozen reproducible greedy benchmark suite (Session 14):** protocol,
+  commands and raw records in `benchmarks/data/` (decode, fresh prefill,
+  prompt cache, agent, fresh-install/sidecar probes and summary).
+
+### Changed
+- Rewrote `README.md` around the single supported model/hardware target,
+  non-goals, model acquisition, architecture, frozen greedy benchmarks,
+  sampled-decoding caveat, known limitations, non-default profile status,
+  patch table and release validation.
+- `benchmarks/campaign.py` accepts `--base` and `--model` for the lab port and
+  model id; `scripts/check-static.sh` honors `DSPARK_MODEL` and `MMPROJ_MODEL`
+  from the local overlay.
+- Updated `STRIX-HALO.md`, `PROJECT_STATUS.md`, `docs/KNOWN_ISSUES.md`,
+  `docs/BENCHMARKING.md`, `docs/VALIDATION.md` and `benchmarks/data/README.md`
+  for the current 14-patch state and Session 13 outcome.
+
+### Validation and measurements
+- Session 15 release rebuild from a fresh `build/out` (`scripts/prepare-source.sh`
+  + `BUILD_TESTS=1 JOBS=8 scripts/build.sh`): `bin/gufo` SHA-256
+  `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`,
+  `gufo version 0.43.0-deepriver (b4ffa66…)`. The frozen numbers below were
+  measured on the identical-source Session 14 clean build
+  `fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`; the
+  release rebuild reproduced the same greedy output hashes in smoke.
+- All 10 engine tests plus the real-model LoRA runtime test pass;
+  `scripts/check-static.sh` and `scripts/check-publication.sh` pass.
+- Session 15 smoke matrix on the release binary: fresh-install without sidecar
+  first requests 44.87 / 29.26 / 40.20 tok/s vs warm 54.06 / 32.75 / 46.45
+  (83.0% / 89.3% / 86.5% of warm); restart with saved sidecar first requests
+  50.97 / 32.63 / 43.45 tok/s (94.3% / 99.6% / 93.5% of fresh warm, 98.7% /
+  103.3% / 98.2% of frozen), identical greedy hashes. `/health`, `/ready`,
+  `/v1/models`, `/slots`, greedy chat (`Paris`), prompt-cache restore
+  (2,506/2,506 warm cached tokens, 0 prefilled), and one sampled request all
+  returned HTTP 200; live `flash-uncensored` LoRA profile listed the adapter on
+  `/lora-adapters` and returned HTTP 200; final state ready via
+  `deepriver-run flash` launcher.
+- Frozen greedy decode (warm 2+6 × 128 tokens): code **51.62** (49.81–51.76)
+  tok/s at 88.0% acceptance, prose **31.60** (31.17–31.81) at 68.4%, reasoning
+  **44.23** (42.50–44.98) at 84.1%; greedy hashes `99f7730d509e…` /
+  `d9f6289a5834…` / `44428c7eb02c…`.
+- Fresh prefill: cold first 8,192-token request **1,249.44** tok/s; warm fresh
+  4,096 / 8,192 / 16,384 / 32,768 content tokens → **1,172.94 / 1,326.37 /
+  1,558.01 / 1,594.13** tok/s; load 16.62 s (11,234/11,254 experts, 88.60 GiB
+  seed).
+- Fresh-install smoke without sidecar: first requests at 83.1% / 88.6% / 86.1%
+  of warm; after graceful sidecar save and restart: 95.0% / 98.1% / 94.5% of
+  warm; byte-identical greedy output.
+- Session 13 expert-GEMV profile: warm expert kernels sustain 190.3 GB/s
+  (gate/up 200.7, down 171.5) over 381.5 GB; bounded occupancy/tile/fold
+  variants failed the ≥2% paired gate, so no kernel change was kept.
+
+### Upstream `[Unreleased]` (PR #12)
 
 ### Added
 - **Optional `DEEPRIVER_CONSTRUCT` prompt hook (PR #12, contributed by

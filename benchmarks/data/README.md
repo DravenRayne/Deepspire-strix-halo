@@ -7,8 +7,10 @@ engine binary SHA-256, model manifest digest, the exact server command line,
 kernel, CPU, HIP version) and a `measurement` block (phase, warm-up count,
 repeats, sampling, thinking mode).
 
-`index.csv` is an append-only index of every record ever written; the JSON
-files are the source of truth.
+`index.csv` is an append-only index of the tracked records in this directory;
+the JSON files are the source of truth. Session 1–13 exploratory optimization
+records were archived locally and are not tracked; the Session 14 frozen
+release suite below is tracked and indexed.
 
 ## Which file answers which question
 
@@ -25,6 +27,42 @@ files are the source of truth.
 | `20261215-032054-v0.2-dspark-on-session.json` | `v0.2-dspark-on-session` | cache | prompt-cache cold/warm restore |
 | `features.json` | - | features | the capability verification matrix |
 | `20261215-025726-v0.2-dspark-on.json`, `20261215-030013-v0.2-dspark-on.json` | `v0.2-dspark-on` | calibration | nothing: superseded calibration runs from before the phase split. They interleaved prefill and decode in one session, so their decode figures are cold. Kept for completeness, never cited. |
+
+### Deepspire fork frozen greedy records (2026-12-22, Session 14; released in v0.6.0)
+
+These are the current headline records for the 14-patch clean build
+`fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`
+(`gufo version 0.43.0-deepriver (b4ffa66…)`); the Session 15 release rebuild of
+the same source is `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`
+and reproduced the same greedy output hashes in smoke. Fixed hotness snapshot
+`1893020f…`, greedy protocol in `docs/BENCHMARKING.md` §0 / `README.md` §5:
+
+| file | tag | authoritative for |
+| --- | --- | --- |
+| `20261222-120645-s14-frozen-decode.json` | `s14-frozen-decode` | warm greedy decode code/prose/reasoning (2 warm-up + 6 measured × 128 tokens; medians, ranges, acceptance, TTFT, text hashes) |
+| `20261222-120727-s14-frozen-prefill.json` | `s14-frozen-prefill` | warm fresh prefill at 4,096 / 8,192 / 16,384 / 32,768 requested tokens (unique prompt, cached=0) |
+| `20261222-120503-s14-cold-first-prefill.json` | `s14-cold-first-prefill` | cold first request after `/ready` (fresh 8,192-token prompt) |
+| `20261222-120732-s14-frozen-cache.json` | `s14-frozen-cache` | prompt-cache restore (`repeat-4k`, 4,518 tokens) |
+| `20261222-120740-s14-frozen-agent.json` | `s14-frozen-agent` | 4-turn growing agent chat probe |
+| `20261222-120356-s14-fresh-install-probe.json` | `s14-fresh-install-probe` | fresh install without hotness sidecar: first and warm greedy decode (DR-01 behavior) |
+| `20261222-120430-s14-sidecar-restart-probe.json` | `s14-sidecar-restart-probe` | restart with the sidecar saved by that fresh smoke: first greedy decode |
+| `20261222-120845-s14-frozen-summary.json` | summary | consolidated protocol, env flags, load/seed, fresh-install/sidecar ratios and validation record |
+
+All 46 new rows were appended to `index.csv`; the raw campaign JSONs are
+produced by `benchmarks/campaign.py`, and the two probe JSONs by the Session 14
+probe script using the same prompts and greedy protocol.
+
+### Session 15 release-build smoke records (2026-12-22, v0.6.0)
+
+| file | authoritative for |
+| --- | --- |
+| `20261222-123947-s15-fresh-install-probe.json` | release rebuild fresh-install (no sidecar) first + warm greedy decode; 83.0% / 89.3% / 86.5% of warm |
+| `20261222-124035-s15-sidecar-restart-probe.json` | restart with the sidecar saved by that smoke; first greedy requests 94.3% / 99.6% / 93.5% of fresh warm, identical greedy hashes |
+| `20261222-124035-s15-release-smoke.json` | `/health`, `/ready`, `/v1/models`, `/slots`, greedy chat, prompt-cache restore (2,506/2,506 cached), sampled request (secondary, DR-02) |
+
+The two decode probes appended 15 rows to `index.csv`. These records were
+produced by the Session 15 probe/smoke scripts on release binary
+`9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`.
 
 ### v0.5 migration records (2026-12-18)
 
@@ -59,9 +97,13 @@ median would hide the cold cost a user actually sees. Both are published.
 
 ```sh
 ./start.sh --yes --wait          # or --config config/deepriver.local.env
-python3 benchmarks/campaign.py --tag my-run --phase decode --repeats 6 --warmup 2
+python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
+  --model ds-v4.1-flash-1214 --tag my-run --phase decode --repeats 6 --warmup 2
 python3 benchmarks/verify_features.py --json-out benchmarks/data/features.json
 ```
+
+For the 2026-12-22 fork release protocol and exact environment, use
+`docs/BENCHMARKING.md` §0; `--base`/`--model` select the lab port/model id.
 
 The machine is otherwise idle: no ComfyUI, no other GPU workload. Within one
 session the spread across the six measured runs is small (see `warm_min_tok_s`

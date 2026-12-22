@@ -1,0 +1,52 @@
+{
+  "provenance": {
+    "tag": "s14-cold-first-prefill",
+    "timestamp": "2026-12-22T12:05:03-0600",
+    "git_commit": "185779d54103e8da85ba49222cfeeb9a96f0e8e4",
+    "git_describe": "v0.5.0-13-g185779d-dirty",
+    "engine_version": [],
+    "engine_binary_sha256": "fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87",
+    "model_manifest_sha256": "43aea569de615e7eba3504c0da8a257a177a982e3851488714c7d21f6d8e4138",
+    "server_cmdline": "/home/<user>/deepriver/bin/gufo serve llm --model /opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --served-model-name ds-v4.1-flash-1214 --host 127.0.0.1 --port 13305 --context 1048576 --sessions 1 --log-level info --stream-experts --expert-cache-bytes 95340676601 --cache-disk /home/<user>/deepriver/cache --cache-disk-bytes 34359738368 --cache-ram-bytes 1073741824 --think auto --reasoning-effort auto --speculative dspark --dspark-model /opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf --mmproj /opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+    "hostname": "<host>",
+    "sanitized": "absolute user paths and hostname rewritten",
+    "kernel": "7.3.6-17-omarchy",
+    "distribution": "",
+    "machine": "x86_64",
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "hip_version": ""
+  },
+  "measurement": {
+    "phase": "prefill",
+    "decode_tokens": 128,
+    "repeats": 6,
+    "warmup": 2,
+    "agent_turns": 4,
+    "sampling": {
+      "temperature": 0.0,
+      "top_p": 1.0
+    },
+    "thinking": "disabled",
+    "cache_busting": "unique UUID prefix per prefill request"
+  },
+  "records": [
+    {
+      "workload": "prefill",
+      "name": "fresh-8192",
+      "requested_tokens": 8192,
+      "prompt_tokens": 8563,
+      "ttft_s": 6.8534645670006284,
+      "total_s": 6.854858628998045,
+      "prefill_tok_s": 1249.4410551461474,
+      "cached_tokens": 0
+    }
+  ],
+  "summary": {
+    "prefill": {
+      "values": [
+        1249.4410551461474
+      ],
+      "median_tok_s": 1249.4410551461474
+    }
+  }
+}
