@@ -41,7 +41,7 @@ command -v hipcc >/dev/null || { echo "build.sh: hipcc missing (ROCm)" >&2; exit
 # rustup needs an explicit toolchain when no default is configured.
 if ! cargo --version >/dev/null 2>&1; then
   if command -v rustup >/dev/null 2>&1; then
-    toolchain="$(rustup toolchain list 2>/dev/null | awk '/^[0-9]/{print $1; exit}')"
+    toolchain="$(rustup toolchain list 2>/dev/null | awk '/^[0-9]/{print $1; exit}' || true)"
     if [[ -n "$toolchain" ]]; then
       export RUSTUP_TOOLCHAIN="$toolchain"
       echo "build.sh: using rustup toolchain $toolchain"
