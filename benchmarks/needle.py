@@ -71,13 +71,19 @@ def ask(text: str) -> dict:
 
 
 def main() -> int:
+    global URL, MODEL
     ap = argparse.ArgumentParser()
+    ap.add_argument("--base-url", default="http://127.0.0.1:8091")
+    ap.add_argument("--model", default=MODEL)
     ap.add_argument("--sizes", default="16384,65536")
     ap.add_argument("--depths", default="0.1,0.5,0.9")
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
-    with urllib.request.urlopen("http://127.0.0.1:8091/health", timeout=5):
+    base = args.base_url.rstrip("/")
+    URL = base + "/v1/chat/completions"
+    MODEL = args.model
+    with urllib.request.urlopen(base + "/health", timeout=5):
         pass
 
     results = []
@@ -107,7 +113,7 @@ def main() -> int:
 
     print(f"\nretrieval: {ok}/{total}")
     if args.json_out:
-        os.makedirs(os.path.dirname(args.json_out), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump({
                 "measured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -117,7 +123,7 @@ def main() -> int:
                 "results": results,
             }, f, indent=2)
         print(f"needle: {args.json_out}")
-    return 0
+    return 0 if ok == total else 1
 
 
 if __name__ == "__main__":

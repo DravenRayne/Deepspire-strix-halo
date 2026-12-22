@@ -136,12 +136,27 @@ def check_files(manifest: dict, root: str, hash_mode: str,
                 matched = entry
                 break
         if matched is None:
+            # Explicit non-pinned policy: the file must exist, be readable and
+            # non-empty; the compatibility checker validates its layout. In
+            # full/sample hash modes its digest/head-tail is recorded in notes.
             if not os.path.isfile(path) or not os.access(path, os.R_OK):
                 problems.append(f"missing {role} file: {path}")
+            elif os.path.getsize(path) == 0:
+                problems.append(f"empty {role} file: {path}")
             else:
                 notes.append(
                     f"{path}: {role} is not the pinned manifest entry; "
                     "compatibility check validates its layout")
+                if hash_mode == "full":
+                    notes.append(f"hashing {path} (explicit --hash-mode full)")
+                    notes.append(f"{path}: sha256 {file_sha256(path)} (not pinned)")
+                elif hash_mode == "sample":
+                    size = os.path.getsize(path)
+                    with open(path, "rb") as f:
+                        head = hashlib.sha256(f.read(8 << 20)).hexdigest()[:16]
+                        f.seek(max(0, size - (8 << 20)))
+                        tail = hashlib.sha256(f.read(8 << 20)).hexdigest()[:16]
+                    notes.append(f"{path}: head/tail {head}/{tail} (not pinned)")
             continue
         problem = check_one_file(path, matched["path"], matched["size"],
                                  matched.get("sha256"), hash_mode, notes)
@@ -159,6 +174,19 @@ def run_json(script: str, args: list[str]) -> tuple[int, dict | None, str]:
         return proc.returncode, json.loads(proc.stdout), proc.stderr.strip()
     except json.JSONDecodeError:
         return proc.returncode, None, proc.stdout[:2000]
+
+
+def sidecar_sha256(path: str) -> str:
+    """First SHA-256 token from a sidecar (two- or three-field lines)."""
+    try:
+        text = open(path, encoding="ascii", errors="replace").read()
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        for token in line.split():
+            if len(token) == 64 and all(c in "0123456789abcdefABCDEF" for c in token):
+                return token.lower()
+    return ""
 
 
 def check_port(host: str, port: int) -> tuple[bool, str]:
@@ -312,8 +340,35 @@ def main(argv=None):
                 if not os.path.isfile(path) or os.path.getsize(path) != shard["bytes"]:
                     report["problems"].append(f"{shard['name']} is missing or has the wrong size")
             engram = os.environ.get("DS41_ENGRAM_PATH") or setting("ENGRAM_MXFP8_PATH", "")
-            if engram and os.path.getsize(engram) != nm.get("engram", {}).get("bytes"):
-                report["problems"].append("MXFP8 Engram size does not match the native manifest")
+            if engram:
+                expected = nm.get("engram", {})
+                if not os.path.isfile(engram) or not os.access(engram, os.R_OK):
+                    report["problems"].append(
+                        f"MXFP8 Engram table missing or unreadable: {engram}")
+                else:
+                    if os.path.getsize(engram) != expected.get("bytes"):
+                        report["problems"].append(
+                            "MXFP8 Engram size does not match the native manifest")
+                    expected_sha = expected.get("sha256", "")
+                    if expected_sha:
+                        recorded = sidecar_sha256(engram + ".sha256")
+                        if recorded and recorded != expected_sha.lower():
+                            report["problems"].append(
+                                "MXFP8 Engram sidecar SHA-256 does not match the native manifest")
+                        if args.hash_mode == "full":
+                            report["notes"].append(
+                                f"hashing {engram} (explicit --hash-mode full)")
+                            actual = file_sha256(engram)
+                            if actual != expected_sha.lower():
+                                report["problems"].append(
+                                    "MXFP8 Engram sha256 does not match the native manifest")
+                            else:
+                                report["notes"].append(
+                                    "MXFP8 Engram sha256 matches the native manifest")
+                        elif not recorded:
+                            report["notes"].append(
+                                "MXFP8 Engram content digest not verified (no sidecar; "
+                                "use --hash-mode full to verify the manifest digest)")
         else:
             # Turbo split: verify every shard named by the split exists.
             firsts = [f for f in sorted(os.listdir(model_root))
@@ -380,7 +435,7 @@ def main(argv=None):
         budget_args += ["--mmproj", mmproj]
     for path in loras:
         budget_args += ["--lora", path]
-    if explicit_cache:
+    if explicit_cache is not None:
         budget_args += ["--expert-cache-bytes", str(explicit_cache)]
     budget_args += ["--cache-ram-bytes", str(cache_ram_bytes)]
     if not cache_ram_bytes:
@@ -445,8 +500,16 @@ def main(argv=None):
         report["problems"].append(f"server binary not found or not executable: {binary} "
                                   "(run scripts/build.sh)")
         return finish(report, args, EXIT_INSTALL)
-    ldd = subprocess.run(["ldd", binary], capture_output=True, text=True)
-    if ldd.returncode == 0 and "not found" in ldd.stdout:
+    try:
+        ldd = subprocess.run(["ldd", binary], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        report["problems"].append(f"ldd failed: {exc}")
+        return finish(report, args, EXIT_INSTALL)
+    if ldd.returncode != 0:
+        report["problems"].append(
+            f"ldd failed (exit {ldd.returncode}): {ldd.stderr.strip()[:200]}")
+        return finish(report, args, EXIT_INSTALL)
+    if "not found" in ldd.stdout:
         missing = [line.strip() for line in ldd.stdout.splitlines() if "not found" in line]
         report["problems"].append("missing shared libraries: " + "; ".join(missing))
         return finish(report, args, EXIT_INSTALL)
@@ -454,8 +517,19 @@ def main(argv=None):
     if shutil.which("rocminfo") is None:
         report["warnings"].append("rocminfo not on PATH; GPU check skipped")
     else:
-        info = subprocess.run(["rocminfo"], capture_output=True, text=True, timeout=30)
-        report["gpu"] = "gfx1151" if "gfx1151" in info.stdout else "no gfx1151"
+        try:
+            info = subprocess.run(["rocminfo"], capture_output=True, text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            report["problems"].append(f"rocminfo failed: {exc}")
+            return finish(report, args, EXIT_INSTALL)
+        if info.returncode != 0:
+            report["problems"].append(
+                f"rocminfo failed (exit {info.returncode}): {info.stderr.strip()[:200]}")
+            return finish(report, args, EXIT_INSTALL)
+        if "gfx1151" not in info.stdout:
+            report["problems"].append("GPU target gfx1151 not found in rocminfo output")
+            return finish(report, args, EXIT_INSTALL)
+        report["gpu"] = "gfx1151"
 
     report["ok"] = True
     return finish(report, args, 0)

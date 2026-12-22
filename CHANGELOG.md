@@ -11,8 +11,69 @@ Scope note: the inference engine is upstream Gufo (MIT), pinned at commit
 `b4ffa663343bc76d565d554a91a4985e8fe005e7` (version 0.43.0). BlackRiver
 contributes the launcher, preflight, benchmark and validation tooling and the
 base four-patch series; the Deepspire fork adds patch `0005` (optional construct
-hook) and nine local Strix Halo patches for **14 patches total** in `patches/`.
+hook) and ten local Strix Halo patches for **15 patches total** in `patches/`.
 The checkpoint is AtomicChat's quantization of DeepSeek's model.
+
+## [0.6.2] - 2026-12-22 (bugfix update: engine review fixes)
+
+Release: <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2>
+
+Bugfix release for the engine patch series, analysis tools, benchmark harness
+and tests. Adds `patches/zzzzzzzzzz-local-deepriver-review-fixes.patch` (15
+patches total) and fixes the remaining findings from the second review. No new
+model or GPU benchmark numbers are claimed.
+
+### Fixed
+- **Engine patch series (`zzzzzzzzzz-local-deepriver-review-fixes.patch`):**
+  - bounded wide-prefill replay uses the wide `h2` scratch for the `pre[0]`
+    move instead of the narrow `pre[1]` buffer, so `kept > S` cannot overflow;
+  - `split_engram_layer` drains every submitted Engram ticket on all exits
+    before its input vector or pinned host rows can be destroyed;
+  - shard discovery uses a separate bound for skipped metadata strings, so
+    valid GGUFs with >64 KiB metadata strings are accepted;
+  - Engram row-type allowlists agree across discovery, startup and host row
+    decoding (`Q8_0`, `Q5_K`, `Q6_K`, `IQ4_NL`, `MXFP8`);
+  - `DEEPRIVER_CONSTRUCT` content digest is part of prompt-cache identity;
+  - routing-hotness fingerprint includes shard identity/header content and the
+    selected Engram file identity/header;
+  - MXFP8 dense scale conversion handles subnormal and wide E8M0 scales via
+    FP32 products instead of dropping or clamping them silently;
+  - GEMM statistics validate arguments before reading the plan trailing array
+    and use the correct trailing-array offset;
+  - adaptive draft `best_width` applies `verify_scale` to the plain-step
+    baseline as well as candidate widths.
+- **Tools:** Turbo planner normalizes per-layer reads using
+  `layer_token_rows`/`top_k`; GGUF inspector uses 36-byte Q8_1 blocks, rounds
+  partial blocks up and names type 43 `MXFP8`; compatibility checking enforces
+  dense/routed type policies, validates gate/up/down independently and guards
+  malformed split/Engram metadata; LoRA budgets use full factor size
+  (conservative) instead of assuming FP16 conversion; native-manifest sidecar
+  parsing accepts two-field `sha256sum` lines, hashes Engram with `--hash`,
+  rejects duplicate tensors and checks split counts across all shards;
+  preflight guards missing Engram files, failed `ldd`/`rocminfo` checks and
+  timeouts, verifies recorded Engram digests when available and documents its
+  non-pinned optional-file policy; memory-budget validates CLI values and
+  separates explicit-cache validity from the automatic 8 GiB floor.
+- **Benchmarks and tests:** regression probe uses log byte offsets and
+  correlates all requests in order; `bench.py` no longer substitutes SSE chunk
+  counts for missing `completion_tokens`; Turbo eval catches timeouts/failures
+  and returns nonzero on failed tasks; unused native-repro `--greedy` removed;
+  JSON output paths use `abspath`; summaries filter missing metrics and profile
+  readiness fails explicitly; trace histogram rejects out-of-range expert IDs;
+  Prometheus parsing handles labels and optional timestamps; benchmark scripts
+  accept `--base-url`/`--model`; `verify_features` reports skipped checks
+  separately; `needle` returns nonzero on retrieval misses; the test runner
+  isolates exceptions and adds CPU-only synthetic coverage.
+
+### Validation
+- `python3 tests/test_tools.py`: all passed (new GGUF, compatibility, memory,
+  planner, stats, probe, native-manifest and benchmark regressions).
+- `scripts/test-loader.sh`: all patches apply cleanly; `shard_layout` synthetic
+  tests pass, including large skipped metadata strings and type allowlists.
+- Engine compile check on the reference host (`cmake --build build/out --target
+  gufo` with `zzzzzzzzzz-local-deepriver-review-fixes.patch` applied): passed.
+- `scripts/check-publication.sh --history`: publication gate OK.
+- No GPU/model workloads or new benchmark measurements were run.
 
 ## [0.6.1] - 2026-12-22 (bugfix update)
 

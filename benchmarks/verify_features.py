@@ -101,10 +101,15 @@ def tiny_png(width: int = 32, height: int = 32, rgb=(20, 90, 200)) -> bytes:
 
 
 def main() -> int:
+    global BASE, MODEL
     ap = argparse.ArgumentParser()
+    ap.add_argument("--base-url", default=BASE)
+    ap.add_argument("--model", default=MODEL)
     ap.add_argument("--json-out", default="")
     ap.add_argument("--skip-vision", action="store_true")
     args = ap.parse_args()
+    BASE = args.base_url.rstrip("/")
+    MODEL = args.model
     results = []
 
     def record(name, status, detail):
@@ -235,15 +240,20 @@ def main() -> int:
     except Exception as exc:  # noqa: BLE001
         record("cache.reuse", "FAIL", repr(exc))
 
-    failures = [r for r in results if r["status"] == "FAIL"]
+    passed = sum(1 for r in results if r["status"] == "PASS")
+    failed = sum(1 for r in results if r["status"] == "FAIL")
+    skipped = sum(1 for r in results if r["status"] == "SKIP")
     if args.json_out:
-        os.makedirs(os.path.dirname(args.json_out), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump({"measured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-                       "base_url": BASE, "model": MODEL, "results": results}, f, indent=2)
+                       "base_url": BASE, "model": MODEL,
+                       "summary": {"passed": passed, "failed": failed,
+                                   "skipped": skipped, "total": len(results)},
+                       "results": results}, f, indent=2)
         print(f"results: {args.json_out}")
-    print(f"{len(results) - len(failures)}/{len(results)} checks passed")
-    return 1 if failures else 0
+    print(f"{passed} passed, {failed} failed, {skipped} skipped ({len(results)} total)")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

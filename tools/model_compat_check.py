@@ -84,8 +84,12 @@ VISION = {
     "clip.vision.image_min_pixels": 544 * 544,
 }
 
-DENSE_TYPES = {"F16", "BF16", "F32", "Q8_0"}
-ENGRAM_TYPES = {"Q8_0", "Q2_K", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL", "MXFP4", "MXFP8"}
+DENSE_TYPES = {"F16", "BF16", "F32", "Q8_0", "Q5_K", "Q6_K", "MXFP8"}
+ROUTED_GATE_UP_TYPES = {
+    "IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ3_XXS", "MXFP4",
+}
+ROUTED_DOWN_TYPES = ROUTED_GATE_UP_TYPES | {"IQ3_S", "Q2_K", "Q3_K"}
+ENGRAM_TYPES = {"Q8_0", "Q5_K", "Q6_K", "IQ4_NL", "MXFP8"}
 
 
 class Checker:
@@ -157,10 +161,12 @@ def main(argv=None):
     total_tensors = sum(h["n_tensors"] for h in headers)
     declared = [h["kv"].get("split.tensors.count") for h in headers
                 if "split.tensors.count" in h["kv"]]
-    c.check(all(d == declared[0] for d in declared),
-            f"split.tensors.count disagrees across shards: {declared}")
-    c.check(declared[0] == total_tensors,
-            f"shards hold {total_tensors} tensors, split declares {declared[0]}")
+    c.check(bool(declared), "no shard declares split.tensors.count")
+    if declared:
+        c.check(all(d == declared[0] for d in declared),
+                f"split.tensors.count disagrees across shards: {declared}")
+        c.check(declared[0] == total_tensors,
+                f"shards hold {total_tensors} tensors, split declares {declared[0]}")
     for i, h in enumerate(headers):
         c.check(h["kv"].get("split.no") == i,
                 f"shard {i + 1} declares split.no {h['kv'].get('split.no')}")
@@ -261,20 +267,25 @@ def main(argv=None):
                 "engram token map does not cover the compressed vocabulary")
     head_vocab = meta.get("deepseek41.ple.head_vocab_sizes", {}).get("values")
     head_offsets = meta.get("deepseek41.ple.head_offsets", {}).get("values")
-    c.check(head_vocab is not None and len(head_vocab) == len(N_ENGRAM_LAYERS) * N_ENGRAM_COLS, "engram head count")
-    if head_vocab and head_offsets:
+    expected_heads = len(N_ENGRAM_LAYERS) * N_ENGRAM_COLS
+    c.check(head_vocab is not None and len(head_vocab) == expected_heads,
+            "engram head count")
+    c.check(head_offsets is not None and len(head_offsets) == expected_heads,
+            "engram head offsets count")
+    table = engram["tensors"][0] if len(engram["tensors"]) == 1 else None
+    if table is not None:
+        c.check(table["type"] in ENGRAM_TYPES, f"Engram row type {table['type']}")
+    if head_vocab and head_offsets and len(head_offsets) >= len(head_vocab):
         row = 0
         for i, n in enumerate(head_vocab):
             c.check(head_offsets[i] == row, f"engram head offset {i}")
             row += n
-        table = engram["tensors"][0]
-        c.check(tuple(table["dims"]) == (N_ENGRAM_HEAD_DIM, row),
-                f"Engram table dims {table['dims']} != {(N_ENGRAM_HEAD_DIM, row)}")
-        c.check(table["type"] in ENGRAM_TYPES,
-                f"Engram row type {table['type']}")
-        c.notes.append(f"Engram: shard {engram_index + 1}/{count}, "
-                       f"{table['type']}, {table['dims'][1]:,} rows, "
-                       f"{table['nbytes'] / 2**30:.2f} GiB")
+        if table is not None:
+            c.check(tuple(table["dims"]) == (N_ENGRAM_HEAD_DIM, row),
+                    f"Engram table dims {table['dims']} != {(N_ENGRAM_HEAD_DIM, row)}")
+            c.notes.append(f"Engram: shard {engram_index + 1}/{count}, "
+                           f"{table['type']}, {table['dims'][1]:,} rows, "
+                           f"{table['nbytes'] / 2**30:.2f} GiB")
 
     # --- per-layer tensors ------------------------------------------------
     q_dim = N_HEAD * N_HEAD_DIM
@@ -297,9 +308,9 @@ def main(argv=None):
             c.fail(f"{name} type {t['type']} not in {sorted(types)}")
         return t
 
-    need("token_embd.weight", (N_EMBD, N_VOCAB))
+    need("token_embd.weight", (N_EMBD, N_VOCAB), DENSE_TYPES)
     need("output_norm.weight", (N_EMBD,), {"F32"})
-    need("output.weight", (N_EMBD, N_VOCAB))
+    need("output.weight", (N_EMBD, N_VOCAB), DENSE_TYPES)
 
     for il in range(N_LAYER):
         p = f"blk.{il}."
@@ -307,31 +318,31 @@ def main(argv=None):
         need(p + "hc_attn_scale.weight", (3,), {"F32"})
         need(p + "hc_attn_base.weight", (mixes,), {"F32"})
         need(p + "attn_norm.weight", (N_EMBD,), {"F32"})
-        need(p + "attn_q_a.weight", (N_EMBD, N_LORA_Q))
+        need(p + "attn_q_a.weight", (N_EMBD, N_LORA_Q), DENSE_TYPES)
         need(p + "attn_q_a_norm.weight", (N_LORA_Q,), {"F32"})
-        need(p + "attn_q_b.weight", (N_LORA_Q, q_dim))
-        need(p + "attn_kv.weight", (N_EMBD, N_HEAD_DIM))
+        need(p + "attn_q_b.weight", (N_LORA_Q, q_dim), DENSE_TYPES)
+        need(p + "attn_kv.weight", (N_EMBD, N_HEAD_DIM), DENSE_TYPES)
         need(p + "attn_kv_a_norm.weight", (N_HEAD_DIM,), {"F32"})
         need(p + "attn_sinks.weight", (N_HEAD,), {"F32"})
-        need(p + "attn_output_a.weight", (group_dim, out_low))
-        need(p + "attn_output_b.weight", (out_low, N_EMBD))
+        need(p + "attn_output_a.weight", (group_dim, out_low), DENSE_TYPES)
+        need(p + "attn_output_b.weight", (out_low, N_EMBD), DENSE_TYPES)
 
         if il in N_KV_SOURCE_LAYERS:
-            need(p + "attn_compressor_kv.weight", (N_EMBD, N_HEAD_DIM), {"BF16"})
+            need(p + "attn_compressor_kv.weight", (N_EMBD, N_HEAD_DIM), DENSE_TYPES)
             need(p + "attn_compressor_norm.weight", (N_HEAD_DIM,), {"F32"})
             if il < N_CANDIDATE_SOURCE_LAYER:
-                need(p + "attn_compressor_gate.weight", (N_EMBD, N_HEAD_DIM), {"BF16"})
+                need(p + "attn_compressor_gate.weight", (N_EMBD, N_HEAD_DIM), DENSE_TYPES)
             else:
                 c.check(p + "attn_compressor_gate.weight" not in tensors,
                         f"{p}attn_compressor_gate on a ratio-1 layer")
-            need(p + "indexer.attn_k.weight", (N_HEAD_DIM, N_INDEXER_HEAD_DIM), {"BF16"})
+            need(p + "indexer.attn_k.weight", (N_HEAD_DIM, N_INDEXER_HEAD_DIM), DENSE_TYPES)
             need(p + "indexer.k_norm.weight", (N_INDEXER_HEAD_DIM,), {"F32"})
         if il in N_INDEX_SOURCE_LAYERS:
-            need(p + "indexer.attn_q_b.weight", (N_LORA_Q, index_q), {"BF16"})
-            need(p + "indexer.proj.weight", (N_EMBD, N_INDEXER_HEAD), {"BF16"})
+            need(p + "indexer.attn_q_b.weight", (N_LORA_Q, index_q), DENSE_TYPES)
+            need(p + "indexer.proj.weight", (N_EMBD, N_INDEXER_HEAD), DENSE_TYPES)
         if il in N_ENGRAM_LAYERS:
             need(p + "engram_gate.weight", (N_EMBD, N_HC), {"F32"})
-            need(p + "engram_kv.weight", (engram_in, engram_out))
+            need(p + "engram_kv.weight", (engram_in, engram_out), DENSE_TYPES)
 
         need(p + "hc_ffn_fn.weight", (hc_dim, mixes), {"F32"})
         need(p + "hc_ffn_scale.weight", (3,), {"F32"})
@@ -340,15 +351,21 @@ def main(argv=None):
         need(p + "ffn_gate_inp.weight", (N_EMBD, N_EXPERT), {"BF16", "F32"})
         need(p + "exp_probs_b.bias", (N_EXPERT,), {"F32"})
         need(p + "exp_probs_b_vl.bias", (N_EXPERT,), {"F32"})
-        gate = need(p + "ffn_gate_exps.weight", (N_EMBD, N_FF_EXP, N_EXPERT))
-        up = need(p + "ffn_up_exps.weight", (N_EMBD, N_FF_EXP, N_EXPERT))
-        need(p + "ffn_down_exps.weight", (N_FF_EXP, N_EMBD, N_EXPERT))
+        gate = need(p + "ffn_gate_exps.weight", (N_EMBD, N_FF_EXP, N_EXPERT),
+                    ROUTED_GATE_UP_TYPES)
+        up = need(p + "ffn_up_exps.weight", (N_EMBD, N_FF_EXP, N_EXPERT),
+                  ROUTED_GATE_UP_TYPES)
+        down = need(p + "ffn_down_exps.weight", (N_FF_EXP, N_EMBD, N_EXPERT),
+                    ROUTED_DOWN_TYPES)
         if gate and up:
             c.check(gate["type"] == up["type"],
                     f"{p}gate/up expert types differ")
-        need(p + "ffn_gate_shexp.weight", (N_EMBD, N_FF_EXP))
-        need(p + "ffn_up_shexp.weight", (N_EMBD, N_FF_EXP))
-        need(p + "ffn_down_shexp.weight", (N_FF_EXP, N_EMBD))
+        if gate and down:
+            c.check(down["type"] in ROUTED_DOWN_TYPES,
+                    f"{p}down expert type {down['type']} unsupported")
+        need(p + "ffn_gate_shexp.weight", (N_EMBD, N_FF_EXP), DENSE_TYPES)
+        need(p + "ffn_up_shexp.weight", (N_EMBD, N_FF_EXP), DENSE_TYPES)
+        need(p + "ffn_down_shexp.weight", (N_FF_EXP, N_EMBD), DENSE_TYPES)
 
     # --- tokenizer --------------------------------------------------------
     tok = [t for t in meta.get("tokenizer.ggml.tokens", {}).get("values") or []]

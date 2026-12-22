@@ -8,10 +8,11 @@ say so. Nothing here is a promise.
 
 - **Repository:** <https://github.com/DravenRayne/Deepspire-strix-halo> (fork of
   <https://github.com/BlackRiver-AI/DeepRiver-Flash-Server>).
-- **Release:** **v0.6.1** — bugfix update for launcher, preflight, benchmark and
-  CI tooling (engine/patches/binary unchanged), 2026-12-22:
-  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1>
-  (first release: `v0.6.0`).
+- **Release:** **v0.6.2** — bugfix update for the engine review findings
+  (new `zzzzzzzzzz-local-deepriver-review-fixes.patch`) and analysis/benchmark
+  tooling, 2026-12-22:
+  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2>
+  (prior bugfix: `v0.6.1`; first release: `v0.6.0`).
 - **Supported target (one profile, one hardware target):** DeepSeek V4.1 Flash
   1214 with the pinned AtomicChat IQ2_XXS backbone + embedded IQ4_NL Engram
   (revision `253fc5128d161f8824a2f3a52f7335dfdf71685f`), MRE IQ2_XXS padded
@@ -21,12 +22,13 @@ say so. Nothing here is a promise.
 - **Engine:** upstream Gufo v0.43.0
   (`b4ffa663343bc76d565d554a91a4985e8fe005e7`), `bin/gufo` reports
   `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
-- **Fork patch series:** **14 patches** applied by `scripts/prepare-source.sh`
-  — `0001`–`0005` base DeepRiver patches plus nine local patches
+- **Fork patch series:** **15 patches** applied by `scripts/prepare-source.sh`
+  — `0001`–`0005` base DeepRiver patches plus ten local patches
   (perf/telemetry, optional lossy pruning controls, Q3_K kernels, selected
   upstream v0.44 fixes, Strix Halo device pages, persisted routing hotness,
   bounded wide prefill, aliased wide scratch, greedy prompt-lookup shadow
-  views). See `STRIX-HALO.md` and `patches/SHA256SUMS`.
+  views, and the v0.6.2 review-fixes patch). See `STRIX-HALO.md` and
+  `patches/SHA256SUMS`.
 - **Release binary (Session 15 clean tree):** SHA-256
   `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`.
   Fresh clean `prepare-source.sh` + `BUILD_TESTS=1 scripts/build.sh`; all 10
@@ -125,7 +127,7 @@ tok/s).
 
 ## Architecture in five lines
 
-1. Upstream Gufo v0.43.0 at a pinned commit plus the 14-patch fork series; the
+1. Upstream Gufo v0.43.0 at a pinned commit plus the 15-patch fork series; the
    engine kernels and model architecture are upstream work, with local policy
    and tooling patches in `patches/`.
 2. DeepSeek V4.1 Flash 1214: 40 layers, 384 routed experts per layer (all
@@ -145,13 +147,14 @@ tok/s).
 ## Optimization campaign outcome (Sessions 1–13)
 
 All sessions against the local `inference-optimization` library are closed.
-Kept in the fork (all in the 14 patches):
+Kept in the fork (all in the 15 patches):
 
 - persisted routing hotness seed (`zzzzzz-local-deepriver-hotness.patch`);
 - bounded wide prefill (`zzzzzzz-...`, cap 9216);
 - aliased wide scratch (`zzzzzzzz-...`, 2,126 MiB transient, 0.297 MiB/extra
   row);
-- greedy prompt-lookup shadow views (`zzzzzzzzz-...`).
+- greedy prompt-lookup shadow views (`zzzzzzzzz-...`);
+- review fixes (`zzzzzzzzzz-...`, see CHANGELOG v0.6.2).
 
 Rejected after bounded measurement (no engine change kept): tail-balanced
 prefill chunks; Engram dedup; bare wide-cap increases; HC Q8 weight-only;
@@ -197,7 +200,7 @@ upstream experimental quantized candidate and is not supported here.
 
 ## Repository infrastructure
 
-- Clean build: `scripts/prepare-source.sh` applies all 14 patches to
+- Clean build: `scripts/prepare-source.sh` applies all 15 patches to
   `vendor/gufo` (pinned v0.43.0) and writes `build/src/.deepriver-source.json`;
   `BUILD_TESTS=1 scripts/build.sh` builds and installs `bin/gufo` plus tests.
 - Gates: `scripts/check-static.sh`, `scripts/check-publication.sh` (patch

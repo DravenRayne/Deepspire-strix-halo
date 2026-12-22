@@ -43,8 +43,17 @@ def main(argv=None):
                 continue
             rows = ids.reshape(-1, used)
             # Some trace rows can be negative for dropped routes; ignore them.
+            # Positive ids past the declared expert count are malformed trace
+            # data: reject them before np.bincount can grow past `experts`.
             for layer in {int(body["layer"])}:
+                if layer < 0 or layer >= layers:
+                    raise SystemExit(
+                        f"trace layer id {layer} out of range for {layers} layers")
                 layer_ids = rows[:, :]
+                if (layer_ids >= experts).any():
+                    bad = int(layer_ids[layer_ids >= experts].max())
+                    raise SystemExit(
+                        f"trace expert id {bad} out of range for {experts} experts")
                 valid = layer_ids[layer_ids >= 0]
                 if valid.size:
                     counts[layer] += np.bincount(

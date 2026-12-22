@@ -41,21 +41,35 @@ def extract_code(text):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default="http://127.0.0.1:8091")
+    ap.add_argument("--base-url", "--base", dest="base",
+                    default="http://127.0.0.1:8091")
     ap.add_argument("--model", default="DeepRiver-V4.1-Flash-Turbo")
     ap.add_argument("--tasks", default=os.path.join(os.path.dirname(__file__), "..", "tools", "turbo", "coding_tasks.json"))
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
+    base = args.base.rstrip("/")
     doc = json.load(open(args.tasks, encoding="utf-8"))
     rows = []
     for task in doc["tasks"]:
         t0 = time.monotonic()
-        resp = post(args.base, {
-            "model": args.model,
-            "messages": [{"role": "user", "content": task["prompt"]}],
-            "temperature": 0, "max_tokens": 192,
-            "chat_template_kwargs": {"enable_thinking": False},
-        })
+        try:
+            resp = post(base, {
+                "model": args.model,
+                "messages": [{"role": "user", "content": task["prompt"]}],
+                "temperature": 0, "max_tokens": 192,
+                "chat_template_kwargs": {"enable_thinking": False},
+            })
+        except Exception as exc:  # noqa: BLE001
+            wall = time.monotonic() - t0
+            total = len(task["tests"])
+            rows.append({
+                "id": task["id"], "passed": 0, "total": total,
+                "wall_s": wall, "completion_tokens": None,
+                "decode_ms": None, "detail": f"request failed: {exc}",
+            })
+            print(f"{task['id']}: 0/{total} wall={wall:.1f}s request failed: {exc}",
+                  flush=True)
+            continue
         wall = time.monotonic() - t0
         msg = resp["choices"][0]["message"]
         content = msg.get("content") or ""
@@ -71,33 +85,46 @@ def main():
                 f.write(script)
                 path = f.name
             try:
-                p = subprocess.run([sys.executable, path], capture_output=True,
-                                   text=True, timeout=20)
-                total = len(task["tests"])
-                passed = total if "ALL_PASS" in p.stdout and p.returncode == 0 else 0
-                detail = (p.stderr or p.stdout)[-300:]
+                try:
+                    p = subprocess.run([sys.executable, path], capture_output=True,
+                                       text=True, timeout=20)
+                    total = len(task["tests"])
+                    passed = total if "ALL_PASS" in p.stdout and p.returncode == 0 else 0
+                    detail = (p.stderr or p.stdout)[-300:]
+                except subprocess.TimeoutExpired:
+                    total = len(task["tests"])
+                    passed = 0
+                    detail = "test execution timed out after 20s"
+                except OSError as exc:
+                    total = len(task["tests"])
+                    passed = 0
+                    detail = f"test execution failed: {exc}"
             finally:
                 os.unlink(path)
         else:
+            total = len(task["tests"])
             detail = "no python code block"
         usage = resp.get("usage", {})
         g = usage.get("gufo", {})
         rows.append({
-            "id": task["id"], "passed": passed, "total": total or len(task["tests"]),
+            "id": task["id"], "passed": passed, "total": total,
             "wall_s": wall, "completion_tokens": usage.get("completion_tokens"),
             "decode_ms": g.get("decode_ms"), "detail": detail,
         })
-        print(f"{task['id']}: {passed}/{total or len(task['tests'])} wall={wall:.1f}s "
+        print(f"{task['id']}: {passed}/{total} wall={wall:.1f}s "
               f"tokens={usage.get('completion_tokens')}", flush=True)
+    failed_tasks = sum(1 for r in rows if r["passed"] < r["total"])
     summary = {"passed": sum(r["passed"] for r in rows),
                "total": sum(r["total"] for r in rows),
-               "tasks": len(rows)}
+               "tasks": len(rows), "failed_tasks": failed_tasks}
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
-    json.dump({"schema": "deepriver-turbo-coding-eval-v1",
-               "model": args.model, "summary": summary, "tasks": rows},
-              open(args.out, "w"), indent=2)
+    with open(args.out, "w", encoding="utf-8") as f:
+        json.dump({"schema": "deepriver-turbo-coding-eval-v1",
+                   "model": args.model, "summary": summary, "tasks": rows},
+                  f, indent=2)
     print("summary:", summary)
+    return 1 if failed_tasks else 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

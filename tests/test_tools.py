@@ -5,6 +5,8 @@ No model, no GPU, no dependencies beyond the standard library.
 Run: python3 tests/test_tools.py
 """
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -18,6 +20,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 sys.path.insert(0, os.path.join(ROOT, "bench"))
 sys.path.insert(0, os.path.join(ROOT, "benchmarks"))
+sys.path.insert(0, os.path.join(ROOT, "tools", "turbo"))
 
 import gguf_inspect  # noqa: E402
 import memory_budget  # noqa: E402
@@ -114,6 +117,23 @@ def test_inspector():
         check(engram["nbytes"] == 768022850 * 144, "IQ4_NL row size")
 
 
+def test_inspector_types_and_partial_blocks():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "types.gguf")
+        tensors = [
+            ("q8_1.weight", [32], 9),
+            ("mxfp8.weight", [32], 43),
+            ("partial.weight", [33], 8),
+        ]
+        write_gguf(path, tensors, [])
+        info = gguf_inspect.inspect(path)
+        by_name = {t["name"]: t for t in info["tensors"]}
+        check(by_name["q8_1.weight"]["nbytes"] == 36, "Q8_1 is 36 bytes per block")
+        check(by_name["mxfp8.weight"]["type"] == "MXFP8", "type 43 is named MXFP8")
+        check(by_name["mxfp8.weight"]["nbytes"] == 33, "MXFP8 block size")
+        check(by_name["partial.weight"]["nbytes"] == 68, "partial block rounds up")
+
+
 def test_kv_accounting():
     check(memory_budget.compress_ratio(0) == 0, "layer 0 ratio")
     check(memory_budget.compress_ratio(2) == 2, "layer 2 ratio")
@@ -181,6 +201,18 @@ def test_preflight_optional_files():
             manifest, root, "none", {"mmproj": pinned_mmproj})
         check(any("mmproj" in p and "pinned" in p for p in problems),
               "selected pinned optional file size is still checked")
+
+        empty = os.path.join(tmp, "empty-mmproj.gguf")
+        open(empty, "wb").close()
+        problems, _ = preflight.check_files(
+            manifest, root, "none", {"mmproj": empty})
+        check(any("empty mmproj" in p for p in problems),
+              "non-pinned optional empty file is rejected")
+        problems, notes = preflight.check_files(
+            manifest, root, "full", {"mmproj": custom_mmproj})
+        check(problems == [], "non-pinned optional full hash check succeeds")
+        check(any("sha256" in n and "not pinned" in n for n in notes),
+              "non-pinned optional full hash is recorded")
 
 
 def write_file(path, content, mode=None):
@@ -369,6 +401,145 @@ def test_prefill_payload_is_cache_busted():
           "prefill benchmark prefixes prompts with its unique tag")
 
 
+def test_stats_parses_timestamps_and_labels():
+    import stats as stats_tool
+    text = (
+        '# HELP x\n'
+        'gufo_slot_prompt_tokens_total{slot="0"} 12\n'
+        'gufo_slot_prompt_tokens_total{slot="1"} 3 1700000000\n'
+        'gufo_prefix_cache_hits_total 5.5 1700000000\n'
+    )
+    metrics = stats_tool.parse_metrics(text)
+    check(metrics.get("gufo_slot_prompt_tokens_total") == 15.0,
+          "prometheus labeled samples add")
+    check(abs(metrics.get("gufo_prefix_cache_hits_total", 0) - 5.5) < 1e-9,
+          "prometheus optional timestamp is not read as value")
+
+
+def test_plan_recipe_normalizes_per_token_reads():
+    import plan_recipe
+    plan = plan_recipe.uniform_plan("IQ2_XXS", "IQ2_XXS")
+    counts = [[0] * plan_recipe.EXPERTS for _ in range(plan_recipe.LAYERS)]
+    counts[0][0] = 4
+    counts[1][1] = 6
+    rows = [2, 3] + [1] * (plan_recipe.LAYERS - 2)
+    kcost = {"IQ2_XXS": {"decode_gbps": 100.0}}
+    result = plan_recipe.simulate_cache(
+        plan, counts, 0.0, 100.0, kcost, rows, top_k=2)
+    per_expert = plan_recipe.layer_expert_bytes("IQ2_XXS", "IQ2_XXS") // plan_recipe.EXPERTS
+    expected = (4 * per_expert / 2 + 6 * per_expert / 3) / (1 << 20)
+    check(abs(result["read_mib_per_token"] - expected) < 1e-9,
+          "planner normalizes per-layer reads by token rows")
+    check(result["experts_cached"] == 0, "zero cache caches no experts")
+
+
+def test_regression_probe_uses_log_offset():
+    import regression_probe
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "deepriver.log")
+        write_file(path,
+                   "2026-12-22 12:00:00 request=r1 event=completed prompt_tokens=1\n")
+        requests, intervals, offset = regression_probe.server_log(path, 0)
+        check(len(requests) == 1 and intervals == [], "probe reads initial log")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("2026-12-22 12:00:01 expert cache interval: x\n")
+            f.write("2026-12-22 12:00:02 request=r2 event=completed prompt_tokens=2\n")
+        requests, intervals, offset = regression_probe.server_log(path, offset)
+        check(len(requests) == 1 and "prompt_tokens=2" in requests[0],
+              "probe reads only new lines after byte offset")
+        check(len(intervals) == 1, "probe reads new interval after byte offset")
+
+
+def test_native_manifest_sidecar_hash():
+    import native_manifest
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "engram.sha256")
+        digest = "a" * 64
+        write_file(path, f"{digest}  engram.gguf\n")
+        check(native_manifest.sidecar_sha256(path) == digest,
+              "sha256sum two-field sidecar parses")
+        write_file(path, f"12345 999 {digest}\n")
+        check(native_manifest.sidecar_sha256(path) == digest,
+              "three-field sidecar parses")
+
+
+def test_model_compat_malformed_metadata_does_not_crash():
+    import model_compat_check
+    with tempfile.TemporaryDirectory() as tmp:
+        first = os.path.join(tmp, "x-00001-of-00002.gguf")
+        second = os.path.join(tmp, "x-00002-of-00002.gguf")
+        write_gguf(first, [("output.weight", [5120, 129280], 13)],
+                   [("split.no", 2, u16_kv(0)), ("split.count", 2, u16_kv(2))])
+        write_gguf(second, [("per_layer_token_embd.weight", [256, 64], 20)],
+                   [("split.no", 2, u16_kv(1)), ("split.count", 2, u16_kv(2))])
+        with contextlib.redirect_stdout(io.StringIO()):
+            rc = model_compat_check.main(["--model-root", tmp])
+        check(rc != 0, "malformed checkpoint fails without crashing")
+
+
+def test_lora_budget_is_conservative():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "adapter.gguf")
+        tensors = [
+            ("blk.0.attn_output_b.weight.lora_a", [8192, 1], 0),
+            ("blk.0.attn_output_b.weight.lora_b", [1, 5120], 0),
+        ]
+        write_gguf(path, tensors, [("adapter.type", 8, str_kv("lora"))])
+        got = memory_budget.adapter_factor_bytes([path])
+        info = gguf_inspect.inspect(path)
+        full = sum(t["nbytes"] for t in info["tensors"])
+        want = full + int(memory_budget.LORA_SCRATCH_GIB * memory_budget.GIB)
+        check(got == want, "F32 adapter factors are budgeted at full size")
+
+
+def test_memory_budget_explicit_small_cache():
+    with tempfile.TemporaryDirectory() as tmp:
+        first = os.path.join(tmp, "m-00001-of-00001.gguf")
+        tensors = [
+            ("token_embd.weight", [32, 32], 0),
+            ("output.weight", [32, 32], 0),
+            ("blk.0.ffn_gate_exps.weight", [32, 32, 1], 0),
+            ("blk.0.ffn_up_exps.weight", [32, 32, 1], 0),
+            ("blk.0.ffn_down_exps.weight", [32, 32, 1], 0),
+        ]
+        write_gguf(first, tensors, kv_spec(0, 1, 5))
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = memory_budget.main([
+                "--model-root", tmp, "--context", "1024", "--sessions", "1",
+                "--prefill-batch", "8", "--cache-ram-bytes", "0",
+                "--available-bytes", str(100 * memory_budget.GIB),
+                "--expert-cache-bytes", "1", "--json"])
+        check(rc is None or rc == 0, "explicit small cache accepted when it fits")
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                memory_budget.main([
+                    "--model-root", tmp, "--context", "-1", "--json"])
+            check(False, "negative context rejected")
+        except SystemExit as exc:
+            check(exc.code != 0, "negative context exits nonzero")
+
+
+def test_bench_decode_requires_usage_counter():
+    import bench as harness
+
+    def fake_stream(_url, _payload, timeout=1200):
+        return {"first_token_s": 0.1, "total_s": 0.2, "chunks": 7,
+                "usage": {}, "text": "x", "reasoning_content": ""}
+
+    original = harness.stream
+    harness.stream = fake_stream
+    try:
+        args = types.SimpleNamespace(max_tokens=10)
+        result = harness.one("http://example.invalid", "m", "decode", args)
+    finally:
+        harness.stream = original
+    check(result["completion_tokens"] is None,
+          "decode benchmark does not substitute SSE chunk count for tokens")
+    check(result["decode_tok_s"] is None,
+          "decode throughput is unavailable without completion_tokens")
+
+
 def test_model_accounting():
     with tempfile.TemporaryDirectory() as tmp:
         # two shards: shard 1 has dense + experts, shard 2 is the Engram table
@@ -409,8 +580,8 @@ def test_v05_budget_constants():
         write_gguf(path, tensors, [("adapter.type", 8, str_kv("lora"))])
         got = memory_budget.adapter_factor_bytes([path])
         full = sum(t["nbytes"] for t in gguf_inspect.inspect(path)["tensors"])
-        want = full // 2 + int(memory_budget.LORA_SCRATCH_GIB * memory_budget.GIB)
-        check(got == want, "LoRA adapter F16 factor reservation")
+        want = full + int(memory_budget.LORA_SCRATCH_GIB * memory_budget.GIB)
+        check(got == want, "LoRA adapter factor reservation")
 
 
 def test_dspark_converter():
@@ -472,20 +643,36 @@ def test_dspark_converter():
 
 
 def main():
-    test_inspector()
-    test_dspark_converter()
-    test_kv_accounting()
-    test_profiles()
-    test_env_parser()
-    test_preflight_optional_files()
-    test_stop_honors_base_config()
-    test_build_watch_propagates_failure()
-    test_list_profiles_no_spurious_errors()
-    test_bench_stream_retains_reasoning()
-    test_campaign_hashes_reasoning()
-    test_prefill_payload_is_cache_busted()
-    test_model_accounting()
-    test_v05_budget_constants()
+    tests = [
+        test_inspector,
+        test_inspector_types_and_partial_blocks,
+        test_dspark_converter,
+        test_kv_accounting,
+        test_profiles,
+        test_env_parser,
+        test_preflight_optional_files,
+        test_stop_honors_base_config,
+        test_build_watch_propagates_failure,
+        test_list_profiles_no_spurious_errors,
+        test_bench_stream_retains_reasoning,
+        test_campaign_hashes_reasoning,
+        test_prefill_payload_is_cache_busted,
+        test_stats_parses_timestamps_and_labels,
+        test_plan_recipe_normalizes_per_token_reads,
+        test_regression_probe_uses_log_offset,
+        test_native_manifest_sidecar_hash,
+        test_model_compat_malformed_metadata_does_not_crash,
+        test_lora_budget_is_conservative,
+        test_memory_budget_explicit_small_cache,
+        test_bench_decode_requires_usage_counter,
+        test_model_accounting,
+        test_v05_budget_constants,
+    ]
+    for test in tests:
+        try:
+            test()
+        except Exception as exc:  # noqa: BLE001
+            failures.append(f"{test.__name__} raised {type(exc).__name__}: {exc}")
     if failures:
         for f in failures:
             print(f"FAIL  {f}")

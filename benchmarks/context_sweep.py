@@ -78,25 +78,37 @@ def one(size: int, gen_tokens: int) -> dict:
 
 
 def main() -> int:
+    global URL, MODEL
     ap = argparse.ArgumentParser()
+    ap.add_argument("--base-url", default="http://127.0.0.1:8091")
+    ap.add_argument("--model", default=MODEL)
     ap.add_argument("--sizes", default="1024,4096,8192,16384,32768")
     ap.add_argument("--gen", type=int, default=128)
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
-    with urllib.request.urlopen("http://127.0.0.1:8091/health", timeout=5):
+    base = args.base_url.rstrip("/")
+    URL = base + "/v1/chat/completions"
+    MODEL = args.model
+    with urllib.request.urlopen(base + "/health", timeout=5):
         pass
+
+    def fmt(value, digits, width=6):
+        if not isinstance(value, (int, float)):
+            return f"{'n/a':>{width}}"
+        return f"{value:{width}.{digits}f}"
 
     results = []
     for size in (int(x) for x in args.sizes.split(",")):
         rec = one(size, args.gen)
         results.append(rec)
-        print(f"ctx {rec['prompt_tokens']:6d}  prefill {rec['prefill_tok_s']:7.1f} tok/s"
-              f"  ttft {rec['ttft_s']:7.2f}s  decode {rec['decode_tok_s']:6.2f} tok/s"
-              f"  acc {rec['draft_acceptance_pct'] or 0:5.1f}%", flush=True)
+        acc = rec["draft_acceptance_pct"]
+        print(f"ctx {rec['prompt_tokens']:6d}  prefill {fmt(rec['prefill_tok_s'], 1, 7)} tok/s"
+              f"  ttft {fmt(rec['ttft_s'], 2, 7)}s  decode {fmt(rec['decode_tok_s'], 2, 6)} tok/s"
+              f"  acc {fmt(acc if acc is not None else 0, 1, 5)}%", flush=True)
 
     if args.json_out:
-        os.makedirs(os.path.dirname(args.json_out), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump({
                 "measured_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),

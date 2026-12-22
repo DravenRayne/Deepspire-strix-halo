@@ -65,7 +65,8 @@ def io_read_bytes(pid: int) -> int:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--base", default="http://127.0.0.1:8091")
+    ap.add_argument("--base-url", "--base", dest="base",
+                    default="http://127.0.0.1:8091")
     ap.add_argument("--model", default="DeepRiver-V4.1-Flash-Native")
     ap.add_argument("--out", required=True)
     ap.add_argument("--turns", type=int, default=8)
@@ -73,8 +74,8 @@ def main():
     ap.add_argument("--context-tokens", type=int, default=6117)
     ap.add_argument("--log", default="")
     ap.add_argument("--pid", type=int, default=0)
-    ap.add_argument("--greedy", action="store_true")
     args = ap.parse_args()
+    args.base = args.base.rstrip("/")
 
     if not args.pid:
         try:

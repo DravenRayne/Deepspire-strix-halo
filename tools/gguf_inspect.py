@@ -23,12 +23,12 @@ TYPE_NAMES = {
     14: "Q6_K", 15: "Q8_K", 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS",
     19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S", 23: "IQ4_XS",
     24: "I8", 25: "I16", 26: "I32", 27: "I64", 28: "F64", 29: "IQ1_M",
-    30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4",
+    30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 39: "MXFP4", 43: "MXFP8",
 }
 # bytes per element (for size accounting); block types counted in bytes/block
 BLOCK = {  # (elements_per_block, bytes_per_block)
     0: (1, 4), 1: (1, 2), 2: (32, 18), 3: (32, 20), 6: (32, 22), 7: (32, 24),
-    8: (32, 34), 9: (32, 40), 10: (256, 84), 11: (256, 110), 12: (256, 144),
+    8: (32, 34), 9: (32, 36), 10: (256, 84), 11: (256, 110), 12: (256, 144),
     13: (256, 176), 14: (256, 210), 15: (256, 292), 16: (256, 66),
     17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110),
     22: (256, 82), 23: (256, 136), 24: (1, 1), 25: (1, 2), 26: (1, 4),
@@ -115,7 +115,9 @@ def inspect(path: str, keep_arrays: bool = False) -> dict:
             for d in dims:
                 elems *= d
             epb, bpb = BLOCK.get(ttype, (1, 0))
-            size = (elems // epb) * bpb if epb else 0
+            # A malformed partial final block is charged as a whole block,
+            # never silently floored down and under-reported.
+            size = (((elems + epb - 1) // epb) * bpb) if epb else 0
             tensors.append({
                 "name": name, "dims": dims, "type": TYPE_NAMES.get(ttype, str(ttype)),
                 "type_id": ttype, "offset": off, "nbytes": size,

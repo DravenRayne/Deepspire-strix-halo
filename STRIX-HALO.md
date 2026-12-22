@@ -82,9 +82,10 @@ scripts/build.sh
 
 `scripts/check-publication.sh` verifies the patch series, SHA-256 manifests, syntax and
 JSON validity. `deepseek41flash_mmq_typed_test` covers the added Q3_K decode, grouped,
-MMoE and FP16 routed-prefill kernels. The current fork series is 14 patches
-(`0001`–`0005` base DeepRiver plus the nine local patches above); see
-`patches/SHA256SUMS` and `patches/patched-tree.sha256`.
+MMoE and FP16 routed-prefill kernels. The current fork series is 15 patches
+(`0001`–`0005` base DeepRiver plus ten local patches including the v0.6.2
+review-fixes patch); see `patches/SHA256SUMS` and
+`patches/patched-tree.sha256`.
 
 ## Optimization campaign record (Sessions 1–13)
 
@@ -113,6 +114,8 @@ lookup shadow views) and rejected the rest after measurement:
 <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0>.
 **Bugfix v0.6.1** (launcher, preflight, benchmark and CI fixes; engine
 unchanged): <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1>.
+**Bugfix v0.6.2** (engine review fixes in a 15th patch + tooling/benchmark
+fixes): <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2>.
 
 A fresh Session 15 clean-tree rebuild (`scripts/prepare-source.sh` →
 `BUILD_TESTS=1 JOBS=8 scripts/build.sh`, fresh `build/out`) produced `bin/gufo`

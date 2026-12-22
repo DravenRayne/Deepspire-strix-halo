@@ -142,8 +142,8 @@ shard 3, not the last shard. Upstream and the reference extension both assumed
 `deepriver::DiscoverLayout` (`runtime/shard_layout.cpp`) reads every shard's
 GGUF header and identifies the table by content: exactly one shard holding
 only `per_layer_token_embd.weight`, a 2-D table with a supported row type
-(`Q8_0`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `MXFP4`, `MXFP8`), and
-consistent `split.no` / `split.count` / `split.tensors.count` bookkeeping.
+(`Q8_0`, `Q5_K`, `Q6_K`, `IQ4_NL`, `MXFP8`), and consistent `split.no` /
+`split.count` / `split.tensors.count` bookkeeping.
 
 ```mermaid
 flowchart LR

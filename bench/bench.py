@@ -129,13 +129,17 @@ def one(base: str, model: str, mode: str, args) -> dict:
         }
         r = stream(url, payload)
         usage = r["usage"]
-        completion = usage.get("completion_tokens", r["chunks"])
+        raw_completion = usage.get("completion_tokens")
+        completion = (raw_completion
+                      if isinstance(raw_completion, (int, float)) else None)
         decode_s = r["total_s"] - (r["first_token_s"] or 0)
         drafted = usage.get("draft_tokens", 0)
         accepted = usage.get("draft_tokens_accepted", 0)
         return {"mode": mode, "completion_tokens": completion,
                 "ttft_s": r["first_token_s"],
-                "decode_tok_s": completion / decode_s if decode_s > 0 else None,
+                "decode_tok_s": (completion / decode_s
+                                 if completion is not None and decode_s > 0
+                                 else None),
                 "total_s": r["total_s"],
                 "draft_tokens": drafted, "draft_tokens_accepted": accepted,
                 "draft_acceptance_pct": (100.0 * accepted / drafted) if drafted else None,

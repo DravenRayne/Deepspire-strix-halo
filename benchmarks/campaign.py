@@ -288,7 +288,8 @@ def main() -> int:
     global URL, DEFAULT_MODEL
     ap = argparse.ArgumentParser()
     ap.add_argument("--tag", required=True)
-    ap.add_argument("--base", default="http://127.0.0.1:8091")
+    ap.add_argument("--base-url", "--base", dest="base",
+                    default="http://127.0.0.1:8091")
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("--out", default=os.path.join(ROOT, "benchmarks", "data"))
     ap.add_argument("--phase", default="all",
@@ -356,13 +357,16 @@ def main() -> int:
     }
     # Summaries are computed from the records, never hand-entered.
     summary = {}
+    def numeric(values):
+        return [v for v in values if isinstance(v, (int, float))]
+
     for name in ("code-greedy", "prose-greedy", "reasoning-greedy"):
-        warm = [r["decode_tok_s"] for r in records
-                if r.get("workload") == "decode" and r["name"] == name
-                and r.get("phase") == "measured"]
-        cold = [r["decode_tok_s"] for r in records
-                if r.get("workload") == "decode" and r["name"] == name
-                and r.get("phase") == "warmup"]
+        warm = numeric(r["decode_tok_s"] for r in records
+                       if r.get("workload") == "decode" and r["name"] == name
+                       and r.get("phase") == "measured")
+        cold = numeric(r["decode_tok_s"] for r in records
+                       if r.get("workload") == "decode" and r["name"] == name
+                       and r.get("phase") == "warmup")
         if warm:
             summary[name] = {
                 "warm_median_tok_s": statistics.median(warm),
@@ -371,7 +375,8 @@ def main() -> int:
                 "warm_n": len(warm),
                 "cold_first_tok_s": cold[0] if cold else None,
             }
-    pre = [r["prefill_tok_s"] for r in records if r.get("workload") == "prefill"]
+    pre = numeric(r["prefill_tok_s"] for r in records
+                  if r.get("workload") == "prefill")
     if pre:
         summary["prefill"] = {"values": pre,
                               "median_tok_s": statistics.median(pre)}

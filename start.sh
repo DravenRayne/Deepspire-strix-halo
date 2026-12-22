@@ -548,8 +548,8 @@ print(int(c["bytes"]), f'{c["gib"]:.2f}')
 PYEOF
 )
 
-# The adapter's resident F16 factors are budgeted by memory_budget.py via
-# --lora (about 0.22 GiB for the shipped rank-1 AtomicChat adapter), so the
+# The adapter's factors are budgeted by memory_budget.py via --lora at full
+# file size (about 0.44 GiB for the shipped rank-1 AtomicChat adapter), so the
 # preflight cache already leaves room for them beside the expert cache.
 if [[ -n "${DS41_LORA:-}" ]]; then
   if [[ ! -r "$DS41_LORA" ]]; then

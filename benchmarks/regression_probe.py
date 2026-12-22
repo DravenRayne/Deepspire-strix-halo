@@ -98,22 +98,28 @@ def prefill(tokens: int) -> dict:
     }
 
 
-def server_log(path: str, since: float, requests_seen: int, intervals_seen: int):
-    """Return the completed-request and interval lines written since `since`."""
+def server_log(path: str, since_bytes: int):
+    """Return request/interval lines written since byte offset `since_bytes`."""
     requests, intervals = [], []
     try:
-        with open(path, errors="replace") as f:
-            for line in f:
-                m = re.search(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", line)
-                if not m:
-                    continue
-                if INTERVAL.search(line):
-                    intervals.append(line.strip())
-                elif "event=completed" in line:
-                    requests.append(line.strip())
+        if os.path.exists(path):
+            size = os.path.getsize(path)
+            if size < since_bytes:  # rotated or truncated log
+                since_bytes = 0
+            with open(path, errors="replace") as f:
+                f.seek(since_bytes)
+                for line in f:
+                    m = re.search(r"^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", line)
+                    if not m:
+                        continue
+                    if INTERVAL.search(line):
+                        intervals.append(line.strip())
+                    elif "event=completed" in line:
+                        requests.append(line.strip())
+                since_bytes = f.tell()
     except OSError as exc:
         print(f"probe: cannot read {path}: {exc}", file=sys.stderr)
-    return requests[requests_seen:], intervals[intervals_seen:]
+    return requests, intervals, since_bytes
 
 
 def parse_completed(line: str) -> dict:
@@ -132,7 +138,10 @@ def parse_completed(line: str) -> dict:
 
 
 def main() -> int:
+    global URL, MODEL
     ap = argparse.ArgumentParser()
+    ap.add_argument("--base-url", default="http://127.0.0.1:8091")
+    ap.add_argument("--model", default=MODEL)
     ap.add_argument("--log", default=os.path.join(ROOT, "logs", "deepriver.log"))
     ap.add_argument("--prefill-tokens", type=int, default=32768)
     ap.add_argument("--warm", type=int, default=3)
@@ -142,16 +151,14 @@ def main() -> int:
     ap.add_argument("--json-out", default="")
     args = ap.parse_args()
 
-    with urllib.request.urlopen("http://127.0.0.1:8091/health", timeout=5):
+    base = args.base_url.rstrip("/")
+    URL = base + "/v1/chat/completions"
+    MODEL = args.model
+    with urllib.request.urlopen(base + "/health", timeout=5):
         pass
 
     log_path = os.path.realpath(args.log)
-    seen_requests = 0
-    seen_intervals = 0
-    if os.path.exists(log_path):
-        body = open(log_path, errors="replace").read()
-        seen_requests = body.count("event=completed")
-        seen_intervals = len(INTERVAL.findall(body))
+    log_offset = os.path.getsize(log_path) if os.path.exists(log_path) else 0
 
     records = []
     for cycle in range(args.cycles):
@@ -174,8 +181,10 @@ def main() -> int:
             print(f"cycle {cycle} recov {i:2d} {rec['decode_tok_s']:6.2f} tok/s "
                   f"cached={rec['cached_tokens']}/{rec['prompt_tokens']}", flush=True)
 
-    requests, intervals = server_log(log_path, 0, seen_requests, seen_intervals)
-    for rec, line in zip([r for r in records if r["kind"] == "decode"], requests):
+    requests, intervals, log_offset = server_log(log_path, log_offset)
+    # Every decode and prefill request writes one completed line, in request
+    # order; zip all records so prefill lines do not shift the decode data.
+    for rec, line in zip(records, requests):
         rec["server"] = parse_completed(line)
         rec["server_line"] = line
 
@@ -205,16 +214,19 @@ def main() -> int:
         "expert_cache_intervals": intervals,
     }
     if args.json_out:
-        os.makedirs(os.path.dirname(args.json_out), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
         print(f"probe: {args.json_out}")
 
+    def fmt(value, digits=2):
+        return f"{value:.{digits}f}" if isinstance(value, (int, float)) else "n/a"
+
     print()
     for c in cycles:
-        print(f"cycle {c['cycle']}: warm {c['warm_median_tok_s']:.2f} -> "
-              f"recovery median {c['recover_median_tok_s']:.2f} tok/s")
-        print("  " + "  ".join(f"{v:.1f}" for v in c["recover"]))
+        print(f"cycle {c['cycle']}: warm {fmt(c['warm_median_tok_s'])} -> "
+              f"recovery median {fmt(c['recover_median_tok_s'])} tok/s")
+        print("  " + "  ".join(fmt(v, 1) for v in c["recover"]))
     return 0
 
 

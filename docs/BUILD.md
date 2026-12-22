@@ -1,7 +1,7 @@
 # Build
 
-DeepRiver builds upstream Gufo (pinned) patched by the 14-patch series
-(`patches/0001`–`0005` base DeepRiver patches plus nine local fork patches),
+DeepRiver builds upstream Gufo (pinned) patched by the 15-patch series
+(`patches/0001`–`0005` base DeepRiver patches plus ten local fork patches),
 for `gfx1151` by default, with only the `deepseek41flash` model extension
 enabled. The build is isolated in `build/`; nothing is installed system-wide.
 
@@ -167,6 +167,7 @@ The series:
 | zzzzzzz | `zzzzzzz-local-deepriver-bounded-wide-prefill.patch` | Bounded wide-pass layout (`DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`) |
 | zzzzzzzz | `zzzzzzzz-local-deepriver-aliased-wide-scratch.patch` | Lifetime-aliased wide tail buffers (2,126 MiB transient scratch) |
 | zzzzzzzzz | `zzzzzzzzz-local-deepriver-shadow-lookup.patch` | Greedy prompt-lookup shadow views on the 16-row verify path |
+| zzzzzzzzzz | `zzzzzzzzzz-local-deepriver-review-fixes.patch` | v0.6.2 engine review fixes (replay temp, Engram ticket drain, metadata skip bound, Engram type allowlists, construct/hotness identity, MXFP8 scales, GEMM stats, draft baseline) |
 
 The patches are applied in sorted filename order; keep that order (the later
 local patches build on the base series and on each other).

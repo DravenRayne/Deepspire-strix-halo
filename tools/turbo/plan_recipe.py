@@ -82,12 +82,14 @@ def weighted_error(rec, counts_layer, idx):
     return math.sqrt(esum / wsum) if wsum > 0 else float(rec["rel_rmse"])
 
 
-def simulate_cache(plan, counts, cache_gib, ssd_gbps, kcost):
+def simulate_cache(plan, counts, cache_gib, ssd_gbps, kcost,
+                   layer_token_rows=None, top_k=6):
     """Estimate warm decode hit fraction, read MiB/token and latency for a plan.
 
     The cache is filled with experts in calibration-frequency order (the
-    DS41_EXPERT_HISTOGRAM sidecar), then each calibration route contributes
-    its expert's per-token bytes if it did not fit.
+    DS41_EXPERT_HISTOGRAM sidecar). Calibration counts are routed uses over
+    each layer's token rows; per-token read bytes therefore divide each
+    layer's misses by that layer's token-row count, then sum across layers.
     """
     cache_bytes = cache_gib * GIB
     # One expert's three projections (gate + up + down), not the whole layer.
@@ -113,8 +115,14 @@ def simulate_cache(plan, counts, cache_gib, ssd_gbps, kcost):
             used += b
             n_cached += 1
     hits = 0.0
-    read_bytes = 0.0
+    layer_uses = [sum(int(c) for c in counts[l]) for l in range(LAYERS)]
+    if layer_token_rows is not None and len(layer_token_rows) == LAYERS:
+        rows = [max(1.0, float(layer_token_rows[l])) for l in range(LAYERS)]
+    else:
+        rows = [max(1.0, layer_uses[l] / max(1, top_k)) for l in range(LAYERS)]
+    read_per_token = 0.0
     for l in range(LAYERS):
+        read_layer = 0.0
         for e in range(EXPERTS):
             c = int(counts[l][e])
             if not c:
@@ -122,20 +130,21 @@ def simulate_cache(plan, counts, cache_gib, ssd_gbps, kcost):
             if cached[l][e]:
                 hits += c
             else:
-                # Each use reads an expert's three projections once per token.
-                read_bytes += c * expert_size[l][e]
+                # Each route reads an expert's three projections; normalize
+                # by the layer's token rows, not by all calibration routes.
+                read_layer += c * expert_size[l][e]
+        read_per_token += read_layer / rows[l]
     hit_frac = hits / total_uses if total_uses else 0.0
-    # Average active expert bytes per token (6 routes, all layers).
-    active_bytes = sum(6 * per_expert[l] for l in range(LAYERS))
-    read_per_token = read_bytes / total_uses if total_uses else 0.0
+    # Average active expert bytes per token (top_k routes, all layers).
+    active_bytes = sum(top_k * per_expert[l] for l in range(LAYERS))
     # Compute time for resident weights using measured decode bandwidths.
     t_compute = 0.0
     for l in range(LAYERS):
         gu, dn = plan[l]["gate_up"], plan[l]["down"]
         bg = kcost[gu]["decode_gbps"] * 1e9
         bd = kcost[dn]["decode_gbps"] * 1e9
-        t_compute += 6 * (2 * expert_bytes(gu, "gate_up") / bg +
-                          expert_bytes(dn, "down") / bd)
+        t_compute += top_k * (2 * expert_bytes(gu, "gate_up") / bg +
+                              expert_bytes(dn, "down") / bd)
     t_io = read_per_token / (ssd_gbps * 1e9)
     # Host reads overlap partially with compute; report the serial estimate and
     # a best-case max() estimate.
@@ -282,6 +291,8 @@ def main(argv=None):
     measure_doc.update(measure)
     cdoc = json.load(open(args.calibration, encoding="utf-8"))
     counts = cdoc["counts"]
+    calibration_rows = cdoc.get("layer_token_rows")
+    calibration_top_k = int(cdoc.get("top_k") or 6)
     kdoc = json.load(open(args.kernel_cost, encoding="utf-8"))
     kcost = kdoc["types"]
 
@@ -342,7 +353,8 @@ def main(argv=None):
             e2 += w * 0.5 * (eg * eg + ed * ed)
             wsum += w
         err = math.sqrt(e2 / wsum) if wsum else 0.0
-        cache = simulate_cache(plan, counts, args.cache_gib, args.ssd_gbps, kcost)
+        cache = simulate_cache(plan, counts, args.cache_gib, args.ssd_gbps, kcost,
+                               calibration_rows, calibration_top_k)
         return {"label": label, "experts_gib": b / GIB, "weighted_rel_rmse": err,
                 **cache}
 
@@ -400,6 +412,7 @@ def main(argv=None):
     if imatrix_stats is not None:
         report["imatrix_stats"] = imatrix_stats
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(args.report)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:
         json.dump({"schema": "deepriver-turbo-plan-v1",
                    "budget_gib": args.budget_gib,

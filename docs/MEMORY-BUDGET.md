@@ -44,8 +44,8 @@ wide_scratch   = 9.5 GiB * clamp((16384 - prefill_batch) / (16384 - 2048), 0, 1.
                  # 0 when prefill_batch >= 16384; ~9.4-9.6 GiB measured at 16K rows
 dspark_bytes   = dspark_tensor_bytes + 0.5 GiB
 vision_bytes   = mmproj_tensor_bytes + 0.5 GiB
-adapter_bytes  = sum(factor_bytes / 2 for F32 .lora_a/.lora_b tensors)
-                 + 8 MiB                   # F16 factors (FitsHalf), alignment/scratch
+adapter_bytes  = sum(factor_bytes for .lora_a/.lora_b tensors)
+                 + 8 MiB                   # full file size (conservative: no value-range assumption)
 engram_staging = 0.06 GiB                # pinned double buffers
 engram_rows    = 0.25 GiB                # EngramRowCache: 256 MiB host row cache
 host_overhead  = 1.0 GiB                 # process, tokenizer, queues, page tables
@@ -78,7 +78,7 @@ Constants not derived from a model file:
 | `WIDE_PREFILL_SCRATCH_GIB` | 9.5 | worst-case mapped extra rows of a 16K-row wide prompt (9358–9574 MiB measured at 32K–1M context) |
 | `VISION_SCRATCH_GIB` | 0.5 | encoder activations up to 1024 image tokens |
 | `DSPARK_EXTRA_GIB` | 0.5 | draft head + per-batch verification scratch |
-| `LORA_SCRATCH_GIB` | 0.008 | 8 MiB over 16-byte aligned F16 factors (the shipped 439 MiB rank-1 adapter becomes ~0.22 GiB resident) |
+| `LORA_SCRATCH_GIB` | 0.008 | 8 MiB alignment/scratch; factors are budgeted at full file size (the shipped ~439 MiB rank-1 adapter is ~0.44 GiB worst case) |
 
 ### 2.1 Why two ceilings, not two pools
 
@@ -107,7 +107,7 @@ launcher prints them before launch:
 | Wide prefill scratch (16K rows, transient) | 9.50 | device |
 | DSpark drafter + draft head + scratch | 8.42 | device |
 | Vision projector + encoder scratch | 1.41 | device |
-| LoRA adapter factors (when profile selects one) | 0.22 | device |
+| LoRA adapter factors (when profile selects one) | 0.44 | device |
 | Engram staging (pinned, double-buffered) | 0.06 | host |
 | Engram row cache (256 MiB) | 0.25 | host |
 | RAM prompt cache (explicit) | 4.00 | host |
@@ -215,7 +215,7 @@ The `maximum` profile is aggressive, but not blind:
 * The engine re-checks memory at startup and its own expert-cache sizing
   applies a headroom (`kExpertHeadroomBytes`, 2 GiB), so a stale preflight
   cannot overcommit silently.
-* The wide prefill path reserves the mapped rows in the budget because upstream maps them on demand up to 16,384 rows; BlackRiver keeps the wide pass enabled even for cache-heavy models, and the store gives memory back only when the host is tight. The old monolithic layout (`DS41_WIDE_SPLIT=0`) carries its own 512 MiB margin before it maps 1.37 GiB (1,468,071,936 B) of extra rows at cap 4096. The active aliased bounded layout (`DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`, 14 patches) maps **2.08 GiB** (2,229,272,576 B) of wide streams/exact-MoE buffers at the 9216-row cap (~0.297 MiB per extra row, −21.7% from Session 7's 2.65 GiB); `tools/memory_budget.py` keeps only a small static margin for it because `WidePrefill::Acquire` checks live available memory before mapping and never releases the cache.
+* The wide prefill path reserves the mapped rows in the budget because upstream maps them on demand up to 16,384 rows; BlackRiver keeps the wide pass enabled even for cache-heavy models, and the store gives memory back only when the host is tight. The old monolithic layout (`DS41_WIDE_SPLIT=0`) carries its own 512 MiB margin before it maps 1.37 GiB (1,468,071,936 B) of extra rows at cap 4096. The active aliased bounded layout (`DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`, current series) maps **2.08 GiB** (2,229,272,576 B) of wide streams/exact-MoE buffers at the 9216-row cap (~0.297 MiB per extra row, −21.7% from Session 7's 2.65 GiB); `tools/memory_budget.py` keeps only a small static margin for it because `WidePrefill::Acquire` checks live available memory before mapping and never releases the cache.
 
 If a full run shows pressure (swap growth, stalls, a refused wide acquire), the
 documented fallbacks are one config line away.

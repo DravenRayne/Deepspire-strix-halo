@@ -48,19 +48,30 @@ def http_text(url: str) -> str:
         return r.read().decode("utf-8", "replace")
 
 
+PROM_LINE = re.compile(
+    r"^\s*([A-Za-z_:][A-Za-z0-9_:]*)(?:\{[^}]*\})?\s+(\S+)(?:\s+(\S+))?\s*$")
+
+
 def parse_metrics(text: str) -> dict:
     values = {}
     for line in text.splitlines():
-        if not line or line.startswith("#"):
+        if not line.strip() or line.lstrip().startswith("#"):
             continue
-        name, _, value = line.rpartition(" ")
-        if not name:
+        m = PROM_LINE.match(line)
+        if not m:
             continue
-        base = name.split("{", 1)[0]
+        base, raw_value = m.group(1), m.group(2)
         try:
-            v = float(value)
+            v = float(raw_value)
         except ValueError:
             continue
+        # A third field is an optional Prometheus timestamp; do not confuse
+        # it with the sample value.
+        if m.group(3) is not None:
+            try:
+                float(m.group(3))
+            except ValueError:
+                continue
         values[base] = values.get(base, 0.0) + v
     return values
 

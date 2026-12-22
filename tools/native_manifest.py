@@ -42,6 +42,19 @@ def sha256_file(path: str, chunk: int = 64 << 20) -> str:
     return h.hexdigest()
 
 
+def sidecar_sha256(path: str) -> str:
+    """First SHA-256 token from a sidecar file (two- or three-field lines)."""
+    try:
+        text = open(path, encoding="ascii", errors="replace").read()
+    except OSError:
+        return ""
+    for line in text.splitlines():
+        for token in line.split():
+            if len(token) == 64 and all(ch in "0123456789abcdefABCDEF" for ch in token):
+                return token.lower()
+    return ""
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("--dir", required=True)
@@ -72,10 +85,16 @@ def main(argv=None):
         if kv.get("split.count") != count:
             problems.append(f"{name}: split.count {kv.get('split.count')} != {count}")
         for t in h["tensors"]:
+            if t["name"] in tensors:
+                problems.append(f"{name}: duplicate tensor {t['name']}")
             tensors[t["name"]] = t
-    declared = headers[0]["kv"].get("split.tensors.count")
-    if declared != total_tensors:
-        problems.append(f"tensor total {total_tensors} != declared {declared}")
+    declared = [h["kv"].get("split.tensors.count") for h in headers]
+    if any(d is None for d in declared):
+        problems.append("one or more shards lack split.tensors.count")
+    elif any(d != declared[0] for d in declared):
+        problems.append(f"split.tensors.count disagrees across shards: {declared}")
+    elif declared[0] != total_tensors:
+        problems.append(f"tensor total {total_tensors} != declared {declared[0]}")
 
     meta = headers[0]["kv"]
     for key, want in (("general.architecture", "deepseek41"),
@@ -125,13 +144,19 @@ def main(argv=None):
         files.append(entry)
         total_bytes += entry["bytes"]
 
-    engram_size = os.path.getsize(args.engram)
-    engram_sha = ""
-    sidecar = args.engram + ".sha256"
-    if os.path.exists(sidecar):
-        parts = open(sidecar, encoding="ascii").read().split()
-        if len(parts) >= 3:
-            engram_sha = parts[2]
+    if not os.path.isfile(args.engram):
+        engram_size = 0
+        engram_sha = ""
+        problems.append(f"Engram file missing: {args.engram}")
+    else:
+        engram_size = os.path.getsize(args.engram)
+        engram_sha = sidecar_sha256(args.engram + ".sha256")
+        if args.hash:
+            actual = sha256_file(args.engram)
+            if engram_sha and engram_sha != actual:
+                problems.append(
+                    f"Engram SHA-256 {actual} does not match sidecar {engram_sha}")
+            engram_sha = actual
     if engram_size != 202758032592:
         problems.append(f"Engram size {engram_size} != 202758032592")
 

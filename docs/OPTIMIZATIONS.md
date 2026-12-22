@@ -41,8 +41,8 @@ The filename says so; the code never looked.
 `deepriver::DiscoverLayout`. It scans every shard header and returns
 `{backbone_paths, engram_path}`. The table shard is identified by content:
 exactly one shard holding only `per_layer_token_embd.weight`, a 2-D table, a
-supported row type (`Q8_0`, `Q2_K`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ4_NL`, `MXFP4`,
-`MXFP8`), and split bookkeeping that agrees across all shards.
+supported row type (`Q8_0`, `Q5_K`, `Q6_K`, `IQ4_NL`, `MXFP8`), and split
+bookkeeping that agrees across all shards.
 `model_open` maps only the backbone; `engram_open` takes the table alone,
 verifies the row count against the per-head bucket sizes, and sets
 `POSIX_FADV_RANDOM`. `tests/shard_layout_test.cpp` is registered in

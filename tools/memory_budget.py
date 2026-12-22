@@ -179,11 +179,10 @@ def adapter_factor_bytes(paths: list[str]) -> int:
     """Resident factor bytes for registered text LoRA adapters.
 
     Gufo keeps each factor in FP16 when every value fits (FitsHalf) and in
-    FP32 otherwise (runtime/lora/device_lora.cpp). For the shipped rank-1
-    AtomicChat adapter all 244 factors fit, so the file's 439 MiB of F32
-    tensors become about 230 MiB of resident device memory. Budget F32 factors
-    at half size plus 8 MiB alignment/scratch; F16 files are already exact and
-    unknown types stay at full size.
+    FP32 otherwise (runtime/lora/device_lora.cpp). The GGUF header does not
+    carry that value-range guarantee, so budget every factor at its full file
+    size (conservative: arbitrary F32 adapters may remain FP32) plus 8 MiB
+    alignment/scratch.
     """
     total = 0
     for path in paths:
@@ -192,14 +191,40 @@ def adapter_factor_bytes(paths: list[str]) -> int:
             name = t.get("name", "")
             if not (name.endswith(".lora_a") or name.endswith(".lora_b")):
                 continue
-            kind = t.get("type")
-            if kind == "F32":
-                total += t["nbytes"] // 2
-            else:
-                total += t["nbytes"]
+            total += t["nbytes"]
     if paths:
         total += int(LORA_SCRATCH_GIB * GIB)
     return total
+
+
+def positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text}")
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"must be > 0: {text}")
+    return value
+
+
+def non_negative_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not an integer: {text}")
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0: {text}")
+    return value
+
+
+def non_negative_float(text: str) -> float:
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text}")
+    if value < 0:
+        raise argparse.ArgumentTypeError(f"must be >= 0: {text}")
+    return value
 
 
 def main(argv=None):
@@ -209,17 +234,18 @@ def main(argv=None):
     ap.add_argument("--mmproj")
     ap.add_argument("--lora", action="append", default=[],
                     help="registered text LoRA GGUF adapter; repeatable")
-    ap.add_argument("--context", type=int, default=1048576)
-    ap.add_argument("--sessions", type=int, default=1)
-    ap.add_argument("--prefill-batch", type=int, default=2048)
+    ap.add_argument("--context", type=positive_int, default=1048576)
+    ap.add_argument("--sessions", type=positive_int, default=1)
+    ap.add_argument("--prefill-batch", type=positive_int, default=2048)
     ap.add_argument("--profile", choices=sorted(PROFILES), default="maximum")
-    ap.add_argument("--expert-cache-bytes", type=int, default=None,
+    ap.add_argument("--expert-cache-bytes", type=non_negative_int, default=None,
                     help="explicit cache size; still checked against free memory")
-    ap.add_argument("--cache-ram-bytes", type=int, default=4 * 1024 ** 3,
+    ap.add_argument("--cache-ram-bytes", type=non_negative_int, default=4 * 1024 ** 3,
                     help="RAM prompt-cache budget; competes with the expert cache")
-    ap.add_argument("--available-bytes", type=int, default=None,
+    ap.add_argument("--available-bytes", type=non_negative_int, default=None,
                     help="override MemAvailable (for planning/reporting)")
-    ap.add_argument("--gtt-reserve-gib", type=float, default=GTT_RESERVE_GIB)
+    ap.add_argument("--gtt-reserve-gib", type=non_negative_float,
+                    default=GTT_RESERVE_GIB)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
@@ -296,21 +322,22 @@ def main(argv=None):
 
     explicit = args.expert_cache_bytes
     if explicit is not None:
-        # An explicit size ignores the profile cap but must fit the physical
-        # ceilings that leave 4 GiB to the host.
+        # An explicit size ignores the profile cap and the automatic 8 GiB
+        # floor, but must fit the physical ceilings that leave 4 GiB to host.
         max_cache = max(0, min(host_room, gtt_room))
         cache = explicit
         limited_by = "explicit"
-        if explicit > max_cache:
-            host_room = -1
+    else:
+        max_cache = max(0, min(host_room, gtt_room))
 
     expert_bytes = acct["routed_bytes"]
     per_expert = expert_bytes // (N_LAYER * N_EXPERT)
     cache_pct = 0.0 if expert_bytes == 0 else 100.0 * cache / expert_bytes
 
-    ok = cache >= 8 * GIB and (explicit is None or explicit <= max_cache)
-    if 0 < cache < 8 * GIB:
-        ok = False
+    if explicit is not None:
+        ok = explicit <= max_cache
+    else:
+        ok = cache >= 8 * GIB
 
     result = {
         "ok": ok,
@@ -387,9 +414,14 @@ def main(argv=None):
             f"requested expert cache {explicit / GIB:.1f} GiB exceeds the "
             f"{max_cache / GIB:.1f} GiB the host and GTT budgets allow")
     if cache < 8 * GIB:
-        result["warnings"].append(
-            "less than 8 GiB would remain for the expert cache; free other GPU "
-            "memory or lower the context")
+        if explicit is not None:
+            result["warnings"].append(
+                "explicit expert cache is below 8 GiB; accepted because it "
+                "fits the physical budget")
+        else:
+            result["warnings"].append(
+                "less than 8 GiB would remain for the expert cache; free other GPU "
+                "memory or lower the context")
     if args.profile == "maximum":
         result["warnings"].append(
             "maximum profile leaves 4 GiB of host headroom and 2 GiB of GTT "

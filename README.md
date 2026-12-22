@@ -27,9 +27,9 @@ Current fork state (2026-12-22):
 
 | Item | Value |
 | --- | --- |
-| Release | **v0.6.1** — bugfix update (launcher, preflight, benchmark and CI fixes; engine unchanged); [release notes](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · first release [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
+| Release | **v0.6.2** — bugfix update (engine review fixes in a 15th patch + tooling/benchmark fixes); [release notes](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2) · prior [v0.6.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · first release [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
 | Upstream engine | Gufo v0.43.0 (`b4ffa663343bc76d565d554a91a4985e8fe005e7`) |
-| Fork patch series | **14 patches** (`0001`–`0005` base DeepRiver + 9 fork/local patches), applied by `scripts/prepare-source.sh` |
+| Fork patch series | **15 patches** (`0001`–`0005` base DeepRiver + 10 fork/local patches), applied by `scripts/prepare-source.sh` |
 | Release binary (Session 15 clean build) | `bin/gufo` SHA-256 `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730` |
 | Checkpoint | `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`, revision `253fc5128d161f8824a2f3a52f7335dfdf71685f` (pinned historical revision, not `main`) |
 | Active model configuration | IQ2_XXS backbone + embedded IQ4_NL Engram (103.00 GiB), MRE IQ2_XXS padded DSpark (3.98 GiB resident), BF16 vision (927 MiB lazy upload) |
@@ -117,7 +117,7 @@ export ROCM_PATH="$ROCM_PREFIX"
 export PATH="$ROCM_PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$ROCM_PREFIX/lib:$ROCM_PREFIX/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-scripts/prepare-source.sh                    # vendor/gufo + 14 patches -> build/src
+scripts/prepare-source.sh                    # vendor/gufo + 15 patches -> build/src
 BUILD_TESTS=1 JOBS=8 scripts/build.sh        # builds bin/gufo and CPU tests
 scripts/check-static.sh
 scripts/check-publication.sh
@@ -177,7 +177,7 @@ Server address `127.0.0.1:13305`, model id `ds-v4.1-flash-1214`, context
 
 ## 4. Architecture summary
 
-1. **Engine:** pinned upstream Gufo v0.43.0 plus the 14-patch fork series in
+1. **Engine:** pinned upstream Gufo v0.43.0 plus the 15-patch fork series in
    `patches/`; the inference kernels, architecture and drafter are upstream
    work, with local patches for streaming/cache/wide-prefill/prefill/speculation
    policy and tooling.
@@ -393,7 +393,7 @@ launcher/profile table from upstream:
 ## 9. Patches in this fork
 
 `scripts/prepare-source.sh` copies `vendor/gufo` (pinned v0.43.0) to
-`build/src` and applies every `patches/*.patch` in order (14 total):
+`build/src` and applies every `patches/*.patch` in order (15 total):
 
 | Patch | Purpose |
 | --- | --- |
@@ -411,6 +411,7 @@ launcher/profile table from upstream:
 | `zzzzzzz-local-deepriver-bounded-wide-prefill.patch` | Bounded wide-pass layout (`DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`; 2048-row narrow slices, bit-identical MoE schedule) |
 | `zzzzzzzz-local-deepriver-aliased-wide-scratch.patch` | Lifetime-aliased wide tail buffers (`g6/u6/sg/su`, shared-expert `sm` in dead `h` tail); 2,126 MiB transient scratch, 0.297 MiB/extra row |
 | `zzzzzzzzz-local-deepriver-shadow-lookup.patch` | Greedy prompt-lookup JSON-escaped/`+`/space-prefixed shadow views on the 16-row verify path; sampled paths untouched (`DS41_LOOKUP_SHADOWS=0` disables) |
+| `zzzzzzzzzz-local-deepriver-review-fixes.patch` | Review fixes: wide replay temp buffer, Engram ticket drain, skipped-string bound, consistent Engram type allowlists, construct/hotness cache identity, MXFP8 scale conversion, GEMM stats validation, adaptive-draft baseline scaling |
 
 The active manifest stays on the pinned AtomicChat IQ2_XXS + IQ4_NL Engram
 checkpoint. The IQ2_XS pack remains on disk in the lab for comparison but is
@@ -461,7 +462,7 @@ not active.
 
 ```
 config/             server configs, model profiles and pinned model manifest
-patches/            base DeepRiver + local fork patch series (14 patches)
+patches/            base DeepRiver + local fork patch series (15 patches)
 scripts/            prepare-source, build, validation and helper scripts
 tools/              preflight, memory budget, compatibility and analysis tools
 bench/              HTTP benchmark harness

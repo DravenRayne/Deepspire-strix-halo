@@ -1,0 +1,510 @@
+diff -ruN a/src/models/deepseek41flash/chat_template.cpp b/src/models/deepseek41flash/chat_template.cpp
+--- a/src/models/deepseek41flash/chat_template.cpp	2026-12-22 16:56:22.327543927 -0600
++++ b/src/models/deepseek41flash/chat_template.cpp	2026-12-22 17:01:45.994943007 -0600
+@@ -357,6 +357,17 @@
+ 
+ }  // namespace
+ 
++std::string ConstructIdentity() {
++  const char* path = std::getenv("DEEPRIVER_CONSTRUCT");
++  if (path == nullptr || *path == '\0')
++    return "none";
++  try {
++    return "sha256=" + Sha256(ConstructText());
++  } catch (...) {
++    return "invalid";
++  }
++}
++
+ ChatTemplateOptions ResolveDeepSeekChatOptions(
+     const ReasoningOptions& reasoning) {
+   return {
+diff -ruN a/src/models/deepseek41flash/chat_template.hpp b/src/models/deepseek41flash/chat_template.hpp
+--- a/src/models/deepseek41flash/chat_template.hpp	2026-12-22 15:58:26.367834916 -0600
++++ b/src/models/deepseek41flash/chat_template.hpp	2026-12-22 16:55:40.117368780 -0600
+@@ -96,6 +96,11 @@
+ 
+ [[nodiscard]] std::string_view GenerationPrompt(bool enable_thinking);
+ 
++/// Stable identity of the optional DEEPRIVER_CONSTRUCT prompt block: "none"
++/// when unset, otherwise a SHA-256 of the exact construct text rendered into
++/// every prompt. Fails closed ("invalid") if the file is set but unreadable.
++[[nodiscard]] std::string ConstructIdentity();
++
+ /// Renders the pinned DeepSeek V4.1 Flash conversation format of
+ /// `options.release`. Request text that spells kImagePlaceholder, or any
+ /// other control token, stays text (the official encoder rejects the
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_dense_f16.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_dense_f16.hip.cpp
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_dense_f16.hip.cpp	2026-12-22 16:56:22.335618643 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_dense_f16.hip.cpp	2026-12-22 16:56:06.219041313 -0600
+@@ -429,21 +429,24 @@
+     q.scales[1] = s1;
+     return q;
+   }
+-  /* E8M0 2^(byte - 127) as two copies of an FP16 bit pattern. */
+-  static __device__ __forceinline__ uint32_t scale_half(uint32_t byte) {
+-    if (byte == 0 || byte == 255)
+-      return 0;
+-    int exp = (int)byte - 112;  // (byte - 127) + 15
+-    if (exp <= 0)
+-      return 0;
+-    if (exp >= 31)
+-      exp = 30;
+-    const uint32_t h = (uint32_t)exp << 10;
+-    return h | (h << 16);
++  /* E4M3 (sign, 4-bit exponent, 3-bit mantissa) to exact FP32. */
++  static __device__ __forceinline__ float e4m3_float(uint32_t c) {
++    const uint32_t e = (c >> 3) & 15u;
++    const uint32_t m = c & 7u;
++    uint32_t bits;
++    if (e) {
++      bits = ((e + 120u) << 23) | (m << 20);
++    } else if (m) {
++      const uint32_t fl = 31u - __clz(m);
++      bits = ((118u + fl) << 23) | ((m << (23u - fl)) & 0x7fffffu);
++    } else {
++      bits = 0;
++    }
++    return __uint_as_float(bits | ((c & 0x80u) << 24));
+   }
+   static __device__ __forceinline__ uint32_t affine(const Lane& q, int j) {
+     const uint32_t word = j < 4 ? q.scales[0] : q.scales[1];
+-    return scale_half((word >> (8 * (j & 3))) & 0xffu);
++    return (word >> (8 * (j & 3))) & 0xffu;
+   }
+   /* E4M3 (sign, 4-bit exponent, 3-bit mantissa) to an exact FP16 pattern.
+    * Subnormals are m * 2^-9; the eight-entry table follows. */
+@@ -465,21 +468,50 @@
+     return sign | sub;
+   }
+   static __device__ __forceinline__ void decode8(const Lane& q, int j, int part,
+-                                                 uint32_t affine,
++                                                 uint32_t scale_byte,
+                                                  uint32_t* out) {
+     const uint2 raw = q.qs[j][part];
+-    const half2_t s = __builtin_bit_cast(half2_t, affine);
++    /* E8M0 byte -> 2^(byte - 127). Use the exact FP16 fast path when the
++     * scale is a normal FP16 value (bytes 113..142); subnormal or wider
++     * scales are multiplied in FP32 and rounded once to FP16, so valid
++     * products survive and overflow is explicit FP16 overflow rather than a
++     * silent scale clamp. */
++    if (scale_byte >= 113 && scale_byte <= 142) {
++      int exp = (int)scale_byte - 112;  // (byte - 127) + 15
++      const uint32_t h = (uint32_t)exp << 10;
++      const half2_t s = __builtin_bit_cast(half2_t, h | (h << 16));
++#pragma unroll
++      for (int i = 0; i < 2; ++i) {
++        const uint32_t word = i ? raw.y : raw.x;
++        const uint32_t a = e4m3_half(word & 0xffu);
++        const uint32_t b = e4m3_half((word >> 8) & 0xffu);
++        const uint32_t cc = e4m3_half((word >> 16) & 0xffu);
++        const uint32_t d = e4m3_half((word >> 24) & 0xffu);
++        const half2_t lo =
++            __builtin_bit_cast(half2_t, a | (b << 16)) * s;
++        const half2_t hi =
++            __builtin_bit_cast(half2_t, cc | (d << 16)) * s;
++        out[2 * i] = __builtin_bit_cast(uint32_t, lo);
++        out[2 * i + 1] = __builtin_bit_cast(uint32_t, hi);
++      }
++      return;
++    }
++    const float scale = (scale_byte == 0 || scale_byte == 255)
++                            ? 0.0f
++                            : __uint_as_float(scale_byte << 23);
+ #pragma unroll
+     for (int i = 0; i < 2; ++i) {
+       const uint32_t word = i ? raw.y : raw.x;
+-      const uint32_t a = e4m3_half(word & 0xffu);
+-      const uint32_t b = e4m3_half((word >> 8) & 0xffu);
+-      const uint32_t cc = e4m3_half((word >> 16) & 0xffu);
+-      const uint32_t d = e4m3_half((word >> 24) & 0xffu);
+-      const half2_t lo =
+-          __builtin_bit_cast(half2_t, a | (b << 16)) * s;
+-      const half2_t hi =
+-          __builtin_bit_cast(half2_t, cc | (d << 16)) * s;
++      const uint32_t w0 = word & 0xffu;
++      const uint32_t w1 = (word >> 8) & 0xffu;
++      const uint32_t w2 = (word >> 16) & 0xffu;
++      const uint32_t w3 = (word >> 24) & 0xffu;
++      const half2_t lo = half2_t{
++          static_cast<_Float16>(e4m3_float(w0) * scale),
++          static_cast<_Float16>(e4m3_float(w1) * scale)};
++      const half2_t hi = half2_t{
++          static_cast<_Float16>(e4m3_float(w2) * scale),
++          static_cast<_Float16>(e4m3_float(w3) * scale)};
+       out[2 * i] = __builtin_bit_cast(uint32_t, lo);
+       out[2 * i + 1] = __builtin_bit_cast(uint32_t, hi);
+     }
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp	2026-12-22 16:56:22.334111350 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp	2026-12-22 16:56:06.219041313 -0600
+@@ -2193,22 +2193,23 @@
+                  const float* x, uint32_t x_slot, uint32_t slots_per_x,
+                  float* y, uint32_t m, uint32_t k, const void* const* w_table,
+                  const void* const* w_up_table, int zero_dropped) {
++  if (!plan || slots == 0 || slots > DS41_V41_EXPERT_PLAN_SLOTS || cols == 0 ||
++      cols > kPlanCols || slots_per_x == 0 || m == 0 || k % 256 != 0)
++    return 1;
+   if (g_gemm_stats.enabled && cols >= 1 && cols <= 8 && type >= 0 &&
+       type < 32) {
+     /* The plan's single-slot array marks the slots that shared an expert, so
+      * the distinct count is the number of real ids there plus the grouped
+-     * slots. Reading it costs one pass over `slots` ints, once per launch. */
++     * slots. Reading it costs one pass over `slots` ints, once per launch;
++     * arguments are validated above so the index stays in bounds. */
+     uint32_t shared = 0;
+     for (uint32_t i = 0; i < slots; ++i)
+-      shared += plan[1 + slots * kPlanCols + i] == kSkipSlot;
++      shared += plan[1 + (uint64_t)slots * kPlanGroup + i] == kSkipSlot;
+     ++g_gemm_stats.calls[cols][w_up != nullptr][type][shared != 0];
+     g_gemm_stats.calls_total += 1;
+     g_gemm_stats.slots_total += slots;
+     g_gemm_stats.experts += slots - shared;
+   }
+-  if (!plan || slots == 0 || slots > DS41_V41_EXPERT_PLAN_SLOTS || cols == 0 ||
+-      cols > kPlanCols || slots_per_x == 0 || m == 0 || k % 256 != 0)
+-    return 1;
+   /* Wide (> 8 rows) runs peel single-slot experts onto the coalesced ungrouped
+    * kernel so only count >= 2 groups run grouped. Narrower widths (<= 8 rows)
+    * stay in a single launch. */
+diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/runner.cpp
+--- a/src/models/deepseek41flash/runner.cpp	2026-12-22 16:56:22.325938414 -0600
++++ b/src/models/deepseek41flash/runner.cpp	2026-12-22 16:55:40.204371085 -0600
+@@ -182,6 +182,7 @@
+            << "rope_window_policy=deepseek41-compiled-v1\n"
+            << "adapters=none\n"
+            << "engram=" << EngramIdentityKey() << '\n'
++           << "construct=" << ConstructIdentity() << '\n'
+            << "prefill_policy=" << prefill_policy << '\n'
+            << "support_id=" << ext::kGgufIdentityScheme << ':'
+            << support_fingerprint << '\n'
+@@ -204,6 +205,7 @@
+            << "context_tokens=" << max_context << '\n'
+            << "dspark=" << use_dspark << '\n'
+            << "draft_max_tokens=" << max_draft_tokens << '\n'
++           << "construct=" << ConstructIdentity() << '\n'
+            << "prefill_policy=" << prefill_policy << '\n';
+   const auto canonical = identity.str();
+   return {canonical.begin(), canonical.end()};
+diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/deepseek41flash/runtime/expert_store.cpp
+--- a/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-22 16:56:22.341832093 -0600
++++ b/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-22 16:55:46.021524326 -0600
+@@ -9,12 +9,14 @@
+ #include <cstdint>
+ #include <cstdio>
+ #include <cstdlib>
++#include <cstring>
+ #include <filesystem>
+ #include <fstream>
+ #include <gufo/ext/host_budget.hpp>
+ #include <memory>
+ #include <sstream>
+ #include <string>
++#include <sys/stat.h>
+ #include <utility>
+ #include <vector>
+ 
+@@ -156,18 +158,65 @@
+ }
+ 
+ uint64_t model_fingerprint(const ds41_model* model,
+-                           const ds41_weights* weights) {
++                           const ds41_weights* weights,
++                           const char* engram_path) {
+   uint64_t h = 1469598103934665603ull;
+   const auto mix = [&](uint64_t v) {
+     h ^= v;
+     h *= 1099511628211ull;
+   };
++  const auto mix_bytes = [&](const void* data, size_t bytes) {
++    const auto* p = static_cast<const uint8_t*>(data);
++    for (size_t i = 0; i < bytes; ++i) {
++      h ^= p[i];
++      h *= 1099511628211ull;
++    }
++  };
++  const auto mix_file = [&](const char* path, const ds41_model* m,
++                            uint32_t shard) {
++    if (path && *path) {
++      mix_bytes(path, std::strlen(path));
++      struct stat st {};
++      if (stat(path, &st) == 0) {
++        mix(static_cast<uint64_t>(st.st_dev));
++        mix(static_cast<uint64_t>(st.st_ino));
++        mix(static_cast<uint64_t>(st.st_size));
++#if defined(__linux__)
++        mix(static_cast<uint64_t>(st.st_mtim.tv_sec));
++        mix(static_cast<uint64_t>(st.st_mtim.tv_nsec));
++        mix(static_cast<uint64_t>(st.st_ctim.tv_sec));
++        mix(static_cast<uint64_t>(st.st_ctim.tv_nsec));
++#else
++        mix(static_cast<uint64_t>(st.st_mtime));
++        mix(static_cast<uint64_t>(st.st_ctime));
++#endif
++      }
++    }
++    if (m && shard < m->n_shards) {
++      /* The shard's header/metadata region is memory-mapped already; include
++       * a bounded prefix so same-size content swaps change the identity. */
++      const uint64_t probe = std::min<uint64_t>(m->shard_size[shard], 65536);
++      if (m->shard_data[shard] && probe)
++        mix_bytes(m->shard_data[shard], static_cast<size_t>(probe));
++    }
++    if (path && *path) {
++      std::ifstream in(path, std::ios::binary);
++      char buf[65536];
++      in.read(buf, sizeof(buf));
++      const auto got = in.gcount();
++      if (got > 0) mix_bytes(buf, static_cast<size_t>(got));
++    }
++  };
+   mix(DS41_N_LAYER);
+   mix(DS41_N_EMBD);
+   mix(weights->n_expert);
+   mix(model->n_shards);
+-  for (uint32_t i = 0; i < model->n_shards && i < DS41_MAX_SHARDS; ++i)
++  for (uint32_t i = 0; i < model->n_shards && i < DS41_MAX_SHARDS; ++i) {
+     mix(model->shard_size[i]);
++    mix_file(nullptr, model, i);
++  }
++  if (engram_path && *engram_path)
++    mix_file(engram_path, nullptr, 0);
+   return h;
+ }
+ 
+@@ -213,7 +262,8 @@
+                                             uint64_t cache_limit_bytes,
+                                             uint32_t prefill_batch,
+                                             const char* histogram_path,
+-                                            const char* hotness_path) {
++                                            const char* hotness_path,
++                                            const char* engram_path) {
+   if (!model || !weights || model->n_shards > DS41_MAX_SHARDS ||
+       weights->n_expert < DS41_N_EXPERT_USED ||
+       weights->n_expert > DS41_MAX_EXPERT)
+@@ -271,7 +321,8 @@
+               "ranking\n",
+               histogram_path);
+   }
+-  const uint64_t fingerprint = model_fingerprint(model, weights);
++  const uint64_t fingerprint =
++      model_fingerprint(model, weights, engram_path);
+   policy.hotness_fingerprint = fingerprint;
+   if (hotness_path && *hotness_path) {
+     policy.hotness_path = hotness_path;
+diff -ruN a/src/models/deepseek41flash/runtime/expert_store.h b/src/models/deepseek41flash/runtime/expert_store.h
+--- a/src/models/deepseek41flash/runtime/expert_store.h	2026-12-22 16:56:22.341769597 -0600
++++ b/src/models/deepseek41flash/runtime/expert_store.h	2026-12-22 16:55:40.117368780 -0600
+@@ -32,7 +32,8 @@
+ ds41_expert_store* ds41_expert_store_create(
+     const ds41_model* model, const ds41_weights* weights,
+     uint64_t cache_limit_bytes = 0, uint32_t prefill_batch = 0,
+-    const char* histogram_path = nullptr, const char* hotness_path = nullptr);
++    const char* histogram_path = nullptr, const char* hotness_path = nullptr,
++    const char* engram_path = nullptr);
+ void ds41_expert_store_destroy(ds41_expert_store* store);
+ 
+ /* Splits every expert read between the model's GGUF and a tails file built by
+diff -ruN a/src/models/deepseek41flash/runtime/model_data.cpp b/src/models/deepseek41flash/runtime/model_data.cpp
+--- a/src/models/deepseek41flash/runtime/model_data.cpp	2026-12-22 16:56:22.341985231 -0600
++++ b/src/models/deepseek41flash/runtime/model_data.cpp	2026-12-22 16:55:40.117368780 -0600
+@@ -1818,7 +1818,8 @@
+   ds41_tensor* t = required_tensor(m, "per_layer_token_embd.weight");
+   tensor_expect_dims(t, 2, DS41_ENGRAM_HEAD_DIM, (uint64_t)rows, 0);
+   if (t->type != DS41_TENSOR_IQ4_NL && t->type != DS41_TENSOR_Q5_K &&
+-      t->type != DS41_TENSOR_Q8_0 && t->type != DS41_TENSOR_MXFP8)
++      t->type != DS41_TENSOR_Q6_K && t->type != DS41_TENSOR_Q8_0 &&
++      t->type != DS41_TENSOR_MXFP8)
+     tensor_reject(t, "has an unsupported Engram row type");
+   e->table = t;
+   e->row_bytes = t->bytes / (uint64_t)rows;
+@@ -2226,7 +2227,8 @@
+       }
+       e->expert_store = ds41_expert_store_create(
+           e->model, e->weights, opt->expert_cache_bytes, e->prefill_batch,
+-          histogram.c_str(), hotness.empty() ? nullptr : hotness.c_str());
++          histogram.c_str(), hotness.empty() ? nullptr : hotness.c_str(),
++          layout.engram.c_str());
+       if (!e->expert_store) {
+         fprintf(stderr, "ds41: failed to initialize the streamed expert store\n");
+         ds41_engine_close(e);
+diff -ruN a/src/models/deepseek41flash/runtime/shard_layout.cpp b/src/models/deepseek41flash/runtime/shard_layout.cpp
+--- a/src/models/deepseek41flash/runtime/shard_layout.cpp	2026-12-22 16:56:22.322087595 -0600
++++ b/src/models/deepseek41flash/runtime/shard_layout.cpp	2026-12-22 16:55:23.156910537 -0600
+@@ -13,6 +13,7 @@
+ 
+ constexpr uint32_t kGgufMagic = 0x46554747u;  // "GGUF"
+ constexpr uint32_t kMaxNameBytes = 65536;
++constexpr uint64_t kMaxSkippedStringBytes = 1ull << 40;
+ constexpr uint32_t kMaxDims = 8;
+ constexpr uint64_t kMaxArrayItems = 1ull << 40;
+ 
+@@ -87,8 +88,14 @@
+   bool String(std::string* out, bool keep) {
+     uint64_t len = 0;
+     if (!U64(&len)) return false;
++    if (!keep) {
++      /* Skipped metadata values (chat templates, vocabularies, ...) may be
++       * larger than a retained name; only bound them separately. */
++      if (len > kMaxSkippedStringBytes)
++        return Fail("implausible GGUF string length");
++      return Skip(len);
++    }
+     if (len > kMaxNameBytes) return Fail("implausible GGUF string length");
+-    if (!keep) return Skip(len);
+     out->resize(static_cast<size_t>(len));
+     return Read(out->data(), static_cast<size_t>(len));
+   }
+@@ -181,17 +188,16 @@
+ }  // namespace
+ 
+ bool EngramTypeSupported(uint32_t type) {
+-  /* Row types an Engram table has shipped with: Q8_0, Q2_K, Q4_K, Q5_K,
+-   * Q6_K, IQ4_NL, MXFP4/MXFP8. Keep the list explicit: a silent fallback to
+-   * "any block quant" would accept a table the row reader cannot decode. */
++  /* Row types the host row decoder (v41_decode.cpp dequant_row) and
++   * engram_open support: Q8_0, Q5_K, Q6_K, IQ4_NL, MXFP8. Keep the list
++   * explicit and identical across discovery, startup and decoding: a silent
++   * fallback to "any block quant" would accept a table the row reader cannot
++   * decode. */
+   switch (type) {
+     case 8:   // Q8_0
+-    case 10:  // Q2_K
+-    case 12:  // Q4_K
+     case 13:  // Q5_K
+     case 14:  // Q6_K
+     case 20:  // IQ4_NL
+-    case 39:  // MXFP4
+     case 43:  // MXFP8
+       return true;
+     default:
+diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deepseek41flash/runtime/v41_decode.cpp
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-22 16:56:22.344437750 -0600
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-22 16:55:23.120909547 -0600
+@@ -4809,13 +4809,30 @@
+         d->engine, rows + (uint64_t)t0 * DS41_ENGRAM_COLS, m, out,
+         sh.engram_reuse[set][slot]);
+   };
++  /* On every exit path, drain every submitted ticket before `engram_rows`
++   * and the pinned host rows go out of scope: workers hold pointers to
++   * both until their job completes. */
++  struct DrainEngramTickets {
++    EngramPool* pool;
++    std::vector<uint64_t>* ids;
++    ~DrainEngramTickets() {
++      for (uint64_t& ticket : *ids) {
++        if (!ticket) continue;
++        const uint64_t waiting = ticket;
++        ticket = 0;
++        (void)pool->Wait(waiting);
++      }
++    }
++  } drain{&sh.engram_pool, &tickets};
+   if (!slices.empty()) submit(0);
+   if (slices.size() > 1) submit(1);
+   const uint64_t row_bytes = (uint64_t)kEngramIn * sizeof(float);
+   for (size_t i = 0; i < slices.size(); i++) {
+     const auto [t0, m] = slices[i];
+     const int set = (int)(i & 1);
+-    if (!sh.engram_pool.Wait(tickets[i])) return false;
++    const uint64_t ticket = tickets[i];
++    tickets[i] = 0;
++    if (!sh.engram_pool.Wait(ticket)) return false;
+     static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, t0);
+     d->pos = pos0 + t0;
+     HostRows src = engram_host_rows(sh, set, slot);
+@@ -5000,12 +5017,13 @@
+       float* gh = sh.wide.h;
+       float* gh2 = sh.wide.h2;
+       float* gp0 = sh.wide.pre[0];
+-      float* tmp = sh.narrow.pre[1];
++      /* h2 is a wide buffer and is free once h has moved back; a narrow
++       * pre[1] temporary would overflow when kept > narrow capacity S. */
+       ok = copy_dev(gh2, gh + (uint64_t)skip * hd, (uint64_t)kept * hd) &&
+            copy_dev(gh, gh2, (uint64_t)kept * hd) &&
+-           copy_dev(tmp, gp0 + (uint64_t)skip * kHc,
++           copy_dev(gh2, gp0 + (uint64_t)skip * kHc,
+                     (uint64_t)kept * kHc) &&
+-           copy_dev(gp0, tmp, (uint64_t)kept * kHc);
++           copy_dev(gp0, gh2, (uint64_t)kept * kHc);
+     }
+     static_cast<Activations&>(*d) = sh.views;
+     d->pos = pos0 + skip;
+diff -ruN a/src/models/deepseek41flash/runtime/v41_session.cpp b/src/models/deepseek41flash/runtime/v41_session.cpp
+--- a/src/models/deepseek41flash/runtime/v41_session.cpp	2026-12-22 16:56:22.346612754 -0600
++++ b/src/models/deepseek41flash/runtime/v41_session.cpp	2026-12-22 16:56:06.219041313 -0600
+@@ -690,8 +690,9 @@
+                     float verify_scale = 1.0f) {
+   const auto& p = s->policy;
+   const float add_draft = drafted ? 0.0f : p.draft_ms;
++  const float baseline_cost = p.verify_ms[0] * verify_scale;
+   uint32_t best_w = 0;
+-  float best = 1.0f / std::max(p.verify_ms[0], 1.0f), best_expected = 1.0f,
++  float best = 1.0f / std::max(baseline_cost, 1.0f), best_expected = 1.0f,
+         expected = 1.0f, reach = 1.0f;
+   for (uint32_t w = 1; w <= limit; w++) {
+     reach *= accept[w - 1];
+@@ -706,7 +707,7 @@
+   }
+   if (gain)
+     *gain =
+-        best_w ? std::max(0.0f, best_expected * p.verify_ms[0] -
++        best_w ? std::max(0.0f, best_expected * baseline_cost -
+                                     (p.verify_ms[best_w] * verify_scale +
+                                      add_draft))
+                : 0.0f;
+diff -ruN a/src/models/deepseek41flash/tests/shard_layout_test.cpp b/src/models/deepseek41flash/tests/shard_layout_test.cpp
+--- a/src/models/deepseek41flash/tests/shard_layout_test.cpp	2026-12-22 16:56:22.322330751 -0600
++++ b/src/models/deepseek41flash/tests/shard_layout_test.cpp	2026-12-22 16:56:16.584297769 -0600
+@@ -270,16 +270,36 @@
+ }
+ 
+ void BadEngramType() {
+-  std::vector<ShardSpec> specs = {
+-      Backbone(0, 2, 2),
+-      Engram(1, 2, 2, /*rows=*/768022850, /*type=*/0 /* F32 */)};
++  for (std::uint32_t type : {0u /* F32 */, 10u /* Q2_K unsupported by row decoder */}) {
++    std::vector<ShardSpec> specs = {
++        Backbone(0, 2, 2),
++        Engram(1, 2, 2, /*rows=*/768022850, /*type=*/type)};
++    const std::vector<std::string> paths = WriteSplit(specs);
++    deepriver::LayoutPlan plan;
++    std::string error;
++    Expect(!deepriver::DiscoverLayout(paths, &plan, &error),
++           "an unsupported Engram table type is rejected");
++    Expect(error.find("unsupported GGUF type") != std::string::npos,
++           "type message");
++    Remove(paths);
++  }
++}
++
++void LargeMetadataString() {
++  ShardSpec table = Engram(1, 2, 2);
++  std::vector<std::uint8_t> raw;
++  PutString(raw, "general.description");
++  PutU32(raw, 8);  // string value
++  const std::string big(100000, 'x');  // > 64 KiB metadata value
++  PutU64(raw, big.size());
++  raw.insert(raw.end(), big.begin(), big.end());
++  table.kv_extra.push_back(std::string(raw.begin(), raw.end()));
++  std::vector<ShardSpec> specs = {Backbone(0, 2, 2), table};
+   const std::vector<std::string> paths = WriteSplit(specs);
+   deepriver::LayoutPlan plan;
+   std::string error;
+-  Expect(!deepriver::DiscoverLayout(paths, &plan, &error),
+-         "an F32 Engram table is rejected");
+-  Expect(error.find("unsupported GGUF type") != std::string::npos,
+-         "type message");
++  Expect(deepriver::DiscoverLayout(paths, &plan, &error),
++         "a large skipped metadata string is accepted");
+   Remove(paths);
+ }
+ 
+@@ -346,6 +366,7 @@
+   SplitCountMismatch();
+   TensorCountMismatch();
+   BadEngramType();
++  LargeMetadataString();
+   OnlyEngram();
+   ExternalEngram();
+   NotGguf();
