@@ -28,7 +28,9 @@ if [[ -f "$PROJECT_DIR/deps/env.sh" ]]; then
 fi
 if ! cargo --version >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
   toolchain="$(rustup toolchain list 2>/dev/null | awk '/^[0-9]/{print $1; exit}')"
-  [[ -n "$toolchain" ]] && export RUSTUP_TOOLCHAIN="$toolchain"
+  if [[ -n "$toolchain" ]]; then
+    export RUSTUP_TOOLCHAIN="$toolchain"
+  fi
 fi
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
