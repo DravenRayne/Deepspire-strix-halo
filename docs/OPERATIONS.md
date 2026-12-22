@@ -34,7 +34,7 @@ stay quoted.
 | `STREAM_EXPERTS` | `1` | stream routed experts |
 | `ALLOW_COEXIST` | `0` | allow starting beside other GPU work |
 | `COEXIST_GTT_LIMIT_GIB` | `4` | foreign GTT that triggers the gate |
-| `CACHE_DISK` | `cache/` | persistent prompt cache; empty disables |
+| `CACHE_DISK` | `cache/` | persistent prompt cache directory; empty/unset uses `<project>/cache`, while `off`/`none`/`no`/`0` disables persistence |
 | `CACHE_DISK_BYTES` | `34359738368` | retained disk-cache budget (32 GiB) |
 | `CACHE_RAM_BYTES` | `4294967296` | RAM prompt-cache cap (explicit, so it cannot steal the expert cache) |
 | `THINK` | `auto` | `on`/`off`/`auto` |
@@ -48,9 +48,15 @@ stay quoted.
 | `EXTRA_ARGS` | empty | appended verbatim to the server command |
 | `DEEPRIVER_CONSTRUCT` | empty | optional path to a text file read once per process and prepended to the initial system block by the chat formatter; unset uses the stock prompt; unreadable/empty fails with HTTP 400 |
 
-An environment variable of the same name wins over the file. A role file can
-also set `DEEPRIVER_BASE_CONFIG` to inherit the reviewed defaults and override a
-few keys; `config/deepriver.validation.env` does exactly that.
+Configuration files are sourced in order: the optional base file named by
+`DEEPRIVER_BASE_CONFIG`, the selected config file, then the untracked
+`config/deepriver.local.env` overlay. Later files override earlier ones, and
+values in the files override same-named variables from the caller's
+environment; variables not set by any file keep the caller's value (CLI flags
+such as `--context` and `--allow-coexist`, and `DEEPRIVER_MEMORY_PROFILE`, are
+applied after configuration). `start.sh` and `stop.sh` share this loader. A
+role file can set `DEEPRIVER_BASE_CONFIG` to inherit the reviewed defaults and
+override a few keys; `config/deepriver.validation.env` does exactly that.
 
 ---
 
@@ -152,6 +158,7 @@ printed and the start fails.
 ./stop.sh --status        # is the tracked instance running?
 ./stop.sh                 # SIGTERM, wait, SIGKILL only if verified
 ./stop.sh --timeout 300
+./stop.sh --force         # skip the grace period; SIGKILL immediately
 ```
 
 Identity is checked before any signal: the pid must exist, the recorded start

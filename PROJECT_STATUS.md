@@ -8,8 +8,10 @@ say so. Nothing here is a promise.
 
 - **Repository:** <https://github.com/DravenRayne/Deepspire-strix-halo> (fork of
   <https://github.com/BlackRiver-AI/DeepRiver-Flash-Server>).
-- **Release:** **v0.6.0** — first Deepspire Strix Halo release, 2026-12-22:
-  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0>.
+- **Release:** **v0.6.1** — bugfix update for launcher, preflight, benchmark and
+  CI tooling (engine/patches/binary unchanged), 2026-12-22:
+  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1>
+  (first release: `v0.6.0`).
 - **Supported target (one profile, one hardware target):** DeepSeek V4.1 Flash
   1214 with the pinned AtomicChat IQ2_XXS backbone + embedded IQ4_NL Engram
   (revision `253fc5128d161f8824a2f3a52f7335dfdf71685f`), MRE IQ2_XXS padded

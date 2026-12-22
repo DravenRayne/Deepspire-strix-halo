@@ -14,6 +14,54 @@ base four-patch series; the Deepspire fork adds patch `0005` (optional construct
 hook) and nine local Strix Halo patches for **14 patches total** in `patches/`.
 The checkpoint is AtomicChat's quantization of DeepSeek's model.
 
+## [0.6.1] - 2026-12-22 (bugfix update)
+
+Release: <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1>
+
+Bugfix release for the launcher, preflight, benchmark harness and test/CI
+tooling; the engine, 14-patch series, model manifest and release binary are
+unchanged. Addresses the Deepspire review findings (no engine change; no new
+model measurements).
+
+### Fixed
+- **Preflight:** validate the enabled `DSPARK_MODEL` / `MMPROJ_MODEL` paths
+  instead of always checking the manifest's optional dspark/mmproj entries;
+  skip disabled optional roles and report empty enabled paths.
+- **Launcher configuration:** shared `scripts/load-config.sh` used by both
+  `start.sh` and `stop.sh`, so `DEEPRIVER_BASE_CONFIG` and the local overlay
+  are honored by `stop.sh`; `stop.sh --force` now sends SIGKILL immediately.
+- **build-watch:** propagate Ninja's non-zero exit status instead of exiting 0.
+- **CI and build:** GitHub checks now run `tests/test_tools.py` and
+  `scripts/test-loader.sh`; `BUILD_TESTS=1 scripts/build.sh` no longer
+  discards test-target build failures and runs the CTest tests; `build.sh`
+  honors `CMAKE_HIP_ARCHITECTURES` (default `gfx1151`).
+- **Benchmarks:** `bench/bench.py` retains streamed `reasoning_content`;
+  `benchmarks/campaign.py` records `reasoning_sha256` and `output_sha256`
+  covering both content and reasoning (existing `text_sha256` remains
+  content-only); standalone prefill benchmarks use a unique prefix and
+  `cache_prompt: false`.
+- **Smaller fixes:** `start.sh --list-profiles` no longer emits spurious
+  ERR-trap messages for missing optional model directories;
+  `scripts/validate-native-smoke.sh` has an EXIT/INT/TERM cleanup trap;
+  `scripts/convert-native.sh` creates and checks the output directory's
+  filesystem.
+
+### Changed
+- Documentation drift corrected: `ROADMAP.md` and `docs/BUILD.md` reference the
+  current 14-patch series; `docs/HARDWARE.md` includes the Session 9
+  thermal/power measurements (DR-11); `docs/OPERATIONS.md` and
+  `docs/KNOWN_ISSUES.md` document that an empty `CACHE_DISK` means the project
+  cache while `off`/`none`/`no`/`0` disables persistence, and clarify
+  configuration precedence.
+
+### Validation
+- `python3 tests/test_tools.py`: all passed, including new regressions for
+  preflight optional paths, base-config stopping, build-watch exit propagation,
+  quiet `--list-profiles`, reasoning retention/hash and cache-busted prefill.
+- `scripts/test-loader.sh`: loader tests OK.
+- `scripts/check-publication.sh --history`: publication gate OK.
+- No engine binary or patch changes; no benchmark numbers changed.
+
 ## [0.6.0] - 2026-12-22 (first Deepspire Strix Halo release)
 
 Release: <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0>

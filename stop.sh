@@ -9,6 +9,7 @@
 #   ./stop.sh              # graceful SIGTERM, then SIGKILL only if needed
 #   ./stop.sh --status     # report whether the tracked instance is running
 #   ./stop.sh --timeout 60
+#   ./stop.sh --force      # skip the grace period; send SIGKILL immediately
 set -Eeuo pipefail
 
 PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
@@ -36,17 +37,11 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ -r "$CONFIG_FILE" ]]; then
-  set -a
-  # shellcheck source=/dev/null
-  source "$CONFIG_FILE"
-  set +a
-fi
-local_config="$PROJECT_DIR/config/deepriver.local.env"
-if [[ -r "$local_config" ]]; then
-  set -a
-  # shellcheck source=/dev/null
-  source "$local_config"
-  set +a
+  # shellcheck source=scripts/load-config.sh
+  source "$PROJECT_DIR/scripts/load-config.sh"
+  deepriver_load_config "$PROJECT_DIR" "$CONFIG_FILE" stop.sh || exit $?
+else
+  echo "stop.sh: configuration not readable: $CONFIG_FILE (using defaults)" >&2
 fi
 : "${SERVER_BINARY:=$PROJECT_DIR/bin/gufo}"
 : "${RUN_DIR:=$PROJECT_DIR/run}"
@@ -118,11 +113,12 @@ if [[ "$STATUS_ONLY" == 1 ]]; then
   exit 0
 fi
 
-echo "DeepRiver pid $PID: requesting graceful shutdown (SIGTERM)"
-echo "  pending prompt-cache writes are allowed to finish"
 if [[ "$FORCE" == 1 ]]; then
-  kill -TERM "$PID" 2>/dev/null || true
+  echo "DeepRiver pid $PID: forced shutdown (SIGKILL)"
+  kill -KILL "$PID" 2>/dev/null || true
 else
+  echo "DeepRiver pid $PID: requesting graceful shutdown (SIGTERM)"
+  echo "  pending prompt-cache writes are allowed to finish"
   kill -TERM "$PID" 2>/dev/null || true
 fi
 

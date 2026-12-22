@@ -25,14 +25,16 @@ EXPECTED_NEED_BYTES=$((315 * 1024 * 1024 * 1024))   # ~299 GB weights + slack
 [[ -r "$BASE" ]] || { echo "convert-native: base GGUF missing: $BASE" >&2; exit 2; }
 [[ -x "$CONVERTER" || -r "$CONVERTER" ]] || { echo "convert-native: converter missing" >&2; exit 2; }
 
-avail="$(df -B1 --output=avail "$(dirname "$NATIVE_OUT")" | tail -1 | tr -d ' ')"
+# Create the output directory first so df checks the filesystem that will
+# actually hold the shards (NATIVE_OUT may itself be a mount point).
+mkdir -p "$NATIVE_OUT"
+avail="$(df -B1 --output=avail "$NATIVE_OUT" | tail -1 | tr -d ' ')"
 if (( avail < EXPECTED_NEED_BYTES )); then
   echo "convert-native: need ~$((EXPECTED_NEED_BYTES/1024/1024/1024)) GiB free, have $((avail/1024/1024/1024)) GiB" >&2
   echo "  free space or set NATIVE_OUT to a larger filesystem; nothing was downloaded" >&2
   exit 3
 fi
 
-mkdir -p "$NATIVE_OUT"
 echo "base:    $BASE"
 echo "output:  $NATIVE_OUT"
 echo "free:    $((avail/1024/1024/1024)) GiB"

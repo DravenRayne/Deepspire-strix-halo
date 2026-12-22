@@ -5,13 +5,19 @@ No model, no GPU, no dependencies beyond the standard library.
 Run: python3 tests/test_tools.py
 """
 
+import json
 import os
+import shutil
 import struct
+import subprocess
 import sys
 import tempfile
+import types
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
+sys.path.insert(0, os.path.join(ROOT, "bench"))
+sys.path.insert(0, os.path.join(ROOT, "benchmarks"))
 
 import gguf_inspect  # noqa: E402
 import memory_budget  # noqa: E402
@@ -136,6 +142,233 @@ def test_env_parser():
     check(env["PORT"] == "9000", "env export")
 
 
+def test_preflight_optional_files():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = os.path.join(tmp, "home")
+        os.makedirs(root)
+        with open(os.path.join(root, "backbone.gguf"), "wb") as f:
+            f.write(b"xxxx")
+        manifest = {"files": [
+            {"path": "backbone.gguf", "role": "backbone", "size": 4, "sha256": None},
+            {"path": "pinned-dspark.gguf", "role": "dspark", "size": 10, "sha256": None},
+            {"path": "pinned-mmproj.gguf", "role": "mmproj", "size": 20, "sha256": None},
+        ]}
+        problems, notes = preflight.check_files(manifest, root, "none")
+        check(problems == [], "disabled optional manifest roles are skipped")
+
+        custom_dspark = os.path.join(tmp, "DeepSeek-V4.1-Flash-1214-DSpark.gguf")
+        custom_mmproj = os.path.join(tmp, "custom-mmproj.gguf")
+        with open(custom_dspark, "wb") as f:
+            f.write(b"1234567")
+        with open(custom_mmproj, "wb") as f:
+            f.write(b"12345")
+        problems, notes = preflight.check_files(
+            manifest, root, "none",
+            {"dspark": custom_dspark, "mmproj": custom_mmproj})
+        check(problems == [], "selected custom optional files are accepted")
+        check(any("not the pinned manifest entry" in n for n in notes),
+              "selected custom optional path is noted")
+
+        problems, _ = preflight.check_files(
+            manifest, root, "none", {"dspark": os.path.join(tmp, "missing.gguf")})
+        check(any("missing dspark" in p for p in problems),
+              "missing selected dspark is blocked")
+
+        pinned_mmproj = os.path.join(root, "pinned-mmproj.gguf")
+        with open(pinned_mmproj, "wb") as f:
+            f.write(b"short")
+        problems, _ = preflight.check_files(
+            manifest, root, "none", {"mmproj": pinned_mmproj})
+        check(any("mmproj" in p and "pinned" in p for p in problems),
+              "selected pinned optional file size is still checked")
+
+
+def write_file(path, content, mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    if mode is not None:
+        os.chmod(path, mode)
+
+
+def test_stop_honors_base_config():
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = os.path.join(tmp, "proj")
+        os.makedirs(os.path.join(proj, "scripts"))
+        os.makedirs(os.path.join(proj, "config"))
+        shutil.copy2(os.path.join(ROOT, "stop.sh"), os.path.join(proj, "stop.sh"))
+        shutil.copy2(os.path.join(ROOT, "scripts", "load-config.sh"),
+                     os.path.join(proj, "scripts", "load-config.sh"))
+        run_dir = os.path.join(tmp, "custom-run")
+        os.makedirs(run_dir)
+        write_file(os.path.join(proj, "config", "base.env"),
+                   f'RUN_DIR="{run_dir}"\nSERVER_BINARY="{sys.executable}"\n')
+        write_file(os.path.join(proj, "config", "role.env"),
+                   "DEEPRIVER_BASE_CONFIG=config/base.env\n")
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)", "serve"])
+        try:
+            with open(f"/proc/{proc.pid}/stat", encoding="utf-8") as f:
+                starttime = f.read().split()[21]
+            write_file(os.path.join(run_dir, "deepriver.pid"), f"{proc.pid}\n")
+            write_file(os.path.join(run_dir, "deepriver.process.json"),
+                       json.dumps({"starttime": starttime,
+                                   "binary": sys.executable}))
+            result = subprocess.run(
+                ["bash", os.path.join(proj, "stop.sh"),
+                 "--config", os.path.join(proj, "config", "role.env"), "--status"],
+                capture_output=True, text=True, timeout=10)
+            check(result.returncode == 0, "stop --status with base config succeeds")
+            check(f"DeepRiver is running: pid {proc.pid}" in result.stdout,
+                  "stop.sh honors base-config RUN_DIR")
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def test_build_watch_propagates_failure():
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = os.path.join(tmp, "proj")
+        os.makedirs(os.path.join(proj, "scripts"))
+        os.makedirs(os.path.join(proj, "build", "out"))
+        shutil.copy2(os.path.join(ROOT, "scripts", "build-watch.sh"),
+                     os.path.join(proj, "scripts", "build-watch.sh"))
+        bindir = os.path.join(tmp, "bin")
+        os.makedirs(bindir)
+        write_file(os.path.join(bindir, "ninja"),
+                   "#!/usr/bin/env bash\necho fake-ninja\nexit 42\n", 0o755)
+        write_file(os.path.join(bindir, "nice"),
+                   "#!/bin/sh\nshift 2\nexec \"$@\"\n", 0o755)
+        write_file(os.path.join(bindir, "ionice"),
+                   "#!/bin/sh\n[ \"$1\" = \"-c3\" ] && shift\nexec \"$@\"\n", 0o755)
+        env = os.environ.copy()
+        env["PATH"] = bindir + os.pathsep + env["PATH"]
+        env["SAMPLE_SECONDS"] = "0.05"
+        env["UPGRADE_AFTER"] = "999999"
+        result = subprocess.run(
+            ["bash", os.path.join(proj, "scripts", "build-watch.sh")],
+            env=env, capture_output=True, text=True, timeout=20)
+        check(result.returncode == 42,
+              f"build-watch returns ninja status (got {result.returncode})")
+        check("ninja exited rc=42" in result.stdout,
+              "build-watch logs the ninja failure")
+
+
+def test_list_profiles_no_spurious_errors():
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = os.path.join(tmp, "proj")
+        os.makedirs(os.path.join(proj, "config"))
+        os.makedirs(os.path.join(proj, "scripts"))
+        shutil.copy2(os.path.join(ROOT, "start.sh"),
+                     os.path.join(proj, "start.sh"))
+        shutil.copy2(os.path.join(ROOT, "scripts", "load-config.sh"),
+                     os.path.join(proj, "scripts", "load-config.sh"))
+        shutil.copy2(os.path.join(ROOT, "config", "model-profiles.json"),
+                     os.path.join(proj, "config", "model-profiles.json"))
+        write_file(os.path.join(proj, "config", "deepriver.env"),
+                   'MODEL_ROOT="/nonexistent/models/IQ2_XXS"\n'
+                   'MODEL_HOME="/nonexistent/models"\n')
+        result = subprocess.run(
+            ["bash", os.path.join(proj, "start.sh"), "--list-profiles"],
+            capture_output=True, text=True, timeout=20)
+        check(result.returncode == 0,
+              "--list-profiles succeeds with missing optional model dirs")
+        check("failed at line" not in result.stderr,
+              "--list-profiles emits no ERR-trap messages")
+        check("flash" in result.stdout, "--list-profiles prints the profile table")
+
+
+def test_bench_stream_retains_reasoning():
+    import bench as harness
+
+    class FakeResponse:
+        def __init__(self, lines):
+            self.lines = lines
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __iter__(self):
+            return iter(self.lines)
+
+    events = [
+        b'data: {"choices":[{"delta":{"reasoning_content":"think"}}]}\n',
+        b'data: {"choices":[{"delta":{"content":"answer"}}]}\n',
+        b'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}\n',
+        b'data: [DONE]\n',
+    ]
+    original = harness.urllib.request.urlopen
+    harness.urllib.request.urlopen = lambda *a, **k: FakeResponse(events)
+    try:
+        result = harness.stream("http://example.invalid", {"model": "m"})
+    finally:
+        harness.urllib.request.urlopen = original
+    check(result["chunks"] == 2, "stream counts content and reasoning chunks")
+    check(result["text"] == "answer", "stream retains content")
+    check(result["reasoning_content"] == "think", "stream retains reasoning content")
+
+
+def test_campaign_hashes_reasoning():
+    import campaign
+
+    def fake_request(reply):
+        def request(_payload):
+            return {
+                "first_token_s": 0.1, "total_s": 0.2,
+                "text": "answer", "reasoning_content": reply,
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2,
+                          "draft_tokens": 0, "draft_tokens_accepted": 0},
+            }
+        return request
+
+    original = campaign.request
+    try:
+        campaign.request = fake_request("think A")
+        a = campaign.decode_record("x", "prompt", 2, 0.0)
+        campaign.request = fake_request("think B")
+        b = campaign.decode_record("x", "prompt", 2, 0.0)
+    finally:
+        campaign.request = original
+    check(a["text_sha256"] == b["text_sha256"], "content hash unchanged by reasoning")
+    check(a["reasoning_sha256"] != b["reasoning_sha256"],
+          "campaign records reasoning hash")
+    check(a["output_sha256"] != b["output_sha256"],
+          "campaign output hash covers reasoning changes")
+
+
+def test_prefill_payload_is_cache_busted():
+    import bench as harness
+
+    prompts = []
+
+    def fake_stream(_url, payload, timeout=1200):
+        prompts.append(payload)
+        return {"first_token_s": 0.5, "total_s": 0.6,
+                "usage": {"prompt_tokens": 100}}
+
+    original = harness.stream
+    harness.stream = fake_stream
+    try:
+        args = types.SimpleNamespace(prompt_tokens=100)
+        harness.one("http://example.invalid", "m", "prefill", args)
+        harness.one("http://example.invalid", "m", "prefill", args)
+    finally:
+        harness.stream = original
+    check(len(prompts) == 2, "prefill benchmark issues both requests")
+    check(all(p.get("cache_prompt") is False for p in prompts),
+          "prefill benchmark disables prompt caching")
+    contents = [p["messages"][0]["content"] for p in prompts]
+    check(contents[0] != contents[1], "prefill benchmark uses a unique prefix")
+    check(all(c.startswith("[bench ") for c in contents),
+          "prefill benchmark prefixes prompts with its unique tag")
+
+
 def test_model_accounting():
     with tempfile.TemporaryDirectory() as tmp:
         # two shards: shard 1 has dense + experts, shard 2 is the Engram table
@@ -244,6 +477,13 @@ def main():
     test_kv_accounting()
     test_profiles()
     test_env_parser()
+    test_preflight_optional_files()
+    test_stop_honors_base_config()
+    test_build_watch_propagates_failure()
+    test_list_profiles_no_spurious_errors()
+    test_bench_stream_retains_reasoning()
+    test_campaign_hashes_reasoning()
+    test_prefill_payload_is_cache_busted()
     test_model_accounting()
     test_v05_budget_constants()
     if failures:

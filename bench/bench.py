@@ -64,6 +64,7 @@ def stream(url: str, payload: dict, timeout: float = 1200) -> dict:
     chunks = 0
     usage = {}
     text = []
+    reasoning = []
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw in resp:
             line = raw.decode("utf-8", "replace").strip()
@@ -80,11 +81,16 @@ def stream(url: str, payload: dict, timeout: float = 1200) -> dict:
                 usage = event["usage"]
             for choice in event.get("choices", []):
                 delta = choice.get("delta") or {}
-                if delta.get("content") or delta.get("reasoning_content"):
+                content_delta = delta.get("content")
+                reasoning_delta = delta.get("reasoning_content")
+                if content_delta or reasoning_delta:
                     if first is None:
                         first = time.perf_counter()
                     chunks += 1
-                    text.append(delta.get("content") or "")
+                    if content_delta:
+                        text.append(content_delta)
+                    if reasoning_delta:
+                        reasoning.append(reasoning_delta)
     end = time.perf_counter()
     return {
         "first_token_s": None if first is None else first - start,
@@ -92,17 +98,22 @@ def stream(url: str, payload: dict, timeout: float = 1200) -> dict:
         "chunks": chunks,
         "usage": usage,
         "text": "".join(text),
+        "reasoning_content": "".join(reasoning),
     }
 
 
 def one(base: str, model: str, mode: str, args) -> dict:
     url = base.rstrip("/") + "/v1/chat/completions"
     if mode == "prefill":
+        # Unique prefix + explicit cache_prompt:false keep repeated runs from
+        # measuring a prompt-cache restore instead of fresh prefill.
+        text = f"[bench {uuid.uuid4().hex}]\n" + make_text(args.prompt_tokens) + "\nReply with OK."
         payload = {
             "model": model,
-            "messages": [{"role": "user", "content": make_text(args.prompt_tokens) + "\nReply with OK."}],
+            "messages": [{"role": "user", "content": text}],
             "temperature": 0,
             "max_tokens": 1,
+            "cache_prompt": False,
         }
         r = stream(url, payload)
         prompt = r["usage"].get("prompt_tokens", 0)

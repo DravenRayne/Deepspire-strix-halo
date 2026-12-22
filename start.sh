@@ -66,42 +66,11 @@ trap 'rc=$?; echo "start.sh: failed at line $LINENO (exit $rc)" >&2' ERR
 
 # --- configuration ---------------------------------------------------------
 
-if [[ ! -r "$CONFIG_FILE" ]]; then
-  echo "start.sh: configuration not found: $CONFIG_FILE" >&2
-  exit 2
-fi
-# An optional base file (DEEPRIVER_BASE_CONFIG) is sourced first so a small
-# role file can override the reviewed defaults.
-base_config="$(sed -n 's/^DEEPRIVER_BASE_CONFIG=//p' "$CONFIG_FILE" | head -n1 | tr -d '"')"
-if [[ -n "$base_config" ]]; then
-  case "$base_config" in
-    /*) ;;
-    *) base_config="$PROJECT_DIR/$base_config" ;;
-  esac
-  if [[ -r "$base_config" ]]; then
-    set -a
-    # shellcheck source=/dev/null
-    source "$base_config"
-    set +a
-  else
-    echo "start.sh: base configuration not readable: $base_config" >&2
-    exit 2
-  fi
-fi
-set -a
-# shellcheck source=/dev/null
-source "$CONFIG_FILE"
-set +a
-
-# Optional untracked overlay, sourced last: keep this machine's model paths,
-# binary location and cache directories out of the published configuration.
-local_config="$PROJECT_DIR/config/deepriver.local.env"
-if [[ -r "$local_config" ]]; then
-  set -a
-  # shellcheck source=/dev/null
-  source "$local_config"
-  set +a
-fi
+# Load the optional base configuration (DEEPRIVER_BASE_CONFIG), the selected
+# file, and the untracked local overlay in the same order stop.sh does.
+# shellcheck source=scripts/load-config.sh
+source "$PROJECT_DIR/scripts/load-config.sh"
+deepriver_load_config "$PROJECT_DIR" "$CONFIG_FILE" start.sh || exit $?
 
 # A caller (BlackRiver Workspace) may request the stricter admission-aware
 # memory profile for this launch; direct CLI runs keep config/deepriver.env's
@@ -197,7 +166,9 @@ native_model_root() {
 }
 native_first_shard() {
   local r; r="$(native_model_root)"
-  find "$r" -maxdepth 1 -name '*-00001-of-*.gguf' -print 2>/dev/null | sort | head -n1
+  # Missing optional model directories are expected here; never let pipefail
+  # turn a failed probe into an ERR-trap message during --list-profiles.
+  find "$r" -maxdepth 1 -name '*-00001-of-*.gguf' -print 2>/dev/null | sort | head -n1 || true
 }
 turbo_model_root() {
   local r="${TURBO_MODEL_ROOT:-}"
@@ -208,7 +179,7 @@ turbo_model_root() {
 }
 turbo_first_shard() {
   local r; r="$(turbo_model_root)"
-  find "$r" -maxdepth 1 -name '*-00001-of-*.gguf' -print 2>/dev/null | sort | head -n1
+  find "$r" -maxdepth 1 -name '*-00001-of-*.gguf' -print 2>/dev/null | sort | head -n1 || true
 }
 profile_path() {
   # engram|adapter -> path, from the site configuration or the checkpoint layout.

@@ -269,8 +269,11 @@ python3 benchmarks/campaign.py --tag greedy-dspark --phase decode      # DSPARK_
 python3 benchmarks/campaign.py --tag greedy-nodspark --phase decode
 ```
 
-Each measured record carries `text_sha256`; identical per workload name means
-identical text. The comparison script is in
+Each measured record carries `text_sha256` (content only), `reasoning_sha256`
+(reasoning content) and `output_sha256` (both fields in a structured
+representation, added in the v0.6.1 bugfix). Compare `output_sha256` per
+workload name so changes confined to reasoning are not missed; older records
+predating `output_sha256` carry only `text_sha256`. The comparison script is in
 [VALIDATION.md](VALIDATION.md) section 6.
 
 The published evidence is the pair
@@ -465,7 +468,9 @@ sanitized before publishing. This documentation uses `/opt/deepriver` and
 | `draft_acceptance_pct` | `100 * accepted / drafted`, null when no drafts |
 | `effective_tokens_per_round` | `generated / (drafted / 6)`, a rough rounds estimate |
 | `sampling` | `{temperature, max_tokens}` |
-| `text_sha256`, `text_excerpt` | output identity and a 160-character excerpt |
+| `text_sha256`, `text_excerpt` | content identity and a 160-character excerpt |
+| `reasoning_sha256`, `reasoning_excerpt` | reasoning-content identity and excerpt |
+| `output_sha256` | combined content + reasoning identity (use for equivalence checks) |
 | `repeat`, `phase` | run index and `warmup` / `measured` |
 
 **prefill**

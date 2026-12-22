@@ -148,9 +148,9 @@ request).
 this competes with expert streaming, which is the throughput-critical path.
 
 **Workaround.** The retained budget is capped at 32 GiB (`CACHE_DISK_BYTES`).
-Set `CACHE_DISK=` (empty) in `config/deepriver.env` to disable persistence
-entirely; sessions then only restore from RAM. There is no "write on idle only"
-switch.
+Set `CACHE_DISK=off` (or `none`/`no`/`0`) in `config/deepriver.env` to disable
+persistence entirely; an empty value means the project cache, not disabled.
+Sessions then only restore from RAM. There is no "write on idle only" switch.
 
 **Tracking.** DR-05.
 

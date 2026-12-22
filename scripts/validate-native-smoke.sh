@@ -13,12 +13,36 @@ OUT="${NATIVE_OUT:-/opt/models/DeepSeek-V4.1-Flash-1214-Native-Lossless}"
 [[ "$("$PROJECT_DIR/start.sh" --list-profiles | awk '$1=="native"{print $5}')" == "yes" ]] || {
   echo "native profile is not available; see ./start.sh --list-profiles" >&2; exit 2; }
 
-"$PROJECT_DIR/start.sh" --yes --config "$CONFIG" --profile native --context 32768 >/tmp/deepriver-native-start.log 2>&1 &
+SERVER_STARTED=0
+cleanup() {
+  local rc=$?
+  trap - EXIT INT TERM
+  if [[ "$SERVER_STARTED" == 1 ]]; then
+    echo "validate-native-smoke: stopping the server left running" >&2
+    "$PROJECT_DIR/stop.sh" --timeout 120 >/dev/null 2>&1 || true
+  fi
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+if ! "$PROJECT_DIR/start.sh" --yes --config "$CONFIG" --profile native --context 32768 >/tmp/deepriver-native-start.log 2>&1; then
+  tail -20 /tmp/deepriver-native-start.log >&2
+  echo "native server failed to start" >&2
+  exit 1
+fi
+SERVER_STARTED=1
+ready=0
 for _ in $(seq 1 180); do
-  if curl -fsS --max-time 3 "$BASE/ready" >/dev/null 2>&1; then break; fi
+  if curl -fsS --max-time 3 "$BASE/ready" >/dev/null 2>&1; then ready=1; break; fi
   sleep 5
 done
-curl -fsS --max-time 5 "$BASE/ready" >/dev/null || { tail -20 /tmp/deepriver-native-start.log; echo "native server did not become ready" >&2; exit 1; }
+if [[ "$ready" != 1 ]]; then
+  tail -20 /tmp/deepriver-native-start.log >&2
+  echo "native server did not become ready" >&2
+  exit 1
+fi
 
 curl -sS --max-time 300 "$BASE/v1/chat/completions" -H 'Content-Type: application/json' -d '{
   "model":"DeepRiver-V4.1-Flash-Native",
@@ -34,3 +58,4 @@ print("prefill_ms:",round(u.get("gufo",{}).get("prefill_ms",0),1),
       "prompt:",u.get("prompt_tokens"),"completion:",u.get("completion_tokens"))
 '
 "$PROJECT_DIR/stop.sh" --timeout 120 | tail -2
+SERVER_STARTED=0

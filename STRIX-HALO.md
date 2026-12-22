@@ -111,6 +111,8 @@ lookup shadow views) and rejected the rest after measurement:
 
 **Release v0.6.0** (first Deepspire Strix Halo release):
 <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0>.
+**Bugfix v0.6.1** (launcher, preflight, benchmark and CI fixes; engine
+unchanged): <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1>.
 
 A fresh Session 15 clean-tree rebuild (`scripts/prepare-source.sh` →
 `BUILD_TESTS=1 JOBS=8 scripts/build.sh`, fresh `build/out`) produced `bin/gufo`

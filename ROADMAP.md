@@ -29,7 +29,9 @@ The measurements behind this table are in
 
 ## P0. DSpark BF16 grouped attention output projection
 
-**Status:** done. Patch `patches/0002-dspark-bf16-grouped-projection.patch`.
+**Status:** done. Current series:
+`patches/0004-dspark-session-and-engram-identity.patch` (DSpark BF16 grouped
+projection and adaptive depth).
 
 **Problem.** The DSpark drafter uses a BF16 grouped attention output
 projection. The upstream single-token BF16 matmul does not cover the grouped
@@ -58,8 +60,10 @@ against `artifacts/v0.2/nodspark-greedy.json`, and the campaign records in
 
 ## P1. Persistent wide prefill workspace
 
-**Status:** done. Patch
-`patches/0003-wide-prefill-persistent-mapping.patch`.
+**Status:** done. Current series:
+`patches/0003-streaming-waves-and-wide-prefill.patch` and
+`patches/0004-dspark-session-and-engram-identity.patch` (wide-prefill policy;
+upstream Gufo 0.43 later added partial-mapped wide prefill).
 
 **Problem.** The wide prefill rows are a large GPU mapping. On unified memory
 the first mapping after the expert cache has filled can take minutes; 0.1.0

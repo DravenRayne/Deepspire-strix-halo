@@ -162,7 +162,13 @@ def decode_record(name: str, prompt: str, max_tokens: int, temperature: float) -
         ),
         "sampling": {"temperature": temperature, "max_tokens": max_tokens},
         "text_sha256": hashlib.sha256(r["text"].encode()).hexdigest(),
+        "reasoning_sha256": hashlib.sha256(
+            r.get("reasoning_content", "").encode()).hexdigest(),
+        "output_sha256": hashlib.sha256(json.dumps(
+            {"content": r["text"], "reasoning_content": r.get("reasoning_content", "")},
+            sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest(),
         "text_excerpt": r["text"][:160],
+        "reasoning_excerpt": r.get("reasoning_content", "")[:160],
     }
 
 

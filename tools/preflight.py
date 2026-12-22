@@ -78,31 +78,75 @@ def file_sha256(path: str, chunk: int = 8 << 20) -> str:
     return digest.hexdigest()
 
 
-def check_files(manifest: dict, root: str, hash_mode: str) -> tuple[list, list]:
+OPTIONAL_ROLES = ("dspark", "mmproj")
+
+
+def check_one_file(path: str, label: str, pinned_size: int, pinned_sha: str | None,
+                   hash_mode: str, notes: list) -> str | None:
+    if not os.path.isfile(path) or not os.access(path, os.R_OK):
+        return f"missing {label}"
+    size = os.path.getsize(path)
+    if size != pinned_size:
+        return f"{label}: size {size} != pinned {pinned_size}"
+    if hash_mode == "full" and pinned_sha:
+        notes.append(f"hashing {label} (explicit --hash-mode full)")
+        digest = file_sha256(path)
+        if digest != pinned_sha:
+            return f"{label}: sha256 {digest} != pinned {pinned_sha}"
+        notes.append(f"{label}: sha256 matches the pinned revision")
+    elif hash_mode == "sample" and pinned_sha:
+        with open(path, "rb") as f:
+            head = hashlib.sha256(f.read(8 << 20)).hexdigest()[:16]
+            f.seek(max(0, size - (8 << 20)))
+            tail = hashlib.sha256(f.read(8 << 20)).hexdigest()[:16]
+        notes.append(f"{label}: head/tail {head}/{tail}")
+    return None
+
+
+def check_files(manifest: dict, root: str, hash_mode: str,
+                selected_optional: dict | None = None) -> tuple[list, list]:
+    """Check required manifest files and the actually selected optional files.
+
+    The dspark and mmproj manifest entries describe the reference files, but
+    the launcher can select a different drafter or projector (or disable them
+    entirely). Validate the selected paths rather than always checking the
+    manifest entries for files the engine will never open.
+    """
+    selected_optional = selected_optional or {}
     problems, notes = [], []
     for entry in manifest["files"]:
+        if entry.get("role") in OPTIONAL_ROLES:
+            continue
         path = os.path.join(root, entry["path"])
-        if not os.path.isfile(path):
-            problems.append(f"missing {entry['path']}")
+        problem = check_one_file(path, entry["path"], entry["size"],
+                                 entry.get("sha256"), hash_mode, notes)
+        if problem:
+            problems.append(problem)
+
+    for role in OPTIONAL_ROLES:
+        path = selected_optional.get(role, "")
+        if not path:
             continue
-        size = os.path.getsize(path)
-        if size != entry["size"]:
-            problems.append(
-                f"{entry['path']}: size {size} != pinned {entry['size']}")
-            continue
-        if hash_mode == "full" and entry.get("sha256"):
-            notes.append(f"hashing {entry['path']} (explicit --hash-mode full)")
-            digest = file_sha256(path)
-            if digest != entry["sha256"]:
-                problems.append(f"{entry['path']}: sha256 {digest} != pinned {entry['sha256']}")
+        matched = None
+        for entry in manifest["files"]:
+            if entry.get("role") != role:
+                continue
+            candidate = os.path.join(root, entry["path"])
+            if os.path.realpath(candidate) == os.path.realpath(path):
+                matched = entry
+                break
+        if matched is None:
+            if not os.path.isfile(path) or not os.access(path, os.R_OK):
+                problems.append(f"missing {role} file: {path}")
             else:
-                notes.append(f"{entry['path']}: sha256 matches the pinned revision")
-        elif hash_mode == "sample" and entry.get("sha256"):
-            with open(path, "rb") as f:
-                head = hashlib.sha256(f.read(8 << 20)).hexdigest()[:16]
-                f.seek(max(0, size - (8 << 20)))
-                tail = hashlib.sha256(f.read(8 << 20)).hexdigest()[:16]
-            notes.append(f"{entry['path']}: head/tail {head}/{tail}")
+                notes.append(
+                    f"{path}: {role} is not the pinned manifest entry; "
+                    "compatibility check validates its layout")
+            continue
+        problem = check_one_file(path, matched["path"], matched["size"],
+                                 matched.get("sha256"), hash_mode, notes)
+        if problem:
+            problems.append(problem)
     return problems, notes
 
 
@@ -235,6 +279,12 @@ def main(argv=None):
         "cache_disk": setting("CACHE_DISK", ""),
     }, "problems": [], "warnings": [], "notes": []}
 
+    if dspark_enabled and args.dspark is None and not dspark:
+        report["problems"].append("DSPARK_ENABLED=1 but DSPARK_MODEL is empty or disabled")
+    if vision_enabled and args.mmproj is None and not mmproj:
+        report["problems"].append("VISION_ENABLED=1 but MMPROJ_MODEL is empty or disabled")
+    if report["problems"]:
+        return finish(report, args, EXIT_MODEL)
     if not model_root or not os.path.isdir(model_root):
         report["problems"].append(f"model root not found: {model_root}")
         return finish(report, args, EXIT_MODEL)
@@ -290,7 +340,13 @@ def main(argv=None):
 
         # 1. Files.
         manifest_root = setting("MODEL_HOME", "") or os.path.dirname(model_root)
-        file_problems, file_notes = check_files(manifest, manifest_root, args.hash_mode)
+        selected_optional = {}
+        if dspark:
+            selected_optional["dspark"] = dspark
+        if mmproj:
+            selected_optional["mmproj"] = mmproj
+        file_problems, file_notes = check_files(
+            manifest, manifest_root, args.hash_mode, selected_optional)
         report["problems"].extend(file_problems)
         report["notes"].extend(file_notes)
         if file_problems:

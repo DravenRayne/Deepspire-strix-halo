@@ -134,19 +134,25 @@ The model files are immutable and are never copied or repacked by any script.
 
 ## 6. Thermals, power and sustained load
 
-**not measured yet.** No temperature, package power, clock or fan data was
-collected. The published decode and prefill figures come from short runs (128
-generated tokens per measurement, 6 measured runs per workload) on an otherwise
-idle machine.
+Measured on the reference machine on 2026-12-21 (Session 9); full methodology
+and raw records are in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) DR-11 and
+`benchmarks/data/20261221-*`.
 
-What that means for interpretation:
+* **Decode** (code/prose/reasoning, 128 tokens): 140–147 W PPT, edge
+  72–79 °C, 2885–2899 MHz sclk, 95–97% busy; `auto` and `high` DPM identical
+  within noise.
+* **Sustained fresh ~33K-token prefill** (28 back-to-back requests over 10 min):
+  holds ~140 W, ~2.66 GHz and ~1560–1570 tok/s for ~4.5 min, then steps to
+  ~119 W, ~2.53–2.56 GHz and ~1495–1507 tok/s for the rest. Edge temperature
+  falls from ~77 °C to 71–72 °C; CPU Tctl ~72 °C, GPU 100% busy. Max edge
+  85–87 °C transient, with no kernel thermal-throttle or GPU-reset events. The
+  step is a platform power/clock policy change, not edge thermal throttling.
+* **Idle:** `auto` 972 MHz / 16.1 W / 41 °C edge vs `high` 2900 MHz / 19.5 W /
+  52 °C edge.
 
-* Sustained throughput over tens of minutes is unknown. A fanless or
-  thermally-limited chassis may throttle where this machine did not.
-* No run in this repository was long enough to distinguish a steady state from
-  a burst.
-* If you measure on different hardware, record temperature and power alongside
-  tokens/s, or state that you did not.
+The published short-run decode and prefill figures are bursts relative to that
+sustained load. If you measure on different hardware, re-measure temperature
+and power alongside tokens/s.
 
 ---
 
@@ -204,4 +210,4 @@ profile constants.
 | Expert-cache hits and read volume | yes |
 | Load and seed time | yes; it is map- and read-bound |
 | 1M allocation feasibility | yes; KV is 1.14 GiB and the scratch is batch-sized |
-| Anything about thermals | yes, and it was never measured here either |
+| Anything about thermals | yes; measured on the reference machine (DR-11), re-measure on new hardware |

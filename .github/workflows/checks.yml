@@ -47,5 +47,11 @@ jobs:
             done
           done
 
+      - name: Run the CPU test suites
+        run: |
+          set -euo pipefail
+          python3 tests/test_tools.py
+          bash scripts/test-loader.sh
+
       - name: Run the publication gate
         run: ./scripts/check-publication.sh --history

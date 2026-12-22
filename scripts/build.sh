@@ -53,6 +53,7 @@ cargo --version >/dev/null 2>&1 || { echo "build.sh: no Rust toolchain (cargo)" 
 ROCM_PREFIX="${ROCM_PREFIX:-/opt/rocm}"
 HIP_COMPILER="$ROCM_PREFIX/llvm/bin/clang++"
 [[ -x "$HIP_COMPILER" ]] || HIP_COMPILER="$(command -v hipcc)"
+HIP_ARCH="${CMAKE_HIP_ARCHITECTURES:-gfx1151}"
 
 TESTS_CMAKE=OFF
 if [[ "$BUILD_TESTS" == 1 ]]; then TESTS_CMAKE=ON; fi
@@ -60,7 +61,7 @@ if [[ "$BUILD_TESTS" == 1 ]]; then TESTS_CMAKE=ON; fi
 CMAKE_ARGS=(
   -DCMAKE_BUILD_TYPE=RelWithDebInfo
   -DENGINE_ENABLE_HIP=ON
-  -DCMAKE_HIP_ARCHITECTURES=gfx1151
+  -DCMAKE_HIP_ARCHITECTURES="$HIP_ARCH"
   -DCMAKE_HIP_COMPILER="$HIP_COMPILER"
   -DCMAKE_PREFIX_PATH="${CMAKE_PREFIX_PATH:-};$ROCM_PREFIX"
   -DGUFO_EXTENSIONS=deepseek41flash
@@ -76,9 +77,12 @@ echo "building with $JOBS jobs (target gufo)"
 cmake --build "$BUILD_DIR" --target gufo --parallel "$JOBS"
 
 if [[ "$BUILD_TESTS" == 1 ]]; then
-  echo "building CPU tests"
-  cmake --build "$BUILD_DIR" --target deepseek41flash_tests --parallel "$JOBS" || true
-  cmake --build "$BUILD_DIR" --target expert_stream_test --parallel "$JOBS" || true
+  echo "building tests"
+  cmake --build "$BUILD_DIR" --target deepseek41flash_tests --parallel "$JOBS"
+  cmake --build "$BUILD_DIR" --target expert_stream_test --parallel "$JOBS"
+  echo "running tests"
+  ctest --test-dir "$BUILD_DIR" --output-on-failure \
+    -R '^(deepseek41flash\.|expert_stream_test$)'
 fi
 
 cmake --install "$BUILD_DIR"
@@ -100,7 +104,7 @@ cat >"$PROJECT_DIR/build/BUILD-INFO" <<EOF
 built_at=$(date -Iseconds)
 host=$(uname -srm)
 rocm=$ROCM_PREFIX
-hip_arch=gfx1151
+hip_arch=$HIP_ARCH
 jobs=$JOBS
 tests=$BUILD_TESTS
 upstream_commit=$(sed -n 's/^commit=//p' "$PROJECT_DIR/vendor/UPSTREAM")

@@ -75,6 +75,7 @@ NINJA_PID=""
 PHASE="start"
 JOBS="$START_JOBS"
 DONE=0
+EXIT_STATUS=0
 bad_samples=0
 
 launch() { # jobs
@@ -105,8 +106,14 @@ phase_started=$SECONDS
 
 while :; do
   if ! kill -0 "$NINJA_PID" 2>/dev/null; then
-    wait "$NINJA_PID" || { rc=$?; log "== ninja exited rc=$rc"; DONE=0; break; }
-    DONE=1
+    if wait "$NINJA_PID"; then
+      DONE=1
+    else
+      rc=$?
+      log "== ninja exited rc=$rc"
+      DONE=0
+      EXIT_STATUS=$rc
+    fi
     break
   fi
   sleep "$SAMPLE_SECONDS"
@@ -157,3 +164,4 @@ else
 fi
 sample "$JOBS" "final"
 log "== log: $LOG"
+exit "$EXIT_STATUS"

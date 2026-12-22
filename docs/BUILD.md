@@ -1,8 +1,9 @@
 # Build
 
-DeepRiver builds upstream Gufo (pinned) patched by `patches/0001`–`0004`, for
-`gfx1151`, with only the `deepseek41flash` model extension enabled. The build is
-isolated in `build/`; nothing is installed system-wide.
+DeepRiver builds upstream Gufo (pinned) patched by the 14-patch series
+(`patches/0001`–`0005` base DeepRiver patches plus nine local fork patches),
+for `gfx1151` by default, with only the `deepseek41flash` model extension
+enabled. The build is isolated in `build/`; nothing is installed system-wide.
 
 The binary described here has been built, installed and run: see
 `build/BUILD-INFO` and [VALIDATION.md](VALIDATION.md). The end-to-end procedure
@@ -77,8 +78,9 @@ Optional knobs:
 
 ```sh
 JOBS=16 scripts/build.sh             # parallelism (default min(nproc/2, 8))
-BUILD_TESTS=1 scripts/build.sh       # also build CTest binaries
+BUILD_TESTS=1 scripts/build.sh       # also build and run the CTest suites
 ROCM_PREFIX=/opt/rocm scripts/build.sh
+CMAKE_HIP_ARCHITECTURES=gfx1150 scripts/build.sh  # non-default gfx target
 ```
 
 What `build.sh` configures:
@@ -151,15 +153,23 @@ The series:
 
 | Patch | File | Area |
 | --- | --- | --- |
-| 0001 | `0001-loader-content-based-engram-discovery.patch` | `runtime/shard_layout.{h,cpp}`, `model_data.cpp`, tests |
-| 0002 | `0002-dspark-bf16-grouped-projection.patch` | `kernels/rocm/ds41_v41.{h,hip.cpp}`, `v41_dspark.cpp` |
-| 0003 | `0003-wide-prefill-persistent-mapping.patch` | `runner.cpp`, `runtime/v41_decode.cpp` |
-| 0004 | `0004-markov-drafter-bf16-q4.patch` | `kernels/rocm/ds41_gemv.hip.cpp`, `v41_dspark.cpp`, `model_data.cpp` |
-| 0005 | `0005-engram-io-instrumentation.patch` | `runtime/v41_decode.cpp` |
-| 0006 | `0006-lazy-vision-upload.patch` | `runner.cpp` |
+| 0001 | `0001-mxfp8-dense-kernels-and-mmx.patch` | MXFP8 dense kernels, indexer and logit-margin support |
+| 0002 | `0002-native-engram-shard-layout-and-store.patch` | Native Engram/shard layout discovery and store identity |
+| 0003 | `0003-streaming-waves-and-wide-prefill.patch` | Sub-expert waves, lookahead, stats/imatrix, 16-worker burst store |
+| 0004 | `0004-dspark-session-and-engram-identity.patch` | DSpark BF16/adaptive depth, Engram identity, lazy vision, wide-prefill policy |
+| 0005 | `0005-deepseek-construct-hook.patch` | Optional `DEEPRIVER_CONSTRUCT` prompt block hook |
+| local | `local-deepriver-perf.patch` | Local performance/telemetry (`DS41_GEMM_STATS`, BF16 tile path, scheduling) |
+| zz | `zz-local-deepriver-mia.patch` | Optional lossy top-p pruning controls and `DS41_WIDE_PREFILL_ROWS` cap |
+| zzz | `zzz-local-deepriver-iq2xs-q3k.patch` | Q3_K routed down-projection kernels and MMQ typed fallback |
+| zzzz | `zzzz-local-deepriver-upstream-v044.patch` | Selected upstream Gufo v0.44.0 fixes |
+| zzzzz | `zzzzz-local-deepriver-strix-device-pages.patch` | Device-page expert cache on gfx1151 with GTT reserve and managed fallback |
+| zzzzzz | `zzzzzz-local-deepriver-hotness.patch` | Persisted fingerprint-keyed routing-hotness sidecar and blended seed |
+| zzzzzzz | `zzzzzzz-local-deepriver-bounded-wide-prefill.patch` | Bounded wide-pass layout (`DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`) |
+| zzzzzzzz | `zzzzzzzz-local-deepriver-aliased-wide-scratch.patch` | Lifetime-aliased wide tail buffers (2,126 MiB transient scratch) |
+| zzzzzzzzz | `zzzzzzzzz-local-deepriver-shadow-lookup.patch` | Greedy prompt-lookup shadow views on the 16-row verify path |
 
-Order matters: 0002 precedes 0004 because both touch the drafter path, and
-0003 precedes 0006 because both edit `runner.cpp`.
+The patches are applied in sorted filename order; keep that order (the later
+local patches build on the base series and on each other).
 
 Never edit `build/src` by hand; edit the patch series and rerun
 `prepare-source.sh`. To update upstream:
@@ -198,11 +208,16 @@ the memory budget.
 With a full build:
 
 ```sh
-cd build/out && ctest -R deepseek41flash.shard_layout --output-on-failure
+BUILD_TESTS=1 scripts/build.sh
 ```
 
-The upstream GPU test binaries are built only with `BUILD_TESTS=1` and are not
-run by this project.
+That builds `deepseek41flash_tests` and `expert_stream_test`, fails the script on
+build or test failures, and runs the matching CTest tests:
+
+```sh
+ctest --test-dir build/out --output-on-failure \
+  -R '^(deepseek41flash\.|expert_stream_test$)'
+```
 
 ---
 

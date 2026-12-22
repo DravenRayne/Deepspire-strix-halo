@@ -27,7 +27,7 @@ Current fork state (2026-12-22):
 
 | Item | Value |
 | --- | --- |
-| Release | **v0.6.0** — first Deepspire Strix Halo release; [release notes](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
+| Release | **v0.6.1** — bugfix update (launcher, preflight, benchmark and CI fixes; engine unchanged); [release notes](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · first release [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
 | Upstream engine | Gufo v0.43.0 (`b4ffa663343bc76d565d554a91a4985e8fe005e7`) |
 | Fork patch series | **14 patches** (`0001`–`0005` base DeepRiver + 9 fork/local patches), applied by `scripts/prepare-source.sh` |
 | Release binary (Session 15 clean build) | `bin/gufo` SHA-256 `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730` |
