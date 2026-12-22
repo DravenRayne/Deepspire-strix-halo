@@ -43,6 +43,15 @@ on top of the pinned Gufo submodule (`vendor/gufo`, v0.43.0):
   at the 9216-row cap, ~0.38 MiB per extra row vs 0.7–0.85 MiB at the old cap-4096
   layout). Per-row math stays bit-identical to an unsliced pass (greedy text and
   top-10 logprobs match); LoRA/exact-prefill/trace prompts fall back to narrow passes.
+- `patches/zzzzzzzz-local-deepriver-aliased-wide-scratch.patch` — Session 8 aliased
+  wide scratch: packs VMM tail pages by lifetime (`g6/u6/sg/su` and shared-expert
+  `sm` inside the dead `h` tail with an offset that keeps future close slices'
+  `sm` rows safe; `router` stays separate). Shared-expert gate/up/swiglu remains
+  whole-group in the read overlap writing wide `sm`; its down projection runs per
+  close slice into narrow `sd`. Scratch drops 2716 → **2126 MiB** at cap 9216
+  (−21.7%, **0.297 MiB/extra row**, inside the ≤0.30 target), host available during
+  map is ≥5.4 GiB, map is ~24% faster, outputs are bit-identical, decode/cold are
+  neutral-to-positive, and cache releases stay zero.
 
 Supporting changes outside the engine tree:
 
@@ -65,8 +74,8 @@ scripts/build.sh
 
 `scripts/check-publication.sh` verifies the patch series, SHA-256 manifests, syntax and
 JSON validity. `deepseek41flash_mmq_typed_test` covers the added Q3_K decode, grouped,
-MMoE and FP16 routed-prefill kernels. The current fork series is 12 patches
-(`0001`–`0005` base DeepRiver plus the seven local patches above); see
+MMoE and FP16 routed-prefill kernels. The current fork series is 13 patches
+(`0001`–`0005` base DeepRiver plus the eight local patches above); see
 `patches/SHA256SUMS` and `patches/patched-tree.sha256`.
 
 ## IQ2_XS notes

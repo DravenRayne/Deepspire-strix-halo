@@ -19,8 +19,8 @@ Current verified state (2026-12-21):
 - Expert cache: **device pages** (~89–91 GiB, explicit cache budget), seed
   load **17.0–18.1 s** (`map≈1.5–1.9s`, `read≈13.2s`); persisted routing
   hotness sidecar keeps first requests after restart within ~1–2% of warm
-- Local patches: **12** applied by `scripts/prepare-source.sh`
-  (5 base DeepRiver + 7 fork/local patches)
+- Local patches: **13** applied by `scripts/prepare-source.sh`
+  (5 base DeepRiver + 8 fork/local patches)
 - `scripts/check-publication.sh`: **OK**
 
 For the fork-specific patch history and rationale, see
@@ -135,6 +135,7 @@ this tree under the local switcher; the repository build installs
 | `zzzzz-local-deepriver-strix-device-pages.patch` | Allows the expert cache to use 2 MiB device pages on this Strix Halo when the explicit cache budget fits the GTT heap plus a 4 GiB reserve; restores fast, stable startup mapping and keeps cache pages non-swappable |
 | `zzzzzz-local-deepriver-hotness.patch` | Counts live routed `(layer,expert)` pairs into a fingerprint-keyed `<first-shard>.expert-hotness` sidecar on graceful stop, verifies it on the next start and blends it into the cache seed ranking; `DS41_EXPERT_HOTNESS=0` disables, `DS41_EXPERT_HOTNESS=<path>` overrides |
 | `zzzzzzz-local-deepriver-bounded-wide-prefill.patch` | `DS41_WIDE_SPLIT=1`: bounded wide-pass layout — attention/Engram/score/candidate scratch stays at the 2048-row narrow batch and runs in row slices, while the group-wide streams and exact slot-ordered MoE buffers are VMM-mapped for up to `DS41_WIDE_PREFILL_ROWS` (9216 active) rows; bit-identical greedy/logprobs, ~2.65 GiB transient scratch at cap 9216; LoRA/exact/trace prompts keep the narrow pass path |
+| `zzzzzzzz-local-deepriver-aliased-wide-scratch.patch` | Aliases non-overlapping wide VMM tail buffers by lifetime (`g6/u6/sg/su` and shared-expert `sm` inside the dead `h` tail; shared expert down runs per close slice from the wide `sm` rows into narrow `sd`); same `DS41_WIDE_SPLIT=1`/cap 9216, **2.08 GiB** transient scratch (−21.7%, 0.297 MiB/extra row), bit-identical greedy/top-10 logprobs, map ~24% faster, decode/cold/prefill parity |
 
 The Q3_K kernel support remains useful for IQ2_XS/other mixed builds, but the
 active manifest is back on the pinned IQ2_XXS pack.
@@ -231,13 +232,20 @@ builds on every measured prompt.
 
 ### Optimization campaign (2026-12-21)
 
-Six bounded sessions against the local inference-optimization library kept one
-engine change (persisted routing hotness, above) and rejected the rest after
-measurement:
+Eight bounded sessions against the local inference-optimization library kept
+the persisted routing hotness seed and the Session 7/8 wide-prefill layout
+changes, and rejected the rest after measurement:
 
 - **Kept:** persisted routing hotness seed — controlled-restart first request
   **+20.4% code / +11.7% prose** (default sidecar), first-interval reads
   36.9 → 4.35 MiB/token, warm decode unchanged, greedy output byte-identical.
+- **Kept (Session 7):** bounded wide-pass layout (`DS41_WIDE_SPLIT=1`,
+  `DS41_WIDE_PREFILL_ROWS=9216`) — +6.5–12.9% fresh prefill at 4–33K,
+  2.65 GiB transient scratch, bit-identical outputs.
+- **Kept (Session 8):** aliased wide-prefill scratch — 2716 → 2126 MiB
+  transient scratch (−21.7%, 0.297 MiB/extra row), ≥5.4 GiB host available
+  during map, zero cache releases, bit-identical outputs, decode and cold
+  first request neutral-to-positive, fresh prefill parity (+0.6% median).
 - **Rejected:** tail-balanced prefill chunks (−1.0 to −3.3% on tail fixtures);
   Engram per-chunk dedup (wall neutral/negative; host wait already 0.00 ms);
   larger static/bounded wide-prefill caps (+5–10% on 16–33K but −2 to −11% on
@@ -248,9 +256,10 @@ measurement:
   (no slow-start symptom: first requests within 1.3% of warm) and dense
   page-cache drop (dense uploads already unbuffered; residual ~365 MiB mapped
   pages, fadvise freed ~43 MiB with no throughput change).
-- Warm greedy decode on the current 11-patch build: code **55.8** / prose
-  **30.2** / reasoning **39.5** tok/s; load **17.0 s**; warm prefill
-  1,272–1,488 tok/s (fresh cold is SSD-bound, see `docs/KNOWN_ISSUES.md`).
+- Warm greedy decode on the current 13-patch build: code **55.6** / prose
+  **29.6** tok/s (paired Session 8; reasoning 39.5 on the preceding build);
+  load **17.0–18.1 s**; fresh prefill medians 1,227–1,562 tok/s across 4–33K
+  (fresh cold is SSD-bound, see `docs/KNOWN_ISSUES.md`).
 
 ### Validation run
 

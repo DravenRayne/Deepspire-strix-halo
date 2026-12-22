@@ -349,10 +349,14 @@ The first V0.3 measurement campaign re-scoped the roadmap; the evidence is in
   prefill on a settled server does *not* cause this.
 - Wide fresh prefill uses the bounded layout (`DS41_WIDE_SPLIT=1`, cap 9216)
   in the lab overlay: attention/Engram/score/candidate scratch stays at 2048
-  rows while group-wide streams and exact-MoE buffers map for up to 9216 rows
-  (2.65 GiB transient, no cache releases). Session 7 paired A/B/B/A measured
-  +5-12% fresh prefill at 4-33K with bit-identical greedy/top-10 logprobs;
-  `DS41_WIDE_SPLIT=0` keeps the old cap-4096 layout.
+  rows while group-wide streams and exact-MoE buffers map for up to 9216 rows.
+  Session 7 measured +5-12% fresh prefill at 4-33K at 2.65 GiB transient
+  scratch with bit-identical greedy/top-10 logprobs. Session 8 aliases the wide
+  tail buffers by lifetime, cutting transient scratch to 2.08 GiB (−21.7%,
+  0.297 MiB/extra row), raising minimum host available during map to ≥5.4 GiB
+  and speeding map ~24%, with bit-identical outputs, zero cache releases and
+  decode/cold/fresh-prefill parity. `DS41_WIDE_SPLIT=0` keeps the old cap-4096
+  layout.
 - Single-fact retrieval is validated to 260K (8/8); multi-fact retrieval,
   position sensitivity and the full 1,048,576-token window are not validated.
 - Sampled decoding under speculation is not proven distributionally

@@ -1,0 +1,260 @@
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp
+@@ -2263,6 +2263,31 @@
+               DS41_V41_GEMV_MAX_TOKENS * DS41_N_EXPERT_USED <=
+                   DS41_V41_EXPERT_PLAN_SLOTS);
+ 
++/* Shared expert gate/up and SwiGLU into sm, without the down projection: the
++ * split wide pass runs it over the wide group beside the expert reads and
++ * defers the down projection to its FFN close slices. */
++bool shared_moe_gate_up(ds41_decoder* d, const ds41_layer_weights* l,
++                        uint32_t n, const uint16_t* x16) {
++  const ds41_tensor* sg = l->ffn_gate_shexp;
++  const ds41_tensor* su = l->ffn_up_shexp;
++  float* sm = d->sm;
++  const uint32_t k = (uint32_t)sg->dim[0];
++  const uint32_t m = (uint32_t)(sg->elements / k);
++  if (x16 && dense_f16_pair(sg, su, n)) {
++    if (!run_dense_f16_pair(d, sg, d->sg, su, d->su, x16, n,
++                            DS41_V41_DENSE_X_HALF) ||
++        ds41_v41_swiglu(d->sg, d->su, nullptr, sm, n, m, kSwigluLimit))
++      return false;
++  } else if (!linear_pair(d, sg, d->sg, su, d->su, d->xn, n) ||
++             ds41_v41_swiglu(d->sg, d->su, nullptr, sm, n, m, kSwigluLimit)) {
++    return false;
++  }
++  return true;
++}
++
++bool split_shared_gate_up(ds41_decoder* d, const ds41_layer_weights* l,
++                          uint32_t n, const uint16_t* x16);
++
+ /* x16, when set, is the FFN input as FP16 rows (the dense FP16 kernel takes
+  * those as it would round xn). */
+ /* `act_only` (a TP2 rank): leaves the SwiGLU rows at the start of the
+@@ -2617,7 +2642,10 @@
+   const auto streamed_overlap = [](void* context,
+                                    const ds41_expert_overlap* info) {
+     StreamWork& w = *static_cast<StreamWork*>(context);
+-    if (!w.shared_done && !shared_moe(w.d, w.layer, w.n, w.x16, false))
++    if (!w.shared_done &&
++        !((w.d->shared->split && w.n > w.d->shared->narrow.capacity)
++              ? split_shared_gate_up(w.d, w.layer, w.n, w.x16)
++              : shared_moe(w.d, w.layer, w.n, w.x16, false)))
+       return false;
+     /* A layer that read only a few of its rows (a cache holding nearly
+      * every expert) predicts nothing worth a router pass: the prediction's
+@@ -3357,7 +3385,10 @@
+       return false;
+   }
+   /* A streamed layer ran the shared expert beside its reads. */
+-  if (!d->engine->expert_store && !shared_moe(d, l, n, shared_x16))
++  if (!d->engine->expert_store &&
++      !((d->shared->split && n > d->shared->narrow.capacity)
++            ? split_shared_gate_up(d, l, n, shared_x16)
++            : shared_moe(d, l, n, shared_x16)))
+     return false;
+   /* Each routed row takes its own expert's factors, from the down projection's
+    * input rows (weighted by the router). A batch adds a token's
+@@ -3702,6 +3733,13 @@
+         {&a.attn_out, S * kDim, kAttention},
+         {&a.rope, S * kRot, kAttention},
+         {&a.mid6, S * routed, kOwn},
++        /* Slice-local MoE/shared scratch stays at the narrow rows. */
++        {&a.g6, S * kDim / 2, kFfn},
++        {&a.u6, S * routed / 2, kFfn},
++        {&a.sg, S * DS41_N_FF_EXP, kFfn},
++        {&a.su, S * DS41_N_FF_EXP, kFfn},
++        {&a.sm, S * DS41_N_FF_EXP, kFfn},
++        {&a.sd, S * kDim, kFfn},
+         {&a.engram_in, S * kEngramIn, kEngram},
+         {&a.engram_kv, S * kEngramOut, kEngram},
+         {&a.logits, (uint64_t)kLogitRows * DS41_N_VOCAB, kOwn},
+@@ -3734,8 +3772,31 @@
+         region_off[b.phase] += padded256(b.n);
+       }
+     }
++    /* Keep the narrow MoE/shared scratch pointers: the VMM buffers below
++     * replace the same fields in the wide view only. */
++    float* const narrow_g6 = a.g6;
++    float* const narrow_u6 = a.u6;
++    float* const narrow_sg = a.sg;
++    float* const narrow_su = a.su;
++    float* const narrow_sm = a.sm;
++    float* const narrow_sd = a.sd;
+     /* The group-wide streams and exact-MoE buffers: VMM aliased, narrow
+-     * rows permanent and the wide tail mapped while a long prompt runs. */
++     * rows permanent and the wide tail mapped while a long prompt runs.
++     *
++     * Wide tail pages are packed by lifetime:
++     * - h's tail holds h (attention/close) and, at disjoint offsets inside it,
++     *   the MoE-only buffers dead before the first close slice writes h: g6
++     *   (x16), u6 (mid16) and the shared expert's gate/up rows sg/su. router
++     *   stays separate because predict_first_layer writes it before layer 0
++     *   has read h.
++     * - sm (shared SwiGLU rows) is written during the MoE read overlap (when
++     *   h is dead) and read in each close slice before that slice's close
++     *   kernel writes h; placing it at the end of h's tail keeps every future
++     *   slice's sm rows beyond the rows a slice's h write touches. */
++    enum WBufId {
++      kH, kH2, kXn, kTopk, kMixes, kPre0, kFfnPost, kFfnComb, kRouteW,
++      kRouteIds, kRouter, kG6, kU6, kSg, kSu, kDown6, kSm, kWCount
++    };
+     struct VBuf {
+       void** dst;
+       uint64_t row_bytes;
+@@ -3756,28 +3817,56 @@
+         {reinterpret_cast<void**>(&a.g6), (uint64_t)kDim * 2},
+         {reinterpret_cast<void**>(&a.u6),
+          (uint64_t)DS41_N_EXPERT_USED * DS41_N_FF_EXP * 2},
+-        {reinterpret_cast<void**>(&a.down6),
+-         (uint64_t)DS41_N_EXPERT_USED * kDim * 4},
+-        {reinterpret_cast<void**>(&a.sd), (uint64_t)kDim * 4},
+         {reinterpret_cast<void**>(&a.sg), (uint64_t)DS41_N_FF_EXP * 4},
+         {reinterpret_cast<void**>(&a.su), (uint64_t)DS41_N_FF_EXP * 4},
++        {reinterpret_cast<void**>(&a.down6),
++         (uint64_t)DS41_N_EXPERT_USED * kDim * 4},
+         {reinterpret_cast<void**>(&a.sm), (uint64_t)DS41_N_FF_EXP * 4},
+     };
+-    const auto pages = [](uint64_t bytes) {
+-      return (bytes + kAliasPage - 1) / kAliasPage * kAliasPage;
++    const auto pgcount = [](uint64_t bytes) {
++      return (bytes + kAliasPage - 1) / kAliasPage;
+     };
+-    uint64_t va_bytes = 0;
++    uint64_t va_bytes = 0, narrow_off = 0;
+     struct Seg {
+       void** dst;
+-      uint64_t narrow, wide, off;
++      uint64_t narrow, wide, off, noff, toff;
+     };
+     std::vector<Seg> segs;
+-    for (const VBuf& b : vb) {
+-      const uint64_t narrow = pages(S * b.row_bytes);
+-      const uint64_t wide = pages(W * b.row_bytes);
+-      segs.push_back({b.dst, narrow, wide, va_bytes});
++    std::vector<uint64_t> tail_pages(kWCount, 0);
++    for (uint32_t i = 0; i < vb.size(); i++) {
++      const uint64_t narrow = pgcount(S * vb[i].row_bytes) * kAliasPage;
++      const uint64_t wide = pgcount(W * vb[i].row_bytes) * kAliasPage;
++      tail_pages[i] = (wide - narrow) / kAliasPage;
++      segs.push_back({vb[i].dst, narrow, wide, va_bytes, narrow_off, 0});
+       va_bytes += wide;
++      narrow_off += narrow;
++    }
++    /* Tail pool offsets in pages: h hosts g6/u6/sg/su at disjoint offsets;
++     * router stays outside (predict_first_layer writes it before layer 0 reads
++     * h). sm starts at the offset that keeps a slice's h write behind the next
++     * slice's sm rows for every prompt up to W rows. */
++    std::vector<uint64_t> toff_pages(kWCount, 0);
++    const uint64_t h_pages = tail_pages[kH];
++    toff_pages[kH] = 0;
++    toff_pages[kG6] = 0;
++    toff_pages[kU6] = tail_pages[kG6];
++    toff_pages[kSg] = tail_pages[kG6] + tail_pages[kU6];
++    toff_pages[kSu] = toff_pages[kSg] + tail_pages[kSg];
++    const uint64_t sm_delta_bytes =
++        (vb[kH].row_bytes - vb[kSm].row_bytes) * (W - S);
++    const uint64_t sm_delta =
++        (sm_delta_bytes + kAliasPage - 1) / kAliasPage;
++    toff_pages[kSm] = sm_delta;
++    uint64_t h_pool = h_pages;
++    h_pool = std::max(h_pool, toff_pages[kSu] + tail_pages[kSu]);
++    h_pool = std::max(h_pool, sm_delta + tail_pages[kSm]);
++    uint64_t next_pages = h_pool;
++    for (WBufId id : {kRouter, kH2, kXn, kTopk, kDown6}) {
++      toff_pages[id] = next_pages;
++      next_pages += tail_pages[id];
+     }
++    for (uint32_t i = 0; i < vb.size(); i++)
++      segs[i].toff = toff_pages[i] * kAliasPage;
+     if (ok) {
+       ok = hipMemAddressReserve(reinterpret_cast<void**>(&sh->wide_va),
+                                 va_bytes, kAliasPage, nullptr, 0) == hipSuccess;
+@@ -3789,9 +3878,11 @@
+         break;
+       char* p = sh->wide_va + g.off;
+       *g.dst = p;
+-      sh->narrow_pages.Add(p, g.off, g.narrow);
+-      sh->tail_pages.Add(p + g.narrow, g.off + g.narrow, g.wide - g.narrow);
+-      sh->wide_rows.emplace_back(p + g.narrow, g.wide - g.narrow);
++      sh->narrow_pages.Add(p, g.noff, g.narrow);
++      if (g.wide > g.narrow) {
++        sh->tail_pages.Add(p + g.narrow, g.toff, g.wide - g.narrow);
++        sh->wide_rows.emplace_back(p + g.narrow, g.wide - g.narrow);
++      }
+     }
+     if (ok)
+       ok = sh->narrow_pages.Map();
+@@ -3835,8 +3926,15 @@
+         ok = hipEventCreateWithFlags(&sh->engram_reuse[set][slot],
+                                      hipEventDisableTiming) == hipSuccess &&
+              hipEventRecord(sh->engram_reuse[set][slot], nullptr) == hipSuccess;
++    Activations wide_view = a;
++    a.g6 = narrow_g6;
++    a.u6 = narrow_u6;
++    a.sg = narrow_sg;
++    a.su = narrow_su;
++    a.sm = narrow_sm;
++    a.sd = narrow_sd;
+     sh->narrow = a;
+-    sh->wide = a;
++    sh->wide = wide_view;
+     sh->wide.capacity = (uint32_t)W;
+     sh->views = sh->narrow;
+     if (!ok) {
+@@ -4586,7 +4684,7 @@
+   v.ffn_comb = g.ffn_comb + r * kHc * kHc;
+   v.topk = g.topk + r * DS41_N_INDEXER_TOP_K;
+   v.down6 = g.down6 + r * DS41_N_EXPERT_USED * kDim;
+-  v.sd = g.sd + r * kDim;
++  v.sm = g.sm + r * DS41_N_FF_EXP;
+   /* Slice-local state stays in the narrow scratch. */
+   v.pre[1] = sh.narrow.pre[1];
+   v.post = sh.narrow.post;
+@@ -4611,6 +4709,14 @@
+   return out;
+ }
+ 
++/* Shared expert gate/up and SwiGLU for the wide group, writing the group-wide
++ * sm rows (aliased into the dead h tail); the down projection runs per close
++ * slice. */
++bool split_shared_gate_up(ds41_decoder* d, const ds41_layer_weights* l,
++                          uint32_t n, const uint16_t* x16) {
++  return shared_moe_gate_up(d, l, n, x16);
++}
++
+ /* Attention head, attention and FFN-input state passes for layer il over the
+  * group, one row slice at a time, into the group-wide streams the exact MoE
+  * consumes. When `entered`, the previous layer's fused close already wrote
+@@ -4659,19 +4765,23 @@
+   static_cast<Activations&>(*d) = sh.views;
+   d->pos = pos0;
+   if (!moe(d, il, n)) return false;
++  const ds41_layer_weights* l = &d->engine->weights->layer[il];
+   const ds41_layer_weights* then = next_layer(d, il, true);
+   const uint32_t S = sh.narrow.capacity;
+   for (const auto& [t0, m] : split_slices(n, S)) {
+     static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, t0);
+     d->pos = pos0 + t0;
++    /* The shared expert's down projection reads the group-wide sm slice into
++     * the narrow sd; the close then adds the slot-ordered routed rows. */
+     const bool ok =
+-        then ? ds41_v41_hc_state_pass(
+-                   d->sd, d->down6, ffn_rows(d), d->ffn_post, d->ffn_comb,
+-                   d->h2, d->h, d->pre[0], f32(d, then->attn_norm), d->xn,
+-                   f32(d, then->hc_attn_fn), d->mixes, kHc, kDim, eps, m) == 0
+-             : ds41_v41_hc_expand_sum(d->down6, d->sd, ffn_rows(d), d->h2,
+-                                      d->ffn_post, d->ffn_comb, d->h, kHc, kDim,
+-                                      m) == 0;
++        linear(d, l->ffn_down_shexp, d->sm, d->sd, m) &&
++        (then ? ds41_v41_hc_state_pass(
++                    d->sd, d->down6, ffn_rows(d), d->ffn_post, d->ffn_comb,
++                    d->h2, d->h, d->pre[0], f32(d, then->attn_norm), d->xn,
++                    f32(d, then->hc_attn_fn), d->mixes, kHc, kDim, eps, m) == 0
++              : ds41_v41_hc_expand_sum(d->down6, d->sd, ffn_rows(d), d->h2,
++                                       d->ffn_post, d->ffn_comb, d->h, kHc, kDim,
++                                       m) == 0);
+     if (!ok) return false;
+   }
+   static_cast<Activations&>(*d) = split_slice_view(sh, d->mask_words, 0);
