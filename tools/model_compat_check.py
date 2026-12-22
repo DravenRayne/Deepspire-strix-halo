@@ -108,7 +108,10 @@ class Checker:
 
 def array_values(kv, key):
     value = kv.get(key)
-    return value.get("values") if isinstance(value, dict) else None
+    if not isinstance(value, dict):
+        return None
+    values = value.get("values")
+    return values if isinstance(values, list) else None
 
 
 def main(argv=None):
@@ -243,39 +246,45 @@ def main(argv=None):
             "engram head dim")
     c.check(meta.get("deepseek41.engram.pad_token_id") == N_ENGRAM_PAD_TOKEN, "engram pad token")
 
-    ratios = meta.get("deepseek41.attention.compress_ratios", {}).get("values")
+    ratios = array_values(meta, "deepseek41.attention.compress_ratios")
     expected_ratios = [0 if il < 2 else (2 if il < N_CANDIDATE_SOURCE_LAYER else 1)
                        for il in range(N_LAYER)]
-    c.check(ratios is not None and ratios[:N_LAYER] == expected_ratios,
-            f"compress_ratios {ratios[:N_LAYER] if ratios else None} != {expected_ratios}")
-    c.check(ratios is not None and all(r == 0 for r in ratios[N_LAYER:]),
+    c.check(isinstance(ratios, list) and ratios[:N_LAYER] == expected_ratios,
+            f"compress_ratios {ratios[:N_LAYER] if isinstance(ratios, list) else None} != {expected_ratios}")
+    c.check(isinstance(ratios, list) and all(r == 0 for r in ratios[N_LAYER:]),
             "compress_ratios tail is not zero")
 
-    clamps = meta.get("deepseek41.swiglu_clamp_exp", {}).get("values")
-    c.check(clamps is not None and len(clamps) >= N_LAYER and all(
-        abs(v - SWIGLU_CLAMP) < 1e-6 for v in clamps[:N_LAYER]), "swiglu clamp exp")
-    clamps = meta.get("deepseek41.swiglu_clamp_shexp", {}).get("values")
-    c.check(clamps is not None and len(clamps) >= N_LAYER and all(
-        abs(v - SWIGLU_CLAMP) < 1e-6 for v in clamps[:N_LAYER]), "swiglu clamp shexp")
+    clamps = array_values(meta, "deepseek41.swiglu_clamp_exp")
+    c.check(isinstance(clamps, list) and len(clamps) >= N_LAYER and all(
+        isinstance(v, (int, float)) and abs(v - SWIGLU_CLAMP) < 1e-6
+        for v in clamps[:N_LAYER]), "swiglu clamp exp")
+    clamps = array_values(meta, "deepseek41.swiglu_clamp_shexp")
+    c.check(isinstance(clamps, list) and len(clamps) >= N_LAYER and all(
+        isinstance(v, (int, float)) and abs(v - SWIGLU_CLAMP) < 1e-6
+        for v in clamps[:N_LAYER]), "swiglu clamp shexp")
 
-    token_map = meta.get("deepseek41.engram.token_map", {}).get("values")
-    c.check(token_map is not None and len(token_map) == N_VOCAB, "engram token map length")
-    if token_map:
+    token_map = array_values(meta, "deepseek41.engram.token_map")
+    c.check(isinstance(token_map, list) and len(token_map) == N_VOCAB,
+            "engram token map length")
+    if isinstance(token_map, list) and token_map:
+        c.check(all(isinstance(v, int) for v in token_map), "engram token map ints")
         c.check(max(token_map) == N_ENGRAM_COMPRESSED_VOCAB - 1,
                 f"engram token map max {max(token_map)}")
         c.check(len(set(token_map)) == N_ENGRAM_COMPRESSED_VOCAB,
                 "engram token map does not cover the compressed vocabulary")
-    head_vocab = meta.get("deepseek41.ple.head_vocab_sizes", {}).get("values")
-    head_offsets = meta.get("deepseek41.ple.head_offsets", {}).get("values")
+    head_vocab = array_values(meta, "deepseek41.ple.head_vocab_sizes")
+    head_offsets = array_values(meta, "deepseek41.ple.head_offsets")
     expected_heads = len(N_ENGRAM_LAYERS) * N_ENGRAM_COLS
-    c.check(head_vocab is not None and len(head_vocab) == expected_heads,
+    c.check(isinstance(head_vocab, list) and len(head_vocab) == expected_heads,
             "engram head count")
-    c.check(head_offsets is not None and len(head_offsets) == expected_heads,
+    c.check(isinstance(head_offsets, list) and len(head_offsets) == expected_heads,
             "engram head offsets count")
     table = engram["tensors"][0] if len(engram["tensors"]) == 1 else None
     if table is not None:
         c.check(table["type"] in ENGRAM_TYPES, f"Engram row type {table['type']}")
-    if head_vocab and head_offsets and len(head_offsets) >= len(head_vocab):
+    if (isinstance(head_vocab, list) and isinstance(head_offsets, list)
+            and head_vocab and head_offsets
+            and len(head_offsets) >= len(head_vocab)):
         row = 0
         for i, n in enumerate(head_vocab):
             c.check(head_offsets[i] == row, f"engram head offset {i}")
@@ -368,8 +377,9 @@ def main(argv=None):
         need(p + "ffn_down_shexp.weight", (N_FF_EXP, N_EMBD), DENSE_TYPES)
 
     # --- tokenizer --------------------------------------------------------
-    tok = [t for t in meta.get("tokenizer.ggml.tokens", {}).get("values") or []]
-    c.check(len(tok) == N_VOCAB, f"tokenizer has {len(tok)} tokens")
+    tok = array_values(meta, "tokenizer.ggml.tokens") or []
+    c.check(isinstance(tok, list) and len(tok) == N_VOCAB,
+            f"tokenizer has {len(tok) if isinstance(tok, list) else 'invalid'} tokens")
     c.check("tokenizer.chat_template" in meta, "chat template missing")
     c.check(meta.get("tokenizer.ggml.bos_token_id") == 0, "bos token")
     c.check(meta.get("tokenizer.ggml.eos_token_id") == 1, "eos token")
@@ -444,9 +454,9 @@ def main(argv=None):
             c.check(vkv.get(key) == want, f"{key} {vkv.get(key)} != {want}")
         c.check(abs(float(vkv.get("clip.vision.attention.layer_norm_epsilon", 0)) - 1e-6) < 1e-12,
                 "mmproj epsilon")
-        c.check(vkv.get("clip.vision.image_mean", {}).get("values") == [0.5, 0.5, 0.5],
+        c.check(array_values(vkv, "clip.vision.image_mean") == [0.5, 0.5, 0.5],
                 "mmproj image mean")
-        c.check(vkv.get("clip.vision.image_std", {}).get("values") == [0.5, 0.5, 0.5],
+        c.check(array_values(vkv, "clip.vision.image_std") == [0.5, 0.5, 0.5],
                 "mmproj image std")
         vn = {t["name"]: t for t in v["tensors"]}
         for n, dims in {"v.patch_embd.weight": (14, 14, 3, 1024),
