@@ -77,8 +77,10 @@ Status: **complete — Deepspire v0.6.0 prepared, validated, tagged and publishe
 - Real-model LoRA runtime: `deepseek41flash_text_lora_test` with
   `GUFO_DS41_MODEL` set to the pinned first shard →
   `DeepSeek V4.1 Flash text LoRA: ok`.
-- `scripts/check-static.sh`: OK (projected cache 90.72 GiB host-limited);
-  `scripts/check-publication.sh`: OK.
+- `scripts/check-static.sh`: OK on the idle host lane before the smoke server
+  was started (projected cache 90.72 GiB host-limited); it reads live host
+  memory, so it must be run with the engine stopped.
+- `scripts/check-publication.sh`: OK (also OK with `--history`).
 
 ## 4. Release smoke matrix (binary `9298d820…`)
 
@@ -132,10 +134,17 @@ Raw smoke records/probe results are in the local Session 15 workspace
   weights or binaries are attached to the release.
 - Publication target: `fork` remote `DravenRayne/Deepspire-strix-halo`; `main`
   pushed and tag/release created there.
-- Clean-checkout verification: a fresh local clone of the release commit with
-  submodule initialized was checked with `scripts/check-publication.sh` and
-  `scripts/prepare-source.sh`; the build/test record above is from the clean
-  release tree. Verification logs are in the local Session 15 workspace `logs/`
+- Clean-checkout verification: a fresh local clone of the release commit
+  (`5b77e99`) with the pinned submodule initialized passed
+  `scripts/check-publication.sh --history` (gate and history clean),
+  `scripts/prepare-source.sh` (14 patches, no rejects), a fresh
+  `BUILD_TESTS=1 JOBS=8 scripts/build.sh` (clean-clone binary bytes differ from
+  the working-tree build because of the build path, as in earlier sessions),
+  and all ten engine release tests. The clean clone's
+  `deepseek41flash_text_lora_test` refused only because the final release
+  server held the DeepSeek single-instance lock; the LoRA runtime test had
+  already passed in the release tree and the live `flash-uncensored` profile
+  passed. Verification logs are in the local Session 15 workspace `logs/`
   (`clean_checkout_*.log`).
 
 ## 6. Final machine state
