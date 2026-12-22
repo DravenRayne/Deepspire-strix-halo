@@ -1288,7 +1288,7 @@ b6812e5cd32dc9c8c81717d98eced18ee4c9060551d84be4207420449a4a4dc7  ./src/models/d
 49799347e8fba5362acecce92263ab3384d9d5f39a94630c35b46bc05cf9a025  ./src/models/deepseek41flash/models.lock.json
 0c616e1fd68ecd70e0a434881603ca4d0623e21887ac046df65a6bdce8b88d7d  ./src/models/deepseek41flash/probe.cpp
 5387822a42d354947e990574b384a681fb27d1acaa28dbf3491ae15785545dbd  ./src/models/deepseek41flash/probe.hpp
-6fd2cf2ed6ad81e5d4e768878673214b78f4910095ccb6733f3d4093210abba1  ./src/models/deepseek41flash/prompt_lookup.hpp
+4df61284c89e5d5cba9b9717b6d157f2ab42051827ed5568df7ce4f2fde05f1b  ./src/models/deepseek41flash/prompt_lookup.hpp
 a05a6fa38b4fe1e0ecabf3a5ecc161a4135ee15e8e915303a2c1a7941195c43b  ./src/models/deepseek41flash/provider.cpp
 63ce23222cf7ea80c13e12d56081b594e1d9cd41d90f5b2288b9a8ed5032f224  ./src/models/deepseek41flash/provider_options.hpp
 c3198a43de678748058e333d0291a3e061f26073c5dce9541a86da58ad982c2a  ./src/models/deepseek41flash/runner.cpp
@@ -1312,7 +1312,7 @@ d8b456799824894f0f36eab1e33d2faa75c3a6b5987668b30b045cc09a193780  ./src/models/d
 9ea0c9e66297c692bb41fe8e8280a4f248a72a7b27d2ca9e00b64da536499230  ./src/models/deepseek41flash/runtime/v41_decode.cpp
 5330038f558b24ab364194e34151afc613bea01c0353800e7106da0db0c9d197  ./src/models/deepseek41flash/runtime/v41_dspark.cpp
 33e3086d54cd28f9ede16876d6484fd9606765e48b2291b4c8fd973bcc1c8c6d  ./src/models/deepseek41flash/runtime/v41_dspark.h
-a723c18822952b8a815a899b0a806c6468514495afdd39f5d88ab7cd9e2d7fee  ./src/models/deepseek41flash/runtime/v41_session.cpp
+ecb6073123e56d3fd7cbb4006b5511fe622eb0468b4ee0bb501446e0a253bbd4  ./src/models/deepseek41flash/runtime/v41_session.cpp
 1366ba84e9616acf6686b8579ee37f511c1a50b463370c4a774a3166189ac997  ./src/models/deepseek41flash/tests/attention_test.cpp
 e230989d8775407439f37a10bd3637723d73b0bf282ecfbf4117ad24e67e55e5  ./src/models/deepseek41flash/tests/candidate_mask_test.cpp
 e8e6023498208ca4b5c3a1aefd9986049337ca4c0c9a3b3ca10fa9670d3bc425  ./src/models/deepseek41flash/tests/chat_template_test.cpp

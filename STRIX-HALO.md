@@ -52,6 +52,14 @@ on top of the pinned Gufo submodule (`vendor/gufo`, v0.43.0):
   (−21.7%, **0.297 MiB/extra row**, inside the ≤0.30 target), host available during
   map is ≥5.4 GiB, map is ~24% faster, outputs are bit-identical, decode/cold are
   neutral-to-positive, and cache releases stay zero.
+- `patches/zzzzzzzzz-local-deepriver-shadow-lookup.patch` — Session 11 greedy
+  prompt-lookup shadow views: lazily re-tokenizes the prompt (last ≤32,768 tokens)
+  as JSON-escaped, `+`-prefixed and space-prefixed diff views, matches the output
+  suffix with a 12-token minimum and verifies point-mass proposals on the existing
+  16-row path; sampled paths untouched, raw resume cursor unchanged, default on for
+  greedy (`DS41_LOOKUP_SHADOWS=0` disables). Paired greedy: JSON-content edit
+  +58.1% decode / −34.4% wall, diff edit +10.5% / −7.0%, raw/native/greenfield
+  within ±0.6%, all outputs bit-identical.
 
 Supporting changes outside the engine tree:
 
@@ -74,8 +82,8 @@ scripts/build.sh
 
 `scripts/check-publication.sh` verifies the patch series, SHA-256 manifests, syntax and
 JSON validity. `deepseek41flash_mmq_typed_test` covers the added Q3_K decode, grouped,
-MMoE and FP16 routed-prefill kernels. The current fork series is 13 patches
-(`0001`–`0005` base DeepRiver plus the eight local patches above); see
+MMoE and FP16 routed-prefill kernels. The current fork series is 14 patches
+(`0001`–`0005` base DeepRiver plus the nine local patches above); see
 `patches/SHA256SUMS` and `patches/patched-tree.sha256`.
 
 ## IQ2_XS notes

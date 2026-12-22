@@ -1,0 +1,359 @@
+--- a/src/models/deepseek41flash/prompt_lookup.hpp
++++ b/src/models/deepseek41flash/prompt_lookup.hpp
+@@ -62,6 +62,15 @@
+     std::size_t length{0};  ///< matched context tokens (>= kKeyTokens)
+   };
+ 
++  static constexpr std::size_t kNoView =
++      std::numeric_limits<std::size_t>::max();
++  /// A shadow-view match: `view` indexes the built shadow views and
++  /// `match.start` indexes that view's token sequence.
++  struct ShadowMatch {
++    std::size_t view{kNoView};
++    Match match{};
++  };
++
+   /// Copy state the index cannot rebuild from the tokens. Session snapshots
+   /// carry it, so a restored session copies as the original would have and
+   /// seeded sampled output replays.
+@@ -81,6 +90,8 @@
+   void BeginRequest() {
+     resume_ = kNoResume;
+     request_start_ = kNoResume;
++    shadow_.clear();
++    shadow_built_ = false;
+   }
+ 
+   /// Called once per decode step; false on a request's first step.
+@@ -250,11 +261,123 @@
+     return best;
+   }
+ 
++  /// Builds indices over additional re-tokenized shadow views of the prompt
++  /// (JSON-escaped and diff-prefixed forms). Only greedy requests use them.
++  void BuildShadow(std::vector<std::vector<TokenId>> views) {
++    shadow_.clear();
++    shadow_.reserve(views.size());
++    for (auto& tokens : views) {
++      shadow_.emplace_back();
++      ViewIndex& v = shadow_.back();
++      v.tokens = std::move(tokens);
++      for (std::size_t end = 0; end < v.tokens.size(); ++end) {
++        std::uint32_t previous = kNone;
++        if (end >= kKeyTokens) {
++          previous = v.head.Exchange(
++              Key(std::span<const TokenId>(v.tokens.data() + end - kKeyTokens,
++                                           kKeyTokens)),
++              static_cast<std::uint32_t>(end));
++        }
++        v.prev.push_back(previous);
++      }
++    }
++    shadow_built_ = true;
++  }
++
++  [[nodiscard]] bool ShadowBuilt() const { return shadow_built_; }
++  [[nodiscard]] std::size_t ShadowViewCount() const { return shadow_.size(); }
++  [[nodiscard]] std::size_t ShadowTokenCount(std::size_t view) const {
++    return shadow_[view].tokens.size();
++  }
++  [[nodiscard]] TokenId ShadowToken(std::size_t view,
++                                    std::size_t index) const {
++    return shadow_[view].tokens[index];
++  }
++
++  /// Best match of the committed context + tail in any built shadow view,
++  /// with `agreed` computed among competing occurrences within that view.
++  [[nodiscard]] ShadowMatch FindShadow(std::span<const TokenId> committed,
++                                       std::span<const TokenId> tail,
++                                       std::size_t minimum,
++                                       std::size_t* agreed = nullptr) const {
++    ShadowMatch overall{};
++    if (agreed != nullptr) {
++      *agreed = 0;
++    }
++    const std::size_t context = committed.size() + tail.size();
++    const std::size_t available =
++        request_start_ == kNoResume
++            ? context
++            : context - std::min(context, request_start_);
++    const std::size_t max_match = std::min(kMaxMatch, available);
++    if (max_match < kKeyTokens) {
++      return overall;
++    }
++    const auto at = [&](std::size_t i) {
++      return i < committed.size() ? committed[i] : tail[i - committed.size()];
++    };
++    TokenId key_tokens[kKeyTokens];
++    for (std::size_t i = 0; i < kKeyTokens; ++i) {
++      key_tokens[i] = at(context - kKeyTokens + i);
++    }
++    const std::uint64_t key = Key(std::span<const TokenId>(key_tokens));
++    for (std::size_t vi = 0; vi < shadow_.size(); ++vi) {
++      const ViewIndex& v = shadow_[vi];
++      Match best{};
++      Match candidates[kMaxCandidates];
++      std::size_t candidate_count = 0;
++      std::uint32_t end = v.head.Find(key);
++      for (std::size_t n = 0; n < kMaxCandidates && end != kNone; ++n) {
++        std::size_t length = kKeyTokens;
++        while (length < max_match && end > length &&
++               v.tokens[end - length - 1] == at(context - length - 1)) {
++          ++length;
++        }
++        if (end < v.tokens.size()) {
++          candidates[candidate_count++] = {end, length};
++          if (length >= minimum && length > best.length) {
++            best = {end, length};
++          }
++        }
++        end = v.prev[end];
++      }
++      if (best.length == 0) {
++        continue;
++      }
++      std::size_t same = 0;
++      if (agreed != nullptr) {
++        same = v.tokens.size() - best.start;
++        for (std::size_t i = 0; i < candidate_count; ++i) {
++          const Match& other = candidates[i];
++          if (other.start == best.start || 2 * other.length < best.length) {
++            continue;
++          }
++          std::size_t k = 0;
++          while (k < same && other.start + k < v.tokens.size() &&
++                 v.tokens[other.start + k] ==
++                     v.tokens[best.start + k]) {
++            ++k;
++          }
++          same = k;
++        }
++      }
++      if (best.length > overall.match.length) {
++        overall = {vi, best};
++        if (agreed != nullptr) {
++          *agreed = same;
++        }
++      }
++    }
++    return overall;
++  }
++
+ private:
+   void ClearIndex() {
+     head_.Clear();
+     prev_.clear();
+     resume_ = kNoResume;
++    shadow_.clear();
++    shadow_built_ = false;
+   }
+ 
+   static constexpr std::uint32_t kNone =
+@@ -347,6 +470,13 @@
+     unsigned shift_{64};
+   };
+ 
++  /// One re-tokenized shadow view, indexed like the committed history.
++  struct ViewIndex {
++    Heads head;
++    std::vector<std::uint32_t> prev;
++    std::vector<TokenId> tokens;
++  };
++
+   /// Token ids fit in 21 bits (vocabularies up to 2M), so a key packs
+   /// exactly: equal keys are equal token triples.
+   static std::uint64_t Key(std::span<const TokenId> tokens) {
+@@ -361,6 +491,8 @@
+ 
+   Heads head_;
+   std::vector<std::uint32_t> prev_;
++  std::vector<ViewIndex> shadow_;
++  bool shadow_built_{false};
+   TokenId last_{0};                ///< committed[prev_.size() - 1] when indexed
+   std::size_t resume_{kNoResume};  ///< where the last copy's source continues
+   std::size_t request_start_{kNoResume};
+--- a/src/models/deepseek41flash/runtime/v41_session.cpp
++++ b/src/models/deepseek41flash/runtime/v41_session.cpp
+@@ -20,6 +20,7 @@
+ #include <limits>
+ #include <span>
+ #include <string>
++#include <string_view>
+ #include <vector>
+ 
+ #include "ds41_v41.h"
+@@ -174,6 +175,103 @@
+   return request_start;
+ }
+ 
++bool lookup_shadows_enabled() {
++  static const bool enabled = [] {
++    const char* e = std::getenv("DS41_LOOKUP_SHADOWS");
++    if (!e || !*e)
++      return true;
++    return std::strcmp(e, "0") != 0 && std::strcmp(e, "off") != 0;
++  }();
++  return enabled;
++}
++
++std::string decode_prompt_text(const ds41_session* s, std::size_t begin,
++                               std::size_t end) {
++  std::string text;
++  if (end > begin)
++    text.reserve((end - begin) * 2);
++  for (std::size_t i = begin; i < end; ++i) {
++    std::size_t len = 0;
++    char* piece = ds41_token_text(s->engine, s->tokens[i], &len);
++    if (piece != nullptr) {
++      text.append(piece, len);
++      std::free(piece);
++    }
++  }
++  return text;
++}
++
++std::string json_escape_view(std::string_view in) {
++  std::string out;
++  out.reserve(in.size() + in.size() / 8 + 16);
++  for (const unsigned char c : in) {
++    switch (c) {
++      case '"': out += "\\\""; break;
++      case '\\': out += "\\\\"; break;
++      case '\n': out += "\\n"; break;
++      case '\r': out += "\\r"; break;
++      case '\t': out += "\\t"; break;
++      case '\b': out += "\\b"; break;
++      case '\f': out += "\\f"; break;
++      default:
++        if (c < 0x20) {
++          char buf[8];
++          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
++          out += buf;
++        } else {
++          out += static_cast<char>(c);
++        }
++    }
++  }
++  return out;
++}
++
++std::string prefix_lines_view(std::string_view in, char prefix) {
++  std::string out;
++  out.reserve(in.size() + in.size() / 32 + 16);
++  std::size_t pos = 0;
++  while (pos < in.size()) {
++    out += prefix;
++    const std::size_t nl = in.find('\n', pos);
++    if (nl == std::string_view::npos) {
++      out.append(in.substr(pos));
++      break;
++    }
++    out.append(in.substr(pos, nl - pos + 1));
++    pos = nl + 1;
++  }
++  return out;
++}
++
++void build_shadow_views(ds41_session* s) {
++  using Lookup = gufo::models::deepseek_v41_flash::lookup::PromptLookup<int>;
++  std::vector<std::vector<int>> views;
++  const auto state = s->lookup.Save();
++  const std::size_t prompt_end =
++      state.request_start == Lookup::kNoState
++          ? s->tokens.size()
++          : std::min<std::size_t>(state.request_start, s->tokens.size());
++  if (prompt_end >= 128) {
++    constexpr std::size_t kMaxShadowPrompt = 32768;
++    const std::size_t begin =
++        prompt_end > kMaxShadowPrompt ? prompt_end - kMaxShadowPrompt : 0;
++    const std::string text = decode_prompt_text(s, begin, prompt_end);
++    const auto tokenize_view = [&](const std::string& view) {
++      ds41_tokens toks{};
++      ds41_tokenize_text(s->engine, view.data(), view.size(), &toks);
++      std::vector<int> out(toks.v, toks.v + toks.len);
++      ds41_tokens_free(&toks);
++      return out;
++    };
++    if (!text.empty()) {
++      views.push_back(tokenize_view(json_escape_view(text)));
++      views.push_back(tokenize_view(prefix_lines_view(text, '+')));
++      views.push_back(tokenize_view(prefix_lines_view(text, ' ')));
++    }
++  }
++  s->lookup.BuildShadow(std::move(views));
++}
++
+ bool cancelled(const ds41_session* s) {
+   return s->cancel && s->cancel(s->cancel_data);
+ }
+@@ -730,6 +828,8 @@
+   int block[ds41_session::kVerifyRows] = {};
+   uint32_t first = 0, copied = 0, tail = 0, m = 0;
+   size_t copy_start = 0;
++  size_t copy_view = 0;
++  bool copy_shadow = false;
+   bool plain = false;        // the drafter's policy chose a plain step
+   bool speculative = false;  // the block's rows wait on the device until commit
+   bool logits_deferred = false;
+@@ -833,14 +933,39 @@
+       s->lookup.Extend(s->tokens, false);
+     }
+     size_t agreed = 0;
+-    const auto match = s->lookup.Find(
++    auto match = s->lookup.Find(
+         s->tokens, std::span<const int>(&anchor, 1),
+         sampled ? Lookup::kSampledMinMatch : Lookup::kMinMatch, false, &agreed);
+     const uint32_t cap = std::min(c.cap, room);
++    bool from_shadow = false;
++    Lookup::ShadowMatch shadow_match{};
++    if (!sampled && lookup_shadows_enabled()) {
++      if (!s->lookup.ShadowBuilt())
++        build_shadow_views(s);
++      if (s->lookup.ShadowViewCount() != 0) {
++        size_t shadow_agreed = 0;
++        shadow_match = s->lookup.FindShadow(
++            s->tokens, std::span<const int>(&anchor, 1), Lookup::kMinMatch,
++            &shadow_agreed);
++        if (shadow_match.match.length > match.length) {
++          match = shadow_match.match;
++          agreed = shadow_agreed;
++          from_shadow = true;
++        }
++      }
++    }
+     if (match.length != 0) {
+       c.copy_start = match.start;
++      c.copy_shadow = from_shadow;
++      c.copy_view = shadow_match.view;
+       while (c.copied < std::min<size_t>(cap, agreed)) {
+-        const int token = s->tokens[match.start + c.copied];
++        const int token =
++            from_shadow
++                ? s->lookup.ShadowToken(shadow_match.view,
++                                        match.start + c.copied)
++                : s->tokens[match.start + c.copied];
++        if (token < 0)
++          break;
+         c.block[1 + c.copied++] = token;
+         if (ds41_token_is_stop(s->engine, token))
+           break;
+@@ -1341,14 +1466,16 @@
+   st.full_blocks += accepted == m;
+   st.steps++;
+   if (c.copied != 0) {
+-    s->lookup.Observe(c.copy_start, c.copied, accepted - 1);
++    if (!c.copy_shadow)
++      s->lookup.Observe(c.copy_start, c.copied, accepted - 1);
+     st.lookup_cycles++;
+     st.lookup_copied += c.copied;
+     st.lookup_accepted += accepted - 1;
+     if (trace)
+       fprintf(stderr,
+-              "ds41: lookup pos=%u copied=%u accepted=%u verify=%.1fms\n",
+-              c.first, c.copied, accepted - 1, ms(c.t1, t2));
++              "ds41: lookup pos=%u copied=%u accepted=%u shadow=%d verify=%.1fms\n",
++              c.first, c.copied, accepted - 1, c.copy_shadow ? 1 : 0,
++              ms(c.t1, t2));
+     return 0;
+   }
+   st.support_drafted += c.tail;
