@@ -1,8 +1,9 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-22 (Session 1)
-Status: S1 (M0) complete — host oracle and CPU tests only; no GPU engine
-changes and no change to the default GGUF lane.
+Date: 2026-12-22 (Session 1, M0; Session 2, M1)
+Status: S1 (M0) and S2 (M1) complete — host oracle, sidecar builder/verifier,
+manifest loader and CPU tests only; no GPU engine changes and no change to the
+default GGUF lane.
 
 ## 1. Scope and provenance
 
@@ -130,11 +131,57 @@ These match Crucible's end-to-end `max_abs <= 1e-3` parity gate on real-model
 synthetic tests and leave headroom for gfx1151 WMMA reduction order; tighten
 per-stage once S4/S5 measurements land.
 
-## 5. Follow-ups
+## 5. Sidecar builder, manifest loader and full sidecar (S2 / M1)
 
-- S2 (M1): copy/adapt the sidecar builder, build layer 0 then all 40 layers,
-  add `runtime/exl3_manifest.{h,cpp}` validation (fingerprint pin, section
-  bounds/overlap, fail-closed bias/marker checks).
+- `tools/build_dsv41_expert_sidecar.py` — adapted from Crucible v0.53.0
+  `tools/build_dsv41_expert_sidecar.py` (Apache-2.0, provenance in header).
+  Adds fail-closed rejection of source `layers.*.ffn.experts.*.w[123].bias`
+  tensors and records `sidecar_id` = SHA-256 of the exact `manifest.tsv` bytes
+  in `manifest.json`. `manifest.tsv` and `experts.bin` stay byte-compatible
+  with Crucible's builder (v3, 4 KiB records, 256-byte sections, per-record
+  SHA-256).
+- `tools/verify_exl3_sidecar.py` — offline one-time full verifier:
+  `manifest.tsv` metadata/columns/geometry/alignment/section bounds and
+  overlap/record spans/duplicates/missing experts, `manifest.json` cross-check
+  and `sidecar_id`, full per-record SHA-256 pass over `experts.bin`, optional
+  `--root` source fingerprint re-hash and `.bias` scan.
+- `runtime/exl3_manifest.{h,cpp}` (patch series) — pure-host parser/validator
+  mirroring Crucible's `Dsv41ExpertStore::LoadManifest` plus DeepRiver
+  additions: pinned `kMia1214Exl3Fingerprint`, optional pinned `sidecar_id`,
+  routed width set `{1, 15, 2, 25}`, strict `experts.bin` span checks, and
+  `Dsv41Exl3RecordDesc` construction mapping manifest `w1` → Gate,
+  `w3` → Up, `w2` → Down. No source re-hash or record SHA pass at load.
+- Built sidecars (local paths as planned):
+  - layer-0 bring-up:
+    `/opt/models/deepriver/mia-1214-exl3-155-expert-sidecar-layer0`
+    (384 records, 2,650,128,384 bytes, 6 size classes, 2.8 s build).
+  - full 40-layer sidecar:
+    `/opt/models/deepriver/mia-1214-exl3-155-expert-sidecar`
+    (15,360 records, 106,005,135,360 bytes = 98.72498 GiB, 10 record size
+    classes from 4,468,736 to 11,104,256 bytes; `sidecar_id`
+    `59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71`).
+  - pinned checkpoint fingerprint:
+    `a889b310042153ea540ad4b1a5a6f3376a2f5b33574ee9716aa453b38ad1d368`.
+  - full per-record verification passed in 15.2 s (6.48 GiB/s); K histogram
+    matches the S0 audit exactly (26,761 × 15, 9,200 × 1, 6,438 × 2, 3,681 × 25).
+- Tests:
+  - `tests/test_exl3_sidecar.py` — synthetic builder/verifier round-trip,
+    mixed width/size classes, `.bias` and unsupported marker rejection,
+    truncated-scale fail-closed behavior, fingerprint change, temp symlink
+    safety, verifier corruption/truncation/tamper/`sidecar_id` pin checks, and
+    real Mia layer-0 expert-0 record parity: sidecar tiles/scales equal the
+    source safetensors bit-for-bit, unpack/repack round-trip, and host matvec
+    hashes match S1 (`w1 0x5ebd53835ef2b67f`, `w2 0xf9637041398eeb1d`,
+    `w3 0x13497446f115f0d3`).
+  - `tests/exl3_manifest_test.cpp` (patch series) — CPU test target
+    `deepseek41flash_exl3_manifest_test`, ctest
+    `deepseek41flash.exl3_manifest`, labels `cpu;exl3`: valid synthetic mixed-K
+    manifest, descriptor mapping, malformed metadata/columns/rows/width
+    codes/section sizes/bounds/overlap/alignment/record spans/truncated
+    files/pins, plus real layer-0 manifest validation and descriptor fields.
+
+## 6. Follow-ups
+
 - S3 (M2a): variable-record Gufo Store, descriptor table upload and option/load
   plumbing.
 - S4 (M2b): device helpers, decode kernels, GPU parity test using the

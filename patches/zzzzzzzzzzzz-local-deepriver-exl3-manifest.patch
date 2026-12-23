@@ -1,0 +1,1195 @@
+diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41flash/extension.cmake
+--- a/src/models/deepseek41flash/extension.cmake	2026-12-22 21:40:00.810260674 -0600
++++ b/src/models/deepseek41flash/extension.cmake	2026-12-22 21:37:13.526031619 -0600
+@@ -7,6 +7,7 @@
+     chat_template.cpp
+     extension.cpp
+     probe.cpp
++    runtime/exl3_manifest.cpp
+     text_contract.cpp
+     tool_calls.cpp
+   LINK_LIBRARIES
+@@ -189,6 +190,8 @@
+   target_compile_options(deepseek41flash_exl3_format_test PRIVATE
+     $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
+ endif()
++_deepseek41flash_test(exl3_manifest "cpu;exl3"
++  LINK_LIBRARIES gufo_deepseek41flash)
+ 
+ # The GPU tests and probes need HIP, and the ones whose fixtures use POSIX file
+ # calls need Linux: extension.json declares both, so these calls build nothing
+diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41flash/extension.json
+--- a/src/models/deepseek41flash/extension.json	2026-12-22 21:40:00.810303174 -0600
++++ b/src/models/deepseek41flash/extension.json	2026-12-22 21:37:13.526031619 -0600
+@@ -299,6 +299,12 @@
+       ],
+       "role": "test"
+     },
++    "deepseek41flash_exl3_manifest_test": {
++      "requires": [
++        "testing"
++      ],
++      "role": "test"
++    },
+     "deepseek41flash_vision_prompt_test": {
+       "requires": [
+         "testing",
+@@ -508,6 +514,12 @@
+       "ctest": "deepseek41flash\\.exl3_format",
+       "check_pr": true,
+       "windows_build": true
++    },
++    {
++      "target": "deepseek41flash_exl3_manifest_test",
++      "ctest": "deepseek41flash\\.exl3_manifest",
++      "check_pr": true,
++      "windows_build": true
+     }
+   ],
+   "test_labels": [
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.cpp b/src/models/deepseek41flash/runtime/exl3_manifest.cpp
+--- a/src/models/deepseek41flash/runtime/exl3_manifest.cpp	1969-12-31 18:00:00.000000000 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_manifest.cpp	2026-12-22 21:36:06.220167214 -0600
+@@ -0,0 +1,419 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// DeepRiver EXL3 sidecar manifest v3 parser/validator.
++//
++// Adapted from Crucible v0.53.0 (peeled commit
++// 10260e8024e3aec8eb0b386f51f3f64fc2481694)
++// engine/model/deepseekv41/expert_store.h (Dsv41ExpertStore::LoadManifest).
++// Crucible is Apache-2.0; see THIRD_PARTY_NOTICES.md.
++#include "runtime/exl3_manifest.h"
++
++#include <gufo/ext/sha256.hpp>
++
++#include <algorithm>
++#include <array>
++#include <cerrno>
++#include <charconv>
++#include <cstdint>
++#include <cstring>
++#include <fcntl.h>
++#include <limits>
++#include <sstream>
++#include <stdexcept>
++#include <string>
++#include <system_error>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <utility>
++#include <vector>
++
++namespace ds41::exl3 {
++namespace {
++
++std::runtime_error Error(const std::string& message) {
++  return std::runtime_error("deepseek_v41 exl3_manifest: " + message);
++}
++
++bool IsLowerHexSha256(const std::string& s) {
++  if (s.size() != 64) return false;
++  for (char c : s) {
++    const bool digit = c >= '0' && c <= '9';
++    const bool lower = c >= 'a' && c <= 'f';
++    if (!digit && !lower) return false;
++  }
++  return true;
++}
++
++uint64_t ParseU64(const std::string& s, const char* what) {
++  if (s.empty() || s[0] == '+') throw Error(std::string("invalid ") + what);
++  uint64_t value = 0;
++  const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
++  if (ec != std::errc{} || end != s.data() + s.size()) {
++    throw Error(std::string("invalid ") + what);
++  }
++  return value;
++}
++
++int ParseInt(const std::string& s, const char* what) {
++  if (s.empty() || s[0] == '+' || s[0] == '-') {
++    throw Error(std::string("invalid ") + what);
++  }
++  int value = 0;
++  const auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), value);
++  if (ec != std::errc{} || end != s.data() + s.size()) {
++    throw Error(std::string("invalid ") + what);
++  }
++  return value;
++}
++
++std::string ReadManifestBytes(const std::string& path) {
++  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++  if (fd < 0) {
++    throw Error("cannot open " + path + ": " +
++                std::system_category().message(errno));
++  }
++  struct FdGuard {
++    int fd;
++    ~FdGuard() {
++      if (fd >= 0) ::close(fd);
++    }
++  } guard{fd};
++  struct stat sb {};
++  if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0 ||
++      static_cast<uint64_t>(sb.st_size) > kExl3ManifestMaxBytes) {
++    throw Error("invalid manifest size or type " + path);
++  }
++  std::string content(static_cast<size_t>(sb.st_size), '\0');
++  size_t done = 0;
++  while (done < content.size()) {
++    const ssize_t got =
++        ::pread(fd, content.data() + done, content.size() - done, static_cast<off_t>(done));
++    if (got < 0 && errno == EINTR) continue;
++    if (got <= 0) throw Error("cannot read " + path);
++    done += static_cast<size_t>(got);
++  }
++  return content;
++}
++
++uint64_t CheckedSectionEnd(uint64_t off, uint64_t bytes, uint64_t length,
++                           const std::string& label) {
++  if (off > length || bytes > length - off) {
++    throw Error(label + " lies outside record");
++  }
++  return off + bytes;
++}
++
++const char* const kColumns =
++    "layer\texpert\toffset\tlength\t"
++    "w1_k\tw1_tiles_off\tw1_tiles_bytes\tw1_in_off\tw1_in_bytes\tw1_out_off\tw1_out_bytes\t"
++    "w2_k\tw2_tiles_off\tw2_tiles_bytes\tw2_in_off\tw2_in_bytes\tw2_out_off\tw2_out_bytes\t"
++    "w3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\tw3_in_bytes\tw3_out_off\tw3_out_bytes\tsha256";
++
++void ValidateMetadata(const std::vector<std::pair<std::string, std::string>>& meta,
++                      const Exl3ManifestOptions& options,
++                      Exl3Manifest* out) {
++  if (meta.size() != 7) {
++    throw Error("manifest must have exactly 7 metadata keys");
++  }
++  auto expect = [&](const char* key) -> const std::string& {
++    for (const auto& [k, v] : meta) {
++      if (k == key) return v;
++    }
++    throw Error(std::string("manifest missing metadata ") + key);
++  };
++  if (expect("format") != kExl3SidecarFormat) {
++    throw Error("unexpected manifest format");
++  }
++  if (ParseU64(expect("version"), "manifest version") != kExl3SidecarVersion) {
++    throw Error("unexpected manifest version");
++  }
++  const uint64_t layers = ParseU64(expect("layers"), "manifest layers");
++  const uint64_t experts = ParseU64(expect("experts"), "manifest experts");
++  const uint64_t hidden = ParseU64(expect("hidden"), "manifest hidden");
++  const uint64_t inter = ParseU64(expect("inter"), "manifest inter");
++  if (layers != static_cast<uint64_t>(options.layers) ||
++      experts != static_cast<uint64_t>(options.experts_per_layer) ||
++      hidden != static_cast<uint64_t>(options.hidden) ||
++      inter != static_cast<uint64_t>(options.inter)) {
++    throw Error("manifest geometry does not match configured geometry");
++  }
++  const std::string& fingerprint = expect("checkpoint_fingerprint");
++  if (!IsLowerHexSha256(fingerprint)) {
++    throw Error("invalid manifest checkpoint_fingerprint");
++  }
++  if (options.expected_fingerprint.empty() ||
++      !IsLowerHexSha256(options.expected_fingerprint)) {
++    throw Error("invalid or missing expected checkpoint fingerprint pin");
++  }
++  if (fingerprint != options.expected_fingerprint) {
++    throw Error("manifest checkpoint_fingerprint does not match the pinned checkpoint");
++  }
++  out->layers = options.layers;
++  out->experts_per_layer = options.experts_per_layer;
++  out->hidden = options.hidden;
++  out->inter = options.inter;
++  out->checkpoint_fingerprint = fingerprint;
++}
++
++void CheckRecord(const Exl3ManifestRecord& rec, int layer, int expert,
++                 int hidden, int inter) {
++  const std::string where =
++      "record (" + std::to_string(layer) + "," + std::to_string(expert) + ")";
++  if (rec.length == 0 || (rec.offset % kDsv41RecordAlign) != 0 ||
++      (rec.length % kDsv41RecordAlign) != 0) {
++    throw Error("unaligned or empty " + where);
++  }
++  const int in_dims[3] = {hidden, inter, hidden};
++  const int out_dims[3] = {inter, hidden, inter};
++  std::array<std::pair<uint64_t, uint64_t>, 9> spans{};
++  size_t span_count = 0;
++  for (int p = 0; p < 3; ++p) {
++    const auto& proj = rec.p[p];
++    if (!IsSupportedRoutedWidth(proj.width_code)) {
++      throw Error("unsupported routed width code in " + where);
++    }
++    const uint64_t tiles_expected =
++        static_cast<uint64_t>(out_dims[p] / 16) *
++        static_cast<uint64_t>(in_dims[p] / 16) *
++        static_cast<uint64_t>(TileDwords(proj.width_code)) * 4ull;
++    const uint64_t in_expected = static_cast<uint64_t>(in_dims[p]) * 2ull;
++    const uint64_t out_expected = static_cast<uint64_t>(out_dims[p]) * 2ull;
++    if (proj.tiles_bytes != tiles_expected || proj.in_bytes != in_expected ||
++        proj.out_bytes != out_expected) {
++      throw Error("section size does not match geometry in " + where);
++    }
++    if ((proj.tiles_off % kDsv41SectionAlign) != 0 ||
++        (proj.in_off % kDsv41SectionAlign) != 0 ||
++        (proj.out_off % kDsv41SectionAlign) != 0) {
++      throw Error("unaligned manifest section in " + where);
++    }
++    if (proj.tiles_off > std::numeric_limits<uint32_t>::max() ||
++        proj.in_off > std::numeric_limits<uint32_t>::max() ||
++        proj.out_off > std::numeric_limits<uint32_t>::max() ||
++        proj.width_code <= 0 ||
++        proj.width_code > std::numeric_limits<uint16_t>::max()) {
++      throw Error("record descriptor field out of range in " + where);
++    }
++    spans[span_count++] = {proj.tiles_off, CheckedSectionEnd(
++        proj.tiles_off, proj.tiles_bytes, rec.length, "tiles section in " + where)};
++    spans[span_count++] = {proj.in_off, CheckedSectionEnd(
++        proj.in_off, proj.in_bytes, rec.length, "in-scale section in " + where)};
++    spans[span_count++] = {proj.out_off, CheckedSectionEnd(
++        proj.out_off, proj.out_bytes, rec.length, "out-scale section in " + where)};
++  }
++  std::sort(spans.begin(), spans.end());
++  for (size_t i = 1; i < spans.size(); ++i) {
++    if (spans[i].first < spans[i - 1].second) {
++      throw Error("overlapping manifest sections in " + where);
++    }
++  }
++}
++
++}  // namespace
++
++int Exl3Manifest::RecordIndex(int layer, int expert) const {
++  if (layer < 0 || layer >= layers || expert < 0 || expert >= experts_per_layer) {
++    throw Error("record index out of range");
++  }
++  return layer * experts_per_layer + expert;
++}
++
++const Exl3ManifestRecord& Exl3Manifest::Record(int layer, int expert) const {
++  return records[static_cast<size_t>(RecordIndex(layer, expert))];
++}
++
++const Dsv41Exl3RecordDesc& Exl3Manifest::Descriptor(int layer, int expert) const {
++  return descriptors[static_cast<size_t>(RecordIndex(layer, expert))];
++}
++
++std::vector<uint64_t> Exl3Manifest::RecordSizeClasses() const {
++  std::vector<uint64_t> sizes;
++  sizes.reserve(records.size());
++  for (const auto& r : records) sizes.push_back(r.length);
++  std::sort(sizes.begin(), sizes.end());
++  sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
++  return sizes;
++}
++
++Dsv41Exl3RecordDesc BuildExl3RecordDesc(const Exl3ManifestRecord& record) {
++  if (!record.valid) throw Error("cannot build descriptor for invalid record");
++  Dsv41Exl3RecordDesc desc{};
++  const auto fill = [](const Exl3ManifestProjection& proj) {
++    if (!IsSupportedRoutedWidth(proj.width_code) ||
++        proj.tiles_off > std::numeric_limits<uint32_t>::max() ||
++        proj.in_off > std::numeric_limits<uint32_t>::max() ||
++        proj.out_off > std::numeric_limits<uint32_t>::max()) {
++      throw Error("projection descriptor field out of range");
++    }
++    Dsv41Exl3ProjectionDesc out{};
++    out.tiles_off = static_cast<uint32_t>(proj.tiles_off);
++    out.in_scale_off = static_cast<uint32_t>(proj.in_off);
++    out.out_scale_off = static_cast<uint32_t>(proj.out_off);
++    out.width_code = static_cast<uint16_t>(proj.width_code);
++    out.reserved = 0;
++    return out;
++  };
++  desc.p[kDsv41Exl3Gate] = fill(record.p[kManifestW1]);
++  desc.p[kDsv41Exl3Up] = fill(record.p[kManifestW3]);
++  desc.p[kDsv41Exl3Down] = fill(record.p[kManifestW2]);
++  return desc;
++}
++
++Exl3Manifest LoadExl3Manifest(const Exl3ManifestOptions& options) {
++  if (options.sidecar_dir.empty() || options.layers <= 0 ||
++      options.experts_per_layer <= 0 || options.hidden <= 0 || options.inter <= 0 ||
++      (options.hidden % 128) != 0 || (options.inter % 128) != 0) {
++    throw Error("invalid manifest options or geometry");
++  }
++  if (!options.expected_sidecar_id.empty() &&
++      !IsLowerHexSha256(options.expected_sidecar_id)) {
++    throw Error("invalid expected sidecar_id pin");
++  }
++
++  std::string base = options.sidecar_dir;
++  while (base.size() > 1 && base.back() == '/') base.pop_back();
++  const std::string manifest_path = base + "/manifest.tsv";
++  const std::string content = ReadManifestBytes(manifest_path);
++  const std::string computed_sidecar_id = gufo::crypto::Sha256Hex(
++      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()),
++                               content.size()));
++  if (!options.expected_sidecar_id.empty() &&
++      computed_sidecar_id != options.expected_sidecar_id) {
++    throw Error("manifest.tsv sidecar_id does not match the pinned value");
++  }
++
++  Exl3Manifest out;
++  out.sidecar_id = computed_sidecar_id;
++  out.layers = options.layers;
++  out.experts_per_layer = options.experts_per_layer;
++  out.hidden = options.hidden;
++  out.inter = options.inter;
++  out.records.resize(static_cast<size_t>(options.layers) *
++                     static_cast<size_t>(options.experts_per_layer));
++  out.descriptors.resize(out.records.size());
++
++  std::istringstream in(content);
++  std::string line;
++  std::vector<std::pair<std::string, std::string>> metadata;
++  bool saw_columns = false;
++  size_t loaded = 0;
++  while (std::getline(in, line)) {
++    if (!line.empty() && line.back() == '\r') line.pop_back();
++    if (line.empty()) continue;
++    if (line[0] == '#') {
++      if (saw_columns) throw Error("manifest metadata after columns header");
++      size_t start = 1;
++      while (start < line.size() && (line[start] == ' ' || line[start] == '\t')) {
++        ++start;
++      }
++      const size_t eq = line.find('=', start);
++      if (eq == std::string::npos || eq == start) {
++        throw Error("bad manifest metadata line");
++      }
++      const std::string key = line.substr(start, eq - start);
++      const std::string value = line.substr(eq + 1);
++      for (const auto& [existing, unused] : metadata) {
++        (void)unused;
++        if (existing == key) throw Error("duplicate manifest metadata " + key);
++      }
++      metadata.emplace_back(key, value);
++      continue;
++    }
++    if (!saw_columns) {
++      ValidateMetadata(metadata, options, &out);
++      if (line != kColumns) throw Error("unexpected manifest columns header");
++      saw_columns = true;
++      continue;
++    }
++    std::vector<std::string> fields;
++    size_t start = 0;
++    while (true) {
++      const size_t tab = line.find('\t', start);
++      fields.push_back(line.substr(start, tab == std::string::npos
++                                               ? std::string::npos
++                                               : tab - start));
++      if (tab == std::string::npos) break;
++      start = tab + 1;
++    }
++    if (fields.size() != 26) throw Error("bad manifest row field count");
++    const int layer = ParseInt(fields[0], "manifest layer");
++    const int expert = ParseInt(fields[1], "manifest expert");
++    if (layer < 0 || layer >= options.layers || expert < 0 ||
++        expert >= options.experts_per_layer) {
++      throw Error("manifest layer/expert out of range");
++    }
++    Exl3ManifestRecord rec;
++    rec.valid = true;
++    rec.offset = ParseU64(fields[2], "manifest offset");
++    rec.length = ParseU64(fields[3], "manifest length");
++    if (!IsLowerHexSha256(fields[25])) {
++      throw Error("invalid record digest in manifest");
++    }
++    rec.sha256 = fields[25];
++    for (int p = 0; p < 3; ++p) {
++      const size_t b = 4 + static_cast<size_t>(p) * 7;
++      rec.p[p].width_code = ParseInt(fields[b], "manifest k");
++      rec.p[p].tiles_off = ParseU64(fields[b + 1], "manifest tiles_off");
++      rec.p[p].tiles_bytes = ParseU64(fields[b + 2], "manifest tiles_bytes");
++      rec.p[p].in_off = ParseU64(fields[b + 3], "manifest in_off");
++      rec.p[p].in_bytes = ParseU64(fields[b + 4], "manifest in_bytes");
++      rec.p[p].out_off = ParseU64(fields[b + 5], "manifest out_off");
++      rec.p[p].out_bytes = ParseU64(fields[b + 6], "manifest out_bytes");
++    }
++    CheckRecord(rec, layer, expert, options.hidden, options.inter);
++    const size_t idx = static_cast<size_t>(layer) *
++                           static_cast<size_t>(options.experts_per_layer) +
++                       static_cast<size_t>(expert);
++    if (out.records[idx].valid) throw Error("duplicate manifest entry");
++    out.records[idx] = std::move(rec);
++    ++loaded;
++  }
++  if (in.bad()) throw Error("manifest read failed");
++  if (!saw_columns) throw Error("missing manifest header");
++  if (loaded != out.records.size()) {
++    throw Error("manifest has " + std::to_string(loaded) + " of " +
++                std::to_string(out.records.size()) + " experts");
++  }
++
++  // Global record spans: no overflow, no overlap, and inside experts.bin.
++  std::vector<std::pair<uint64_t, uint64_t>> record_spans;
++  record_spans.reserve(out.records.size());
++  for (const auto& r : out.records) {
++    if (!r.valid) throw Error("incomplete manifest");
++    if (r.length > std::numeric_limits<uint64_t>::max() - r.offset) {
++      throw Error("record span overflow in manifest");
++    }
++    record_spans.emplace_back(r.offset, r.offset + r.length);
++    out.max_record_bytes = std::max(out.max_record_bytes, r.length);
++  }
++  std::sort(record_spans.begin(), record_spans.end());
++  for (size_t i = 1; i < record_spans.size(); ++i) {
++    if (record_spans[i].first < record_spans[i - 1].second) {
++      throw Error("overlapping manifest records");
++    }
++  }
++  const std::string bin_path = base + "/experts.bin";
++  const int bin_fd = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
++  if (bin_fd < 0) {
++    throw Error("cannot open " + bin_path + ": " +
++                std::system_category().message(errno));
++  }
++  struct stat bin_sb {};
++  const int stat_rc = ::fstat(bin_fd, &bin_sb);
++  ::close(bin_fd);
++  if (stat_rc != 0 || !S_ISREG(bin_sb.st_mode) || bin_sb.st_size <= 0) {
++    throw Error("invalid sidecar file " + bin_path);
++  }
++  out.bin_bytes = static_cast<uint64_t>(bin_sb.st_size);
++  for (const auto& r : out.records) {
++    if (r.offset > out.bin_bytes || r.length > out.bin_bytes - r.offset) {
++      throw Error("manifest record lies outside experts.bin");
++    }
++  }
++  for (size_t i = 0; i < out.records.size(); ++i) {
++    out.descriptors[i] = BuildExl3RecordDesc(out.records[i]);
++  }
++  return out;
++}
++
++}  // namespace ds41::exl3
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.h b/src/models/deepseek41flash/runtime/exl3_manifest.h
+--- a/src/models/deepseek41flash/runtime/exl3_manifest.h	1969-12-31 18:00:00.000000000 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_manifest.h	2026-12-22 21:36:06.219167201 -0600
+@@ -0,0 +1,104 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// DeepRiver EXL3 sidecar manifest v3 parser/validator.
++//
++// The sidecar format and validation rules follow Crucible v0.53.0
++// (peeled commit 10260e8024e3aec8eb0b386f51f3f64fc2481694)
++// engine/model/deepseekv41/expert_store.h (Dsv41ExpertStore::LoadManifest)
++// and tools/build_dsv41_expert_sidecar.py. Crucible is Apache-2.0; see
++// THIRD_PARTY_NOTICES.md.
++//
++// DeepRiver additions:
++//   * pinned checkpoint fingerprint comparison without re-hashing the source
++//     pack at startup,
++//   * optional pinned sidecar_id (SHA-256 of manifest.tsv),
++//   * routed width set {1, 15, 2, 25}, and
++//   * descriptor table construction (manifest w1/w2/w3 -> Gate/Up/Down).
++#pragma once
++
++#include "runtime/exl3_format.h"
++
++#include <array>
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace ds41::exl3 {
++
++// Pinned checkpoint fingerprint of the Mia 1214 pack that the supported
++// sidecar is built from. The builder writes this digest into manifest.tsv;
++// runtime validation compares the stored value with this pin and never
++// re-hashes the 109 GiB source pack. A different checkpoint must supply its
++// own expected_fingerprint (and belongs to a separate validated sidecar).
++inline constexpr const char* kMia1214Exl3Fingerprint =
++    "a889b310042153ea540ad4b1a5a6f3376a2f5b33574ee9716aa453b38ad1d368";
++
++inline constexpr const char* kExl3SidecarFormat = "crucible-dsv41-expert-sidecar";
++inline constexpr uint64_t kExl3SidecarVersion = 3;
++inline constexpr uint64_t kExl3ManifestMaxBytes = 64ull << 20;
++
++// Manifest projection order: w1, w2, w3.
++constexpr int kManifestW1 = 0;
++constexpr int kManifestW2 = 1;
++constexpr int kManifestW3 = 2;
++
++struct Exl3ManifestProjection {
++  int width_code = 0;
++  uint64_t tiles_off = 0;
++  uint64_t tiles_bytes = 0;
++  uint64_t in_off = 0;
++  uint64_t in_bytes = 0;
++  uint64_t out_off = 0;
++  uint64_t out_bytes = 0;
++};
++
++struct Exl3ManifestRecord {
++  bool valid = false;
++  uint64_t offset = 0;
++  uint64_t length = 0;
++  std::string sha256;
++  Exl3ManifestProjection p[3];  // w1, w2, w3
++};
++
++struct Exl3ManifestOptions {
++  std::string sidecar_dir;
++  int layers = kDsv41Layers;
++  int experts_per_layer = kDsv41Experts;
++  int hidden = kDsv41Hidden;
++  int inter = kDsv41Inter;
++  // Required pin. Defaults to the Mia 1214 fingerprint above.
++  std::string expected_fingerprint = kMia1214Exl3Fingerprint;
++  // Optional pin: SHA-256 of manifest.tsv. Empty means parse-only.
++  std::string expected_sidecar_id;
++};
++
++struct Exl3Manifest {
++  int layers = 0;
++  int experts_per_layer = 0;
++  int hidden = 0;
++  int inter = 0;
++  std::string checkpoint_fingerprint;
++  std::string sidecar_id;  // SHA-256 of manifest.tsv
++  uint64_t bin_bytes = 0;
++  uint64_t max_record_bytes = 0;
++  std::vector<Exl3ManifestRecord> records;   // [layer * experts + expert]
++  std::vector<Dsv41Exl3RecordDesc> descriptors;  // same order, device table
++
++  const Exl3ManifestRecord& Record(int layer, int expert) const;
++  const Dsv41Exl3RecordDesc& Descriptor(int layer, int expert) const;
++  int RecordIndex(int layer, int expert) const;
++  // Record size classes (sorted unique record lengths), for variable-record
++  // cache accounting/tests.
++  std::vector<uint64_t> RecordSizeClasses() const;
++};
++
++// Parse/validate <sidecar_dir>/manifest.tsv (and ensure every record lies
++// inside <sidecar_dir>/experts.bin). Throws std::runtime_error on any
++// violation; fail-closed.
++Exl3Manifest LoadExl3Manifest(const Exl3ManifestOptions& options);
++
++// Map manifest order (w1, w2, w3) to the kernel descriptor order
++// (Gate=w1, Up=w3, Down=w2). Throws on out-of-range descriptor fields.
++Dsv41Exl3RecordDesc BuildExl3RecordDesc(const Exl3ManifestRecord& record);
++
++}  // namespace ds41::exl3
+diff -ruN a/src/models/deepseek41flash/tests/exl3_manifest_test.cpp b/src/models/deepseek41flash/tests/exl3_manifest_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_manifest_test.cpp	1969-12-31 18:00:00.000000000 -0600
++++ b/src/models/deepseek41flash/tests/exl3_manifest_test.cpp	2026-12-22 21:41:58.718727142 -0600
+@@ -0,0 +1,611 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// CPU-only tests for runtime/exl3_manifest.cpp (Session S2 / M1).
++// No GPU or model is required for the synthetic validation matrix. The real
++// Mia layer-0 sidecar check runs when the sidecar directory is present
++// (DS41_EXL3_SIDECAR_DIR overrides the default local path).
++#include "runtime/exl3_manifest.h"
++
++#include <gufo/ext/sha256.hpp>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fcntl.h>
++#include <string>
++#include <sys/stat.h>
++#include <unistd.h>
++#include <utility>
++#include <vector>
++
++namespace {
++
++using namespace ds41::exl3;
++
++int failures = 0;
++
++void Expect(bool condition, const std::string& what) {
++  if (!condition) {
++    std::fprintf(stderr, "FAIL: %s\n", what.c_str());
++    ++failures;
++  }
++}
++
++std::string Join(const std::vector<std::string>& fields) {
++  std::string out;
++  for (size_t i = 0; i < fields.size(); ++i) {
++    if (i) out.push_back('\t');
++    out += fields[i];
++  }
++  return out;
++}
++
++std::vector<std::string> Split(const std::string& line) {
++  std::vector<std::string> fields;
++  size_t start = 0;
++  while (true) {
++    const size_t tab = line.find('\t', start);
++    fields.push_back(line.substr(start, tab == std::string::npos ? std::string::npos
++                                                                  : tab - start));
++    if (tab == std::string::npos) break;
++    start = tab + 1;
++  }
++  return fields;
++}
++
++uint64_t AlignUp(uint64_t v, uint64_t align) {
++  return (v + align - 1) & ~(align - 1);
++}
++
++std::string HexDigest(uint64_t seed) {
++  static const char* kHex = "0123456789abcdef";
++  std::string out(64, '0');
++  for (size_t i = 0; i < out.size(); ++i) {
++    out[i] = kHex[(seed * 131 + i * 17) % 16];
++  }
++  return out;
++}
++
++struct SynthGeometry {
++  int layers = 2;
++  int experts = 2;
++  int hidden = 256;
++  int inter = 128;
++  std::string fingerprint = std::string(64, 'a');
++};
++
++struct SynthSidecar {
++  std::vector<std::string> lines;
++  uint64_t bin_bytes = 0;
++  std::string tsv;
++};
++
++// Builds a valid synthetic manifest with mixed widths and distinct sizes.
++SynthSidecar BuildSynth(const SynthGeometry& geom) {
++  static constexpr int kKs[4][3] = {
++      {1, 2, 15},
++      {25, 15, 1},
++      {2, 25, 2},
++      {15, 1, 25},
++  };
++  SynthSidecar out;
++  out.lines.push_back("# format=crucible-dsv41-expert-sidecar");
++  out.lines.push_back("# version=3");
++  out.lines.push_back("# layers=" + std::to_string(geom.layers));
++  out.lines.push_back("# experts=" + std::to_string(geom.experts));
++  out.lines.push_back("# hidden=" + std::to_string(geom.hidden));
++  out.lines.push_back("# inter=" + std::to_string(geom.inter));
++  out.lines.push_back("# checkpoint_fingerprint=" + geom.fingerprint);
++  out.lines.push_back(
++      "layer\texpert\toffset\tlength\t"
++      "w1_k\tw1_tiles_off\tw1_tiles_bytes\tw1_in_off\tw1_in_bytes\tw1_out_off\tw1_out_bytes\t"
++      "w2_k\tw2_tiles_off\tw2_tiles_bytes\tw2_in_off\tw2_in_bytes\tw2_out_off\tw2_out_bytes\t"
++      "w3_k\tw3_tiles_off\tw3_tiles_bytes\tw3_in_off\tw3_in_bytes\tw3_out_off\tw3_out_bytes\tsha256");
++
++  const int in_dims[3] = {geom.hidden, geom.inter, geom.hidden};
++  const int out_dims[3] = {geom.inter, geom.hidden, geom.inter};
++  uint64_t offset = 0;
++  for (int layer = 0; layer < geom.layers; ++layer) {
++    for (int expert = 0; expert < geom.experts; ++expert) {
++      const int idx = (layer * geom.experts + expert) % 4;
++      std::vector<std::string> row;
++      row.push_back(std::to_string(layer));
++      row.push_back(std::to_string(expert));
++      row.push_back(std::to_string(offset));
++      uint64_t cur = 0;
++      std::vector<std::string> section_fields;
++      for (int p = 0; p < 3; ++p) {
++        const int k = kKs[idx][p];
++        const uint64_t tiles_off = AlignUp(cur, 256);
++        cur = tiles_off;
++        const uint64_t tiles_bytes =
++            static_cast<uint64_t>(out_dims[p] / 16) *
++            static_cast<uint64_t>(in_dims[p] / 16) * TileDwords(k) * 4ull;
++        cur += tiles_bytes;
++        const uint64_t in_off = AlignUp(cur, 256);
++        cur = in_off + static_cast<uint64_t>(in_dims[p]) * 2ull;
++        const uint64_t out_off = AlignUp(cur, 256);
++        cur = out_off + static_cast<uint64_t>(out_dims[p]) * 2ull;
++        section_fields.push_back(std::to_string(k));
++        section_fields.push_back(std::to_string(tiles_off));
++        section_fields.push_back(std::to_string(tiles_bytes));
++        section_fields.push_back(std::to_string(in_off));
++        section_fields.push_back(std::to_string(in_dims[p] * 2ull));
++        section_fields.push_back(std::to_string(out_off));
++        section_fields.push_back(std::to_string(out_dims[p] * 2ull));
++      }
++      const uint64_t length = AlignUp(cur, 4096);
++      row.push_back(std::to_string(length));
++      row.insert(row.end(), section_fields.begin(), section_fields.end());
++      row.push_back(HexDigest(static_cast<uint64_t>(layer * 100 + expert)));
++      out.lines.push_back(Join(row));
++      offset += length;
++    }
++  }
++  out.bin_bytes = offset;
++  for (size_t i = 0; i < out.lines.size(); ++i) {
++    if (i) out.tsv.push_back('\n');
++    out.tsv += out.lines[i];
++  }
++  out.tsv.push_back('\n');
++  return out;
++}
++
++std::string TempRoot() {
++  char templ[] = "/tmp/ds41_exl3_manifest_XXXXXX";
++  char* dir = ::mkdtemp(templ);
++  if (!dir) {
++    std::perror("mkdtemp");
++    std::exit(2);
++  }
++  return dir;
++}
++
++void RemoveTree(const std::string& dir) {
++  for (const char* name : {"manifest.tsv", "manifest.json", "experts.bin"}) {
++    const std::string path = dir + "/" + name;
++    ::unlink(path.c_str());
++  }
++  ::rmdir(dir.c_str());
++}
++
++void WriteFile(const std::string& path, const std::string& data) {
++  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
++  if (fd < 0) {
++    std::perror(path.c_str());
++    std::exit(2);
++  }
++  size_t done = 0;
++  while (done < data.size()) {
++    const ssize_t got = ::write(fd, data.data() + done, data.size() - done);
++    if (got <= 0) {
++      std::perror("write");
++      std::exit(2);
++    }
++    done += static_cast<size_t>(got);
++  }
++  ::close(fd);
++}
++
++void WriteBin(const std::string& path, uint64_t size) {
++  const int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
++  if (fd < 0) {
++    std::perror(path.c_str());
++    std::exit(2);
++  }
++  if (::ftruncate(fd, static_cast<off_t>(size)) != 0) {
++    std::perror("ftruncate");
++    std::exit(2);
++  }
++  ::close(fd);
++}
++
++void WriteSidecar(const std::string& dir, const std::string& tsv,
++                  uint64_t bin_bytes) {
++  WriteFile(dir + "/manifest.tsv", tsv);
++  WriteBin(dir + "/experts.bin", bin_bytes);
++}
++
++std::string JoinLines(const std::vector<std::string>& lines) {
++  std::string text;
++  for (size_t i = 0; i < lines.size(); ++i) {
++    if (i) text.push_back('\n');
++    text += lines[i];
++  }
++  text.push_back('\n');
++  return text;
++}
++
++Exl3ManifestOptions SynthOptions(const std::string& dir,
++                                 const SynthGeometry& geom) {
++  Exl3ManifestOptions options;
++  options.sidecar_dir = dir;
++  options.layers = geom.layers;
++  options.experts_per_layer = geom.experts;
++  options.hidden = geom.hidden;
++  options.inter = geom.inter;
++  options.expected_fingerprint = geom.fingerprint;
++  return options;
++}
++
++template <class Fn>
++void ExpectThrows(Fn&& fn, const char* needle, const std::string& what) {
++  try {
++    fn();
++  } catch (const std::exception& e) {
++    if (std::strstr(e.what(), needle) == nullptr) {
++      std::fprintf(stderr, "FAIL: %s (unexpected message: %s)\n", what.c_str(),
++                   e.what());
++      ++failures;
++    }
++    return;
++  } catch (...) {
++    std::fprintf(stderr, "FAIL: %s (non-std exception)\n", what.c_str());
++    ++failures;
++    return;
++  }
++  std::fprintf(stderr, "FAIL: %s (did not throw)\n", what.c_str());
++  ++failures;
++}
++
++void TestSyntheticValid() {
++  const SynthGeometry geom;
++  const SynthSidecar sidecar = BuildSynth(geom);
++  const std::string dir = TempRoot();
++  WriteSidecar(dir, sidecar.tsv, sidecar.bin_bytes);
++  Exl3ManifestOptions options = SynthOptions(dir, geom);
++  options.expected_sidecar_id =
++      gufo::crypto::Sha256Hex(std::span<const uint8_t>(
++          reinterpret_cast<const uint8_t*>(sidecar.tsv.data()),
++          sidecar.tsv.size()));
++  const Exl3Manifest manifest = LoadExl3Manifest(options);
++  Expect(manifest.layers == 2 && manifest.experts_per_layer == 2,
++         "synthetic manifest geometry");
++  Expect(manifest.hidden == 256 && manifest.inter == 128,
++         "synthetic manifest hidden/inter");
++  Expect(manifest.checkpoint_fingerprint == geom.fingerprint,
++         "synthetic manifest fingerprint");
++  Expect(manifest.sidecar_id == options.expected_sidecar_id,
++         "synthetic manifest sidecar_id");
++  Expect(manifest.bin_bytes == sidecar.bin_bytes,
++         "synthetic manifest bin_bytes");
++  Expect(manifest.records.size() == 4 && manifest.descriptors.size() == 4,
++         "synthetic manifest record count");
++  const auto& rec = manifest.Record(0, 0);
++  Expect(rec.valid && rec.p[kManifestW1].width_code == 1 &&
++             rec.p[kManifestW2].width_code == 2 &&
++             rec.p[kManifestW3].width_code == 15,
++         "synthetic manifest mixed width codes");
++  const auto& desc = manifest.Descriptor(0, 0);
++  Expect(desc.p[kDsv41Exl3Gate].width_code == 1 &&
++             desc.p[kDsv41Exl3Up].width_code == 15 &&
++             desc.p[kDsv41Exl3Down].width_code == 2,
++         "descriptor mapping w1->gate, w3->up, w2->down");
++  Expect(desc.p[kDsv41Exl3Gate].tiles_off == rec.p[kManifestW1].tiles_off &&
++             desc.p[kDsv41Exl3Up].tiles_off == rec.p[kManifestW3].tiles_off &&
++             desc.p[kDsv41Exl3Down].tiles_off == rec.p[kManifestW2].tiles_off,
++         "descriptor offsets come from mapped projections");
++  const auto classes = manifest.RecordSizeClasses();
++  Expect(classes.size() >= 2, "synthetic manifest has multiple size classes");
++  Expect(std::is_sorted(classes.begin(), classes.end()),
++         "record size classes are sorted");
++  Expect(manifest.max_record_bytes == classes.back(),
++         "max record bytes matches largest size class");
++  Expect(manifest.Record(1, 1).offset + manifest.Record(1, 1).length ==
++             sidecar.bin_bytes,
++         "last synthetic record ends at bin_bytes");
++
++  // Missing manifest / bin and invalid pins.
++  Exl3ManifestOptions missing = options;
++  missing.sidecar_dir = dir + "/absent";
++  ExpectThrows([&] { LoadExl3Manifest(missing); }, "cannot open",
++               "missing sidecar directory rejected");
++  RemoveTree(dir);
++}
++
++void TestSyntheticRejections() {
++  const SynthGeometry geom;
++  const SynthSidecar base = BuildSynth(geom);
++  const std::string dir = TempRoot();
++
++  auto check_mutation = [&](const std::string& what, const char* needle,
++                            auto mutate, uint64_t bin_bytes = 0,
++                            Exl3ManifestOptions* override_options = nullptr) {
++    std::vector<std::string> lines = base.lines;
++    mutate(lines);
++    const std::string tsv = JoinLines(lines);
++    WriteSidecar(dir, tsv, bin_bytes ? bin_bytes : base.bin_bytes);
++    Exl3ManifestOptions options = SynthOptions(dir, geom);
++    if (override_options) options = *override_options;
++    ExpectThrows([&] { LoadExl3Manifest(options); }, needle, what);
++  };
++
++  auto row = [](std::vector<std::string>& lines, size_t index) {
++    return Split(lines[index]);
++  };
++  auto set_row = [](std::vector<std::string>& lines, size_t index,
++                    std::vector<std::string> fields) {
++    lines[index] = Join(fields);
++  };
++  auto replace_line = [](std::vector<std::string>& lines, size_t index,
++                         const std::string& from, const std::string& to) {
++    const size_t pos = lines[index].find(from);
++    if (pos == std::string::npos) {
++      std::fprintf(stderr, "test bug: %s not found\n", from.c_str());
++      std::exit(2);
++    }
++    lines[index].replace(pos, from.size(), to);
++  };
++
++  check_mutation(
++      "bad format",
++      "unexpected manifest format",
++      [&](auto& l) { replace_line(l, 0, "crucible-dsv41-expert-sidecar", "other"); });
++  check_mutation(
++      "bad version",
++      "unexpected manifest version",
++      [&](auto& l) { l[1] = "# version=4"; });
++  check_mutation(
++      "bad geometry",
++      "geometry does not match",
++      [&](auto& l) { l[2] = "# layers=3"; });
++  check_mutation(
++      "bad fingerprint",
++      "does not match the pinned",
++      [&](auto& l) {
++        l[6] = "# checkpoint_fingerprint=" + std::string(64, 'b');
++      });
++  check_mutation(
++      "missing metadata",
++      "exactly 7 metadata",
++      [&](auto& l) { l.erase(l.begin() + 4); });
++  check_mutation(
++      "duplicate metadata",
++      "duplicate manifest metadata",
++      [&](auto& l) { l.insert(l.begin() + 4, l[3]); });
++  check_mutation(
++      "metadata after columns",
++      "metadata after columns",
++      [&](auto& l) { l.insert(l.begin() + 9, "# layers=2"); });
++  check_mutation(
++      "unexpected columns",
++      "unexpected manifest columns",
++      [&](auto& l) { replace_line(l, 7, "sha256", "bias"); });
++  check_mutation(
++      "row field count",
++      "bad manifest row field count",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f.pop_back();
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "layer out of range",
++      "layer/expert out of range",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[0] = "2";
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "expert out of range",
++      "layer/expert out of range",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[1] = "2";
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "duplicate entry",
++      "duplicate manifest entry",
++      [&](auto& l) {
++        auto f = row(l, 9);
++        f[0] = "0";
++        f[1] = "0";
++        set_row(l, 9, f);
++      });
++  check_mutation(
++      "missing entry",
++      "of 4 experts",
++      [&](auto& l) { l.pop_back(); });
++  check_mutation(
++      "invalid sha",
++      "invalid record digest",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[25] = std::string(63, 'a');
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "unsupported routed width",
++      "unsupported routed width code",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[4] = "3";
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "section size mismatch",
++      "section size does not match",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[6] = std::to_string(std::stoull(f[6]) + 256);
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "unaligned section",
++      "unaligned manifest section",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[5] = "128";
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "section outside record",
++      "lies outside record",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[9] = "1073741824";
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "overlapping sections",
++      "overlapping manifest sections",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[7] = "0";
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "unaligned record offset",
++      "unaligned or empty",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[2] = "128";
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "zero record length",
++      "unaligned or empty",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[3] = "0";
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "record length not 4K multiple",
++      "unaligned or empty",
++      [&](auto& l) {
++        auto f = row(l, 8);
++        f[3] = std::to_string(std::stoull(f[3]) + 1);
++        set_row(l, 8, f);
++      });
++  check_mutation(
++      "overlapping records",
++      "overlapping manifest records",
++      [&](auto& l) {
++        auto f = row(l, 9);
++        f[2] = "0";
++        set_row(l, 9, f);
++      });
++  check_mutation(
++      "record outside experts.bin",
++      "lies outside experts.bin",
++      [&](auto&) {},
++      base.bin_bytes - 4096);
++
++  // Truncated manifest table.
++  {
++    std::string truncated = base.tsv.substr(0, base.tsv.size() / 2);
++    WriteSidecar(dir, truncated, base.bin_bytes);
++    Exl3ManifestOptions options = SynthOptions(dir, geom);
++    bool threw = false;
++    try {
++      LoadExl3Manifest(options);
++    } catch (const std::exception&) {
++      threw = true;
++    }
++    Expect(threw, "truncated manifest.tsv rejected");
++  }
++
++  // Missing experts.bin.
++  {
++    WriteSidecar(dir, base.tsv, base.bin_bytes);
++    ::unlink((dir + "/experts.bin").c_str());
++    Exl3ManifestOptions options = SynthOptions(dir, geom);
++    ExpectThrows([&] { LoadExl3Manifest(options); }, "cannot open",
++                 "missing experts.bin rejected");
++  }
++
++  // Pinned sidecar_id and fingerprint option checks.
++  {
++    WriteSidecar(dir, base.tsv, base.bin_bytes);
++    Exl3ManifestOptions options = SynthOptions(dir, geom);
++    options.expected_sidecar_id = std::string(64, '0');
++    ExpectThrows([&] { LoadExl3Manifest(options); }, "sidecar_id",
++                 "wrong sidecar_id pin rejected");
++    options.expected_sidecar_id = "not-a-sha";
++    ExpectThrows([&] { LoadExl3Manifest(options); }, "invalid expected sidecar_id",
++                 "malformed sidecar_id pin rejected");
++    options.expected_sidecar_id.clear();
++    options.expected_fingerprint.clear();
++    ExpectThrows([&] { LoadExl3Manifest(options); },
++                 "expected checkpoint fingerprint pin",
++                 "empty fingerprint pin rejected");
++    options.expected_fingerprint = std::string(63, 'a');
++    ExpectThrows([&] { LoadExl3Manifest(options); },
++                 "expected checkpoint fingerprint pin",
++                 "malformed fingerprint pin rejected");
++  }
++  RemoveTree(dir);
++}
++
++void TestRealMiaLayer0() {
++  const char* env = std::getenv("DS41_EXL3_SIDECAR_DIR");
++  const std::string dir =
++      env && *env ? env : "/opt/models/deepriver/mia-1214-exl3-155-expert-sidecar-layer0";
++  struct stat sb {};
++  if (::stat((dir + "/manifest.tsv").c_str(), &sb) != 0) {
++    std::printf("exl3_manifest_test: Mia layer-0 sidecar absent; real check skipped\n");
++    return;
++  }
++  Exl3ManifestOptions options;
++  options.sidecar_dir = dir;
++  options.layers = 1;  // layer-0 bring-up build
++  const Exl3Manifest manifest = LoadExl3Manifest(options);
++  Expect(manifest.layers == 1 && manifest.experts_per_layer == 384,
++         "layer-0 manifest geometry");
++  Expect(manifest.checkpoint_fingerprint == kMia1214Exl3Fingerprint,
++         "layer-0 manifest uses pinned Mia fingerprint");
++  Expect(manifest.records.size() == 384, "layer-0 has 384 experts");
++  Expect(manifest.RecordSizeClasses().size() == 6,
++         "layer-0 has 6 record size classes");
++  const auto& rec = manifest.Record(0, 0);
++  Expect(rec.valid && rec.offset == 0 && rec.length == 8155136,
++         "layer-0 expert 0 record span");
++  Expect(rec.sha256 ==
++             "5667a2d24fa2fd71fddd675aed1b10a843135cc6e0a48e8372a958cc9918f5d2",
++         "layer-0 expert 0 record sha256");
++  Expect(rec.p[kManifestW1].width_code == 15 &&
++             rec.p[kManifestW2].width_code == 25 &&
++             rec.p[kManifestW3].width_code == 15,
++         "layer-0 expert 0 mixed width codes");
++  const auto& desc = manifest.Descriptor(0, 0);
++  Expect(desc.p[kDsv41Exl3Gate].width_code == 15 &&
++             desc.p[kDsv41Exl3Gate].tiles_off == 0 &&
++             desc.p[kDsv41Exl3Gate].in_scale_off == 2211840 &&
++             desc.p[kDsv41Exl3Gate].out_scale_off == 2222080,
++         "layer-0 expert 0 gate descriptor (w1)");
++  Expect(desc.p[kDsv41Exl3Up].width_code == 15 &&
++             desc.p[kDsv41Exl3Up].tiles_off == 5927936 &&
++             desc.p[kDsv41Exl3Up].in_scale_off == 8139776 &&
++             desc.p[kDsv41Exl3Up].out_scale_off == 8150016,
++         "layer-0 expert 0 up descriptor (w3)");
++  Expect(desc.p[kDsv41Exl3Down].width_code == 25 &&
++             desc.p[kDsv41Exl3Down].tiles_off == 2226688 &&
++             desc.p[kDsv41Exl3Down].in_scale_off == 5913088 &&
++             desc.p[kDsv41Exl3Down].out_scale_off == 5917696,
++         "layer-0 expert 0 down descriptor (w2)");
++  // Pin the layer-0 manifest SHA when it was built by the same builder.
++  Exl3ManifestOptions pinned = options;
++  pinned.expected_sidecar_id = manifest.sidecar_id;
++  const Exl3Manifest manifest2 = LoadExl3Manifest(pinned);
++  Expect(manifest2.sidecar_id == manifest.sidecar_id,
++         "layer-0 sidecar_id pin validates");
++}
++
++}  // namespace
++
++int main() {
++  TestSyntheticValid();
++  TestSyntheticRejections();
++  TestRealMiaLayer0();
++  if (failures != 0) {
++    std::fprintf(stderr, "exl3_manifest_test: %d failure(s)\n", failures);
++    return 1;
++  }
++  std::printf("exl3_manifest_test: all passed\n");
++  return 0;
++}

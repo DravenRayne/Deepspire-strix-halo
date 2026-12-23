@@ -12,6 +12,10 @@ echo "== EXL3 format oracle tests"
 python3 tests/test_exl3_ref.py
 
 echo
+echo "== EXL3 sidecar builder/verifier tests"
+python3 tests/test_exl3_sidecar.py
+
+echo
 echo "== loader discovery tests"
 scripts/test-loader.sh
 
