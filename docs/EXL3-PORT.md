@@ -1,11 +1,12 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-22 (Session 1, M0; Session 2, M1; Session 3, M2a; Session 4, M2b)
-Status: S1 (M0), S2 (M1), S3 (M2a) and S4 (M2b) complete — host oracle,
-sidecar builder/verifier, manifest loader, variable-record Gufo store, EXL3
-option/load plumbing, and EXL3 device helpers/decode kernels with GPU parity
-tests. Inference with an EXL3 sidecar still fails closed until S5 wires
-`exl3_moe()`; the default GGUF lane is unchanged.
+Date: 2026-12-22 (Session 1, M0; Session 2, M1; Session 3, M2a; Session 4, M2b; Session 5, M2c)
+Status: S1 (M0), S2 (M1), S3 (M2a), S4 (M2b) and S5 (M2c) complete — host
+oracle, sidecar builder/verifier, manifest loader, variable-record Gufo store,
+EXL3 option/load plumbing, device helpers/decode kernels with GPU parity
+tests, and the wired `exl3_moe()` decode/prefill-fallback path with bounded
+chunk scratch. The default GGUF lane is unchanged; multi-row verify kernels
+and streaming overlap/prefetch tuning are S6.
 
 ## 1. Scope and provenance
 
@@ -289,7 +290,91 @@ per-stage once S4/S5 measurements land.
   `exl3_store` and `expert_store` tests pass unchanged. No `moe()` wiring yet
   (S5); GGUF lane untouched.
 
-## 8. Follow-ups
+## 8. Wired EXL3 MoE path (S5 / M2c)
 
-- S5 (M2c): `exl3_moe()` wiring (decode/verify/prefill fallback), FFN scratch,
-  runtime headroom re-check, and coherent smoke/parity/microbench.
+- `runtime/expert_store.{h,cpp}`: `ds41_expert_store_exl3_layer_widths()`
+  returns each layer's `Dsv41MoeWidths` (independent gate/up and down masks
+  built from the manifest descriptors at load; `Detect()` failure fails the
+  store). The constant device descriptor table stays `[40][384]`; the decode
+  path passes the layer slice `descriptors + layer * DS41_MAX_EXPERT` to the
+  S4 kernels.
+- `runtime/v41_decode.cpp`: `moe()` branches to `exl3_moe()` before the GGUF
+  three-table prepare/overlap block. Router, image-bias rerouting, last-layer
+  dropped rows, shared-expert logic, output sum, LoRA sites and DSpark drafting
+  are unchanged.
+  - Shared expert runs on the null stream before the blocking prepare; in a
+    split wide pass `split_shared_gate_up()` fills `sm` and
+    `split_moe_layer()` runs the shared down projection per close slice.
+    Otherwise `shared_moe()` runs normally. `routes_ready` is used for the
+    side-router or recorded after routing so route reads overlap the shared
+    expert.
+  - `ds41_expert_store_prepare_exl3(..., overlap = nullptr)` blocks until the
+    layer's records are ready; the returned base table plus the layer
+    descriptors drive every chunk.
+  - New FFN-phase scratch in `Activations`: F16 `exl3_xh_a`/`exl3_xh_b` and
+    F32 `exl3_part_a`/`exl3_part_b`, sized for `min(2048, capacity)` token
+    rows x 6 route slots (588 MiB at the 2048-row default). Prefill chunks rows
+    at `DS41_EXL3_CHUNK_ROWS` (default 2048, clamped 16..2048) to bound
+    scratch; decode/verify batches fit one chunk. Split wide passes use
+    `part_a` as the chunk SwiGLU/down-input buffer when `d->mid6` is narrow;
+    non-split passes keep SwiGLU output in `d->mid6` for imatrix/LoRA.
+  - Compute order per chunk: input transform (`gate/up` or `down`) -> gate/up
+    projection -> output transform (in-place on `part_a`/`part_b` for FP32) ->
+    `ds41_v41_swiglu` with `route_w` and `kSwigluLimit` -> down input transform
+    -> down projection -> output transform into `down6`. Dropped routes (`-1`)
+    are skipped and zeroed.
+  - Row dispatch: `n == 1` uses `ds41_v41_exl3_moe_fast_gemv_r1` with the S1
+    split policy (`Exl3DecodeSplits`; real 1214 shapes choose 20 up / 2 down)
+    over each width in the layer's masks. `n > 1` uses per-slot exact
+    ascending GEMV (`ds41_v41_exl3_moe_exact_gemv`, splits = 1) over the width
+    masks; this is the S5 correctness-first fallback for 2..16 and prefill
+    until S6/S7 add the multi-row/verify/WMMA kernels.
+  - Output epilogues default to FP32; `DS41_EXL3_ROUND_BF16=1` selects the
+    BF16 rounding epilogue for A/B parity (SwiGLU stays FP32 in the first
+    pass).
+  - Runtime headroom: S3's extra `kExl3Reserve`/`kExl3ExpertHeadroomBytes`
+    (1 GiB) covers the 588 MiB scratch plus slack; `kExl3WidePrefillMarginBytes`
+    (512 MiB) remains the transient wide-pass margin.
+- `tools/memory_budget.py`: `--exl3-expert-sidecar` (or `DS41_EXL3_SIDECAR`)
+  accounts the EXL3 chunk scratch in the device budget (`EXL3_SLOT_BYTES` x 6
+  slots x chunk rows) and reports it in allocations/JSON.
+- `tests/exl3_moe_test.cpp`: added an in-place gate/up output-transform
+  parity check (production reuses partial buffers) and an env-gated
+  `DS41_EXL3_BENCH=1` microbench for the 1214 expert shapes (6 distinct expert
+  slots, fast R1 split GEMV).
+- Validation on this host (full Mia sidecar + GGUF IQ2_XXS dense, scratch
+  and shipped gfx1151 binary rebuilt):
+  - `BUILD_TESTS=1 scripts/build.sh`; all 24 ctest targets pass
+    (`deepseek41flash.exl3_moe` including the new in-place/BF16 checks and
+    real layer-0 experts).
+  - Smoke decode prompt "The capital of France is" greedily produced
+    ` Paris. The population of Paris is about 2 million. Paris is the capital of`
+    (coherent; differs from the IQ2_XXS lane as expected for different routed
+    weights). Two repeated runs produced bit-identical logits. The BF16
+    epilogue toggle produced finite logits and the same greedy tokens.
+  - Batch prefill of a 58-token prompt with `DS41_EXL3_CHUNK_ROWS=16` vs
+    `2048` produced bit-identical logits for all 58 rows (max abs diff 0.0),
+    exercising the multi-chunk loop, exact multi-row path, and shared expert.
+  - Load/seed stats (`DS41_EXPERT_HOTNESS=0`, default fit grant):
+    sidecar 15,360 records / 98.72 GiB validated; 5,685 of 6,407 ranked
+    experts (40.86 GiB) seeded in 40.62 s (map 34.44 s, read 6.18 s) with a
+    46.12 GiB cache; a 13-step decode had 76.2% route hits, 389.1 MiB
+    read/token, 109.3 ms host wait/token and 77–306 ms/step while ~half the
+    sidecar was cached (early S5 numbers, pre-overlap/S6/S8 tuning; not a
+    kill-line measurement). A 16 GiB explicit cache seeded 1,821 experts from
+    14.36 GiB in 2.32 s and decoded coherently.
+  - Early microbench (`DS41_EXL3_BENCH=1`, 5120<->2304, 6 distinct slots,
+    fast R1; tile bytes, no scale bytes): width 1 gate+up 30.4 us/expert
+    (97.0 GB/s), down 15.0 us (98.2 GB/s); width 15 30.7 us (144.1 GB/s),
+    15.6 us (141.6 GB/s); width 2 35.5 us (166.2 GB/s), 15.4 us (191.4 GB/s);
+    width 25 34.3 us (214.7 GB/s), 18.5 us (199.7 GB/s). Session 13 IQ2_XXS
+    sparse baseline is gate/up 212–219 GB/s, down 211–256 GB/s, so low-K
+    decode arithmetic is the expected Section 8 risk; S6 will tune multi-row,
+    splits and overlap before judging speed.
+
+## 9. Follow-ups
+
+- S6 (M2d): multi-row verify kernels (`Dsv41MoeFastGemvMultiKernel` /
+  `Dsv41VerifyExpertKernel` with cap 6 verify / cap 8 multi-row), EXL3 overlap
+  callback/prefetch and streaming tuning, verify width 1–16 parity and warm
+  decode benchmarks.

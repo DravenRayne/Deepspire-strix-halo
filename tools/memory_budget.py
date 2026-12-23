@@ -70,6 +70,13 @@ WIDE_PREFILL_SCRATCH_GIB = 9.5
 # at 9216 rows) so the cache grant stays at the ~88 GiB baseline.
 SPLIT_WIDE_PREFILL_SCRATCH_GIB = 0.5
 WIDE_PREFILL_BATCH = 16384
+# EXL3 routed-expert chunk scratch (v41_decode.cpp): F16 transformed input
+# rows a/b, F32 projection partials/outputs, and the SwiGLU/down input row.
+# 6 route slots per token row; the engine chunks prefill rows at 2048 (or the
+# configured prefill batch if smaller).
+EXL3_CHUNK_ROWS = 2048
+EXL3_N_FF = 2304
+EXL3_SLOT_BYTES = 2 * N_EMBD * 2 + N_EMBD * 4 + EXL3_N_FF * 4  # xh_a/b + part_a/b
 VISION_SCRATCH_GIB = 0.5     # encoder activations up to 1024 image tokens
 DSPARK_EXTRA_GIB = 0.5       # draft head (Q2) + per-batch verification scratch
 LORA_SCRATCH_GIB = 0.008     # 8 MiB margin over 16-byte aligned factors
@@ -234,6 +241,10 @@ def main(argv=None):
     ap.add_argument("--mmproj")
     ap.add_argument("--lora", action="append", default=[],
                     help="registered text LoRA GGUF adapter; repeatable")
+    ap.add_argument("--exl3-expert-sidecar", default="",
+                    help="EXL3 routed-expert sidecar directory (also read "
+                         "from DS41_EXL3_SIDECAR); adds the EXL3 chunk "
+                         "scratch to the device budget")
     ap.add_argument("--context", type=positive_int, default=1048576)
     ap.add_argument("--sessions", type=positive_int, default=1)
     ap.add_argument("--prefill-batch", type=positive_int, default=2048)
@@ -288,13 +299,18 @@ def main(argv=None):
     if args.mmproj:
         vision_bytes = inspect(args.mmproj)["tensor_bytes"] + int(VISION_SCRATCH_GIB * GIB)
     adapter_bytes = adapter_factor_bytes(args.lora)
+    exl3_sidecar = args.exl3_expert_sidecar or os.environ.get("DS41_EXL3_SIDECAR", "").strip()
+    exl3_scratch_bytes = 0
+    if exl3_sidecar:
+        chunk_rows = max(16, min(EXL3_CHUNK_ROWS, pb))
+        exl3_scratch_bytes = chunk_rows * 6 * EXL3_SLOT_BYTES
     engram_staging = int(ENGRAM_STAGING_GIB * GIB)
     engram_row_cache = int(ENGRAM_ROW_CACHE_GIB * GIB)
     host_overhead = int(HOST_OVERHEAD_GIB * GIB)
 
     device_fixed = (acct["resident_dense_bytes"] + router_bytes + kv_bytes
                     + scratch_bytes + wide_scratch + dspark_bytes + vision_bytes
-                    + adapter_bytes)
+                    + adapter_bytes + exl3_scratch_bytes)
     host_fixed = (device_fixed + engram_staging + engram_row_cache
                   + args.cache_ram_bytes + host_overhead)
 
@@ -368,6 +384,8 @@ def main(argv=None):
              "kind": "device"},
             {"label": f"LoRA adapter factors ({len(args.lora)} file(s))", "gib": adapter_bytes / GIB,
              "kind": "device"},
+            {"label": "EXL3 routed-expert chunk scratch", "gib": exl3_scratch_bytes / GIB,
+             "kind": "device"},
             {"label": "Engram staging (pinned)", "gib": engram_staging / GIB,
              "kind": "host"},
             {"label": "Engram row cache (256 MiB)", "gib": engram_row_cache / GIB,
@@ -394,6 +412,8 @@ def main(argv=None):
             "dspark_gib": dspark_bytes / GIB,
             "vision_gib": vision_bytes / GIB,
             "adapter_gib": adapter_bytes / GIB,
+            "exl3_scratch_gib": exl3_scratch_bytes / GIB,
+            "exl3_sidecar": exl3_sidecar,
             "engram_row_cache_gib": engram_row_cache / GIB,
             "ram_cache_gib": args.cache_ram_bytes / GIB,
         },
