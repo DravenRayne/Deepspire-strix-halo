@@ -170,15 +170,16 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_expert_gemv.hip.cpp b/s
 diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/runner.cpp
 --- a/src/models/deepseek41flash/runner.cpp	2026-12-22 16:56:22.325938414 -0600
 +++ b/src/models/deepseek41flash/runner.cpp	2026-12-22 16:55:40.204371085 -0600
-@@ -182,6 +182,7 @@
+@@ -182,6 +182,8 @@
             << "rope_window_policy=deepseek41-compiled-v1\n"
             << "adapters=none\n"
             << "engram=" << EngramIdentityKey() << '\n'
 +           << "construct=" << ConstructIdentity() << '\n'
++           << "prefill_capture_policy=in-pass-only-v1\n"
             << "prefill_policy=" << prefill_policy << '\n'
             << "support_id=" << ext::kGgufIdentityScheme << ':'
             << support_fingerprint << '\n'
-@@ -204,6 +205,7 @@
+@@ -204,6 +206,7 @@
             << "context_tokens=" << max_context << '\n'
             << "dspark=" << use_dspark << '\n'
             << "draft_max_tokens=" << max_draft_tokens << '\n'
@@ -186,7 +187,7 @@ diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/r
             << "prefill_policy=" << prefill_policy << '\n';
    const auto canonical = identity.str();
    return {canonical.begin(), canonical.end()};
-@@ -620,6 +622,9 @@
+@@ -620,6 +623,9 @@
                  // A streamed pass split at a checkpoint reads its experts
                  // again; it keeps the checkpoints it covers instead.
                  .in_pass_checkpoint = model_->ExpertStore() != nullptr,
