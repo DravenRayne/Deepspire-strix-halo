@@ -1291,7 +1291,7 @@ b6812e5cd32dc9c8c81717d98eced18ee4c9060551d84be4207420449a4a4dc7  ./src/models/d
 4df61284c89e5d5cba9b9717b6d157f2ab42051827ed5568df7ce4f2fde05f1b  ./src/models/deepseek41flash/prompt_lookup.hpp
 a05a6fa38b4fe1e0ecabf3a5ecc161a4135ee15e8e915303a2c1a7941195c43b  ./src/models/deepseek41flash/provider.cpp
 63ce23222cf7ea80c13e12d56081b594e1d9cd41d90f5b2288b9a8ed5032f224  ./src/models/deepseek41flash/provider_options.hpp
-525079190a4aa120d75b92f0339e6a1dde1740e760102a48f9e592aedb49374c  ./src/models/deepseek41flash/runner.cpp
+27a5eb80085026bb48ae1c4fe5b1c7b8a44a6f341c101dd50e15f301c1045162  ./src/models/deepseek41flash/runner.cpp
 9ca53a354d3b984bc4801deb6c0ecb6ad384d4efbe2878a2f7e51a28859fd30e  ./src/models/deepseek41flash/runner.hpp
 8392d279599aa5602b3bab396cdc1bac0f7f093fbcfb7f88b5daa6156df8cddc  ./src/models/deepseek41flash/runtime/engram_row_cache.h
 ea1ad56f61f988604e3fadedef33c96b939329e14b5eac8b29bdbf1c32eb4a86  ./src/models/deepseek41flash/runtime/expert_rank.inc
@@ -2467,7 +2467,7 @@ b2b98d8da5d6166e3dc7ac4d36607367eb114d4e1bcb5bbf8fe8b375b93eba22  ./src/serving/
 da93d2cb138c95bc16ff6e7d9929ae07ea95e8a125e6685eb6471f4edd7f2374  ./src/serving/text/text_generation_scheduler.hpp
 dfc27507161ebeb0f994713773aa04338e9189ee6daa1c5d7d4e11dc004a59e7  ./src/serving/text/text_lora.cpp
 d813f1c094222b35c8a6041f375ff415868d219a0a6907eadbe2c73bc48a0c47  ./src/serving/text/text_lora.hpp
-5341944d5ba0510a2164f30a22d33aad7f08fec449135f5b74b8d9c7803cbd57  ./src/serving/text/text_model_runner.cpp
+b1f3b8f1eb181bab48a6a523376c597862153addf1261a4244ceef72650d473c  ./src/serving/text/text_model_runner.cpp
 22b7bec0e187d7f9584b941e9876288ce1bb7c72568d1d21a63f1f15dece0302  ./src/serving/text/text_model_runner.hpp
 946fea91ec31378eb48ab61bfc07ff7bad20a665b7484b6f9880e4cde262e77a  ./src/serving/text/text_publication_wait.hpp
 9c86d2d20f8faab050f8bff276acf066deb2aa725bd861138cf7af7d3cfbde6b  ./src/serving/text/text_serve_launch.cpp

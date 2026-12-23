@@ -186,6 +186,16 @@ diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/r
             << "prefill_policy=" << prefill_policy << '\n';
    const auto canonical = identity.str();
    return {canonical.begin(), canonical.end()};
+@@ -620,6 +622,9 @@
+                 // A streamed pass split at a checkpoint reads its experts
+                 // again; it keeps the checkpoints it covers instead.
+                 .in_pass_checkpoint = model_->ExpertStore() != nullptr,
++                // Compressor groups close on even positions, as in-pass
++                // checkpoints require.
++                .prefill_alignment = 2,
+                 .max_in_pass_checkpoints = DS41_DECODER_MAX_CAPTURES,
+             },
+         .sampling_defaults = SamplingDefaults(),
 diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/deepseek41flash/runtime/expert_store.cpp
 --- a/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-22 16:56:22.341832093 -0600
 +++ b/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-22 16:55:46.021524326 -0600
@@ -508,3 +518,28 @@ diff -ruN a/src/models/deepseek41flash/tests/shard_layout_test.cpp b/src/models/
    OnlyEngram();
    ExternalEngram();
    NotGguf();
+diff -ruN a/src/serving/text/text_model_runner.cpp b/src/serving/text/text_model_runner.cpp
+--- a/src/serving/text/text_model_runner.cpp	2026-12-22 15:58:26.433336720 -0600
++++ b/src/serving/text/text_model_runner.cpp	2026-12-22 18:36:13.571122051 -0600
+@@ -1221,6 +1221,21 @@
+   const auto position =
+       planned != 0 && target - planned <= kSharedCheckpointSlack ? planned
+                                                                  : target;
++  if (position == target && capabilities.in_pass_checkpoint) {
++    // An optional cross-conversation boundary must not split a prefill pass
++    // on a runner that keeps its checkpoints in place: a split repeats
++    // streamed expert reads and changes the prompt's numerics.
++    try {
++      const auto& state =
++          dynamic_cast<const TextRunnerState&>(impl_->lease->state());
++      if (!impl_->runner->PrefillCheckpointBytes(
++              state, impl_->prompt, offset, impl_->prompt.size() - offset,
++              target))
++        return 0;
++    } catch (...) {
++      return 0;
++    }
++  }
+   if (position == target && !std::ranges::binary_search(checkpoints, target))
+     checkpoints.insert(std::ranges::upper_bound(checkpoints, target), target);
+   // Prompt snapshots are retained as continuation boundaries already.
