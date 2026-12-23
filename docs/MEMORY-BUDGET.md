@@ -110,6 +110,7 @@ min_up_split    = 20 * 6 * 2304                     # float elements
 exl3_scratch    = slots*5120*2*2                    # F16 xh_a + xh_b bytes
                 + (max(slots*5120, min_up_split)
                    + max(slots*2304, min_up_split)) * 4
+                + 384*48 + 4                       # bucket table + unique count
 exl3_headroom   = 1 GiB                             # runtime expert-cache headroom
 exl3_wide_margin= 0.5 GiB                           # only when wide prefill > 0
 device_fixed   += exl3_scratch + exl3_wide_margin
@@ -117,7 +118,7 @@ host_fixed     += exl3_headroom
 ```
 
 The scratch allocation (`exl3_scratch_gib`, ~588 MiB at the default 2048-row
-chunk; 5,038,080 B at 16 rows) is kept separate from the 1 GiB
+chunk; 5,056,516 B at 16 rows) is kept separate from the 1 GiB
 `kExl3Reserve`/`kExl3ExpertHeadroomBytes` runtime headroom and the 512 MiB
 `kExl3WidePrefillMarginBytes` `WidePrefill::Acquire` margin, so they are not
 double counted. `DS41_EXL3_CHUNK_ROWS` is honored by the planner exactly as

@@ -1,12 +1,12 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-22 (Session 1, M0; Session 2, M1; Session 3, M2a; Session 4, M2b; Session 5, M2c)
-Status: S1 (M0), S2 (M1), S3 (M2a), S4 (M2b) and S5 (M2c) complete — host
-oracle, sidecar builder/verifier, manifest loader, variable-record Gufo store,
-EXL3 option/load plumbing, device helpers/decode kernels with GPU parity
-tests, and the wired `exl3_moe()` decode/prefill-fallback path with bounded
-chunk scratch. The default GGUF lane is unchanged; multi-row verify kernels
-and streaming overlap/prefetch tuning are S6.
+Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d)
+Status: S1–S6 complete — host oracle, sidecar builder/verifier, manifest
+loader, variable-record Gufo store, EXL3 option/load plumbing, device
+helpers/decode kernels, wired `exl3_moe()` path, and the S6 multi-row
+verify/multi-row GEMV paths, tuned 1-row decode splits and warm decode
+benchmarks. The default GGUF lane is unchanged; EXL3 prefill WMMA grouped
+kernels and prefill/streaming tuning are S7–S8.
 
 ## 1. Scope and provenance
 
@@ -379,15 +379,103 @@ per-stage once S4/S5 measurements land.
     decode arithmetic is the expected Section 8 risk; S6 will tune multi-row,
     splits and overlap before judging speed.
 
-## 9. Follow-ups
+## 9. Multi-row verify, tuned decode splits and warm decode (S6 / M2d)
 
-- S6 (M2d): multi-row verify kernels (`Dsv41MoeFastGemvMultiKernel` /
-  `Dsv41VerifyExpertKernel` with cap 6 verify / cap 8 multi-row), EXL3 overlap
-  callback/prefetch and streaming tuning, verify width 1–16 parity and warm
-  decode benchmarks.
+- `kernels/rocm/ds41_exl3_moe.hip.cpp` / `ds41_v41.h` (patch series):
+  - `Dsv41MoeFastGemvMultiKernel` — ported from Crucible v0.53.0 with
+    descriptor/base-table expert lookup, unstriped column layout,
+    half-K-safe `DecodeLane` (no third dword) and `{1,15,2,25}` width dispatch.
+    It loads/decodes each deduplicated expert bucket once for up to 8 route
+    slots (duplicate buckets cover repeated experts) and writes split partials
+    `[S][slots][out_dim]` for the existing output transform; exposed as
+    `ds41_v41_exl3_moe_fast_gemv_multi`.
+  - `Dsv41VerifyExpertKernel` — non-split Crucible verify kernel with
+    `R_MAX=6`, grouper cap 6, fused output WHT128/`svh` epilogue and a
+    runtime FP32/BF16 rounding switch (S6 F32 variant), plus
+    `ds41_v41_exl3_moe_verify` and `ds41_v41_exl3_moe_zero_f32` (missing ranks
+    and dropped routes stay zero; the caller zeroes outputs once before the
+    per-width launches). The Crucible `Split=true`/paired `sub2_mul1` path is
+    not ported: n=1 keeps the faster R1 path, and S6 measurements did not
+    need the paired decode optimization.
+  - `Dsv41VerifySwiGluKernel` — fused clamped SwiGLU (route weight, optional
+    BF16 rounding) + down-projection input transform using the down
+    descriptor's `in_scale`; optional `mid_out` writes the unrounded FP32
+    SwiGLU rows for LoRA/imatrix consumers, and dropped routes write zeros.
+    Exposed as `ds41_v41_exl3_moe_verify_swiglu`.
+  - Kernel metadata: 28 kernels in the object, 0 scratch, 0 VGPR/SGPR spills;
+    verify 65–70 VGPR / 15–17 KiB LDS, multi-row 55–63 VGPR / 18–21 KiB LDS,
+    fused SwiGLU 32 VGPR.
+- `runtime/v41_decode.cpp` (patch series):
+  - `Activations` gains dedicated cap-384 bucket storage plus a unique-count
+    word (18,436 bytes; mirrored in `tools/memory_budget.py`). `exl3_moe()`
+    dispatches n=1 to fast R1, n=2..16 (single chunk, `used <= 6`, cap-6
+    slots <= 384) to deduplicated verify + fused SwiGLU + verify down, and
+    keeps the chunked exact fallback for n>16 until S7 grouped WMMA.
+    `DS41_EXL3_MULTI=1` selects the cap-8 multi-row GEMV + output-transform/
+    SwiGLU variant for A/B. Split-wide shared batches keep the non-verify
+    chunk path; dropped routes are zeroed; `mid6` keeps the FP32 SwiGLU rows
+    for LoRA.
+  - The 1-row gate/up K-split count is tuned per S6 microbench: `S=5`
+    (candidates {5,10,8,4,2,1} with the same cap/scratch checks) replaces
+    S=20 in production, keeping down at S=2. The S1 oracle
+    `Exl3DecodeSplits` and its 20/2 contract tests stay unchanged. Sweep
+    (5120<->2304, 6 distinct slots, tile GB/s): width 1 gate+up S20 96.0 vs
+    S8 99.4; width 15 139.2 vs S10 144.4; width 2 165.6 vs S5 191.5; width
+    25 212.0 vs S5 212.4; down S2 was best or within noise for widths 1/15/2
+    (width 25 S6 209.1 vs S2 199.9, not selected to keep one split count per
+    layer).
+  - `DS41_EXL3_BENCH=1` microbench now checks every launch return code and
+    `DS41_EXL3_BENCH_SWEEP=1` sweeps split counts; the test `DeviceLayer`
+    release path is idempotent.
+- Tests (`tests/exl3_moe_test.cpp`, patch series):
+  - `RunMultiRowParity`: all widths/mixed projections, cap-8 buckets with an
+    expert repeated >8 (duplicate bucket) and a dropped route, up splits 4/1
+    and down splits 2/1 against the host oracle, plus invalid split/slot
+    rejection.
+  - `RunVerifyParity`: rows 1–16 with topk=6, mixed widths, experts repeated
+    >6 (cap-6 duplicate buckets), `-1` routes, zeroed dropped rows, FP32 and
+    BF16 verify epilogues (BF16 equals exact rounding of the FP32 result),
+    fused SwiGLU FP32/BF16 vs `HostSwiGluValue` and the down input transform
+    vs `HostActivationTransform`, and down verify vs `HostMul1MatVec`.
+  - Real Mia layer-0 tests unchanged and passing; worst synthetic errors
+    2.2e-4 max-abs ratio / 1.8e-4 relative L2 (documented limits 1e-3).
+- Overlap/prefetch: the S5 prediction callback stays; no hit-row compute
+  overlap was added because the warm server measured 100% route hits / 0.00
+  MiB read per token and the cold first request was only ~7% below warm
+  (51.1 vs 55.3 tok/s DSpark), so read-wait overlap is not justified yet.
+  Record-mode prefetch/predict/hotness behavior remains covered by the S3
+  store tests and the warm server run (seeded 11,359 of 12,999 ranked experts
+  / 75.25 GiB in 22.85 s with DSpark, 13.31 s without).
+- Validation on this host (full Mia sidecar + GGUF IQ2_XXS dense, rebuilt
+  shipped gfx1151 binary): `BUILD_TESTS=1 scripts/build.sh`, 24/24 ctest
+  targets pass (`exl3_moe`, `exl3_store`, `exl3_format`, `exl3_manifest`,
+  `expert_store`, `expert_stream_test`).
+- Warm decode benchmark (server, 128 tokens, greedy, context 1M, 86.36 GiB
+  expert cache, 100% route hits, built-in V4.1 ranking seed):
+  - DSpark on (6 measured + 2 warmup): code **55.34** tok/s (51.10 cold),
+    prose **31.23** (31.55 cold), reasoning **48.69** (47.29 cold), median
+    draft acceptance ~89% / 60% / 79.5%. Host wait 15 ms/token.
+  - DSpark off (3 measured + 1 warmup, same cache): code **22.55** tok/s,
+    prose **22.73**, reasoning **22.55**; host wait ~38 ms/token.
+  - Both clear the provisional kill line (20 code / 12 prose) and the DSpark
+    lane is comparable to the Session 14 IQ2_XXS baseline
+    (51.62 / 31.60 / 44.23) on warm decode without the S7 prefill work yet.
+  - Batch n>1 arithmetic differs from n=1 by ~1e-5 relative at layer 0
+    (verify/multi vs split R1); as expected for MoE routing, rare near-tie
+    expert selections can diverge later, so batch-vs-single-token comparisons
+    are validated at the host-parity level (and per-layer smoke) rather than
+    bit-identical logits.
+
+## 10. Follow-ups
+
+- S7 (M3a): EXL3 prefill WMMA grouped MoE (`Dsv41GroupRoutesKernel` /
+  `PackRoutes` / `RouteProject` / `PackedProject` / `PackedReduce` /
+  `PackedReduceMixedKernel`, `PrefillWideBody` dependency, FP32 variants,
+  chunked wiring, rows 17–63 check) and cold/warm prefill benchmarks.
+- S8 (M3b): prefill/streaming tuning and memory-budget docs.
 
 
-## 10. Post-S5 review fixes
+## 11. Post-S5 review fixes
 
 - **Base-checkpoint binding:** the store computes a deterministic content
   identity over the loaded GGUF shards/tensors and requires it to match the

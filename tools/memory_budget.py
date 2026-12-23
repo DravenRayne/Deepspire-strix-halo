@@ -79,6 +79,10 @@ EXL3_MIN_CHUNK_ROWS = 16
 EXL3_N_FF = 2304
 EXL3_ROUTE_SLOTS = 6
 EXL3_MIN_UP_SPLIT_ROWS = 20
+# Multi-row verify/multi-row bucket tables (Activation scratch, S6).
+EXL3_GROUP_SLOTS = 384
+EXL3_BUCKET_BYTES = 48
+EXL3_BUCKET_SCRATCH_BYTES = EXL3_GROUP_SLOTS * EXL3_BUCKET_BYTES + 4
 # extra expert-cache headroom in serving (runner.cpp kExl3ExpertHeadroomBytes)
 # and non-serving FitExpertCache (expert_store.cpp kExl3Reserve); the planner
 # takes the larger applicable reserve once, not both summed.
@@ -185,7 +189,8 @@ def exl3_scratch_bytes(prefill_batch: int, env: dict | None = None) -> int:
     min_up_split = EXL3_MIN_UP_SPLIT_ROWS * EXL3_ROUTE_SLOTS * EXL3_N_FF
     part_a = max(slots * N_EMBD, min_up_split)
     part_b = max(slots * EXL3_N_FF, min_up_split)
-    return slots * N_EMBD * 2 * 2 + (part_a + part_b) * 4
+    return (slots * N_EMBD * 2 * 2 + (part_a + part_b) * 4 +
+            EXL3_BUCKET_SCRATCH_BYTES)
 
 
 def exl3_sidecar_accounting(path: str) -> dict:

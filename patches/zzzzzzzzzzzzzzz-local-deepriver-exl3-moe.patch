@@ -1,7 +1,7 @@
 diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deepseek41flash/runtime/v41_decode.cpp
---- a/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 11:40:35.261340942 -0600
-+++ b/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 11:41:00.402248782 -0600
-@@ -114,6 +114,20 @@
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 13:03:05.556134360 -0600
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 13:03:05.643845591 -0600
+@@ -114,6 +114,50 @@
  constexpr uint64_t kEngramRowsPerThread = 4;
  constexpr float kSwigluLimit = DS41_SWIGLU_CLAMP_EXP;
  constexpr uint32_t kDecodeRows = 8;  // see ds41_decoder::decode_rows
@@ -9,6 +9,36 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 + * prompts (~0.29 MiB per row of chunk). Wide prompts run one chunk at a time;
 + * decode and verify batches are smaller than one chunk. */
 +constexpr uint32_t kExl3ChunkRows = 2048;
++/* S6 multi-row verify path: DSpark verify (up to DS41_DECODER_MAX_SPECULATIVE)
++ * and prompt-lookup/joint batches (up to DS41_DECODER_MAX_JOINT) are at most
++ * 16 rows; prefill batches above this keep the chunked exact fallback until
++ * the S7 grouped WMMA path. */
++constexpr uint32_t kExl3VerifyMaxRows = 16;
++/* Tuned gate/up K-split count for the 1-row fast path (S6 microbench):
++ * S=5 was best or within ~1% of the best across all four routed widths for
++ * the 1214 shapes (S=20 cost 16% on width code 2 and ~4% on 1/15), while
++ * keeping the same partial-buffer cap contract. Down keeps the S=2 policy. */
++int exl3_fast_up_splits(int in_dim, int out_dim, int rows,
++                        uint64_t part_cap) {
++  if (in_dim <= 0 || out_dim <= 0 || rows <= 0 || part_cap == 0 ||
++      (in_dim & 127) || (out_dim & 127)) {
++    return 1;
++  }
++  const int n_blocks = out_dim >> 7;
++  const int n_chunks = in_dim >> 7;
++  if (n_blocks >= 160) return 1;
++  const int min_chunks = n_blocks <= 6 ? 1 : 2;
++  for (int cand : {5, 10, 8, 4, 2, 1}) {
++    if (n_chunks % cand == 0 && n_chunks / cand >= min_chunks &&
++        n_blocks * cand <= 360 &&
++        static_cast<uint64_t>(cand) * static_cast<uint64_t>(rows) *
++                static_cast<uint64_t>(out_dim) <=
++            part_cap) {
++      return cand;
++    }
++  }
++  return 1;
++}
 +uint32_t exl3_chunk_rows() {
 +  static const uint32_t rows = [] {
 +    const char* e = std::getenv("DS41_EXL3_CHUNK_ROWS");
@@ -22,7 +52,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
  /* Prompt batches need no single-token arithmetic: from 7 rows the batched
   * paths are faster (7 rows 108 -> 99 ms, 8 rows 122 -> 99 ms). */
  constexpr uint32_t kPromptDecodeRows = 6;
-@@ -402,6 +416,15 @@
+@@ -402,6 +446,19 @@
    int32_t* wave_pinned = nullptr;
    hipEvent_t wave_events[kWaveRing] = {};
    float *g6 = nullptr, *u6 = nullptr, *mid6 = nullptr, *down6 = nullptr;
@@ -35,10 +65,14 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 +  float* exl3_part_b = nullptr;
 +  uint64_t exl3_part_cap = 0;  // min(part_a, part_b) float elements
 +  uint32_t exl3_chunk_rows = 0;
++  /* Deduplicated expert buckets and unique count for the multi-row verify /
++     multi-row GEMV dispatch (S6). */
++  ds41_v41_exl3_small_bucket* exl3_buckets = nullptr;
++  int32_t* exl3_n_unique = nullptr;
    float *sg = nullptr, *su = nullptr, *sm = nullptr, *sd = nullptr;
    float *engram_in = nullptr, *engram_kv = nullptr, *logits = nullptr;
    /* Pinned staging for the Engram rows of a batch (capacity rows), per
-@@ -2464,11 +2487,182 @@
+@@ -2464,11 +2521,294 @@
    return true;
  }
  
@@ -107,6 +141,20 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 +  const bool use_fast = n == 1;
 +  const bool use_mid6 = !split_shared;
 +  const uint32_t chunk_cap = d->exl3_chunk_rows;
++  /* Optional A/B path: deduplicated cap-8 multi-row GEMV (K-split) instead of
++   * the fused verify kernels for 2..16 rows. Default is verify. */
++  static const bool multi_path = [] {
++    const char* e = std::getenv("DS41_EXL3_MULTI");
++    return e && e[0] == '1';
++  }();
++  const bool verify_eligible =
++      !use_fast && d->exl3_buckets && d->exl3_n_unique && !split_shared &&
++      widths->Fast() && n <= kExl3VerifyMaxRows && n <= chunk_cap &&
++      (uint64_t)n * (uint64_t)used <=
++          (uint64_t)ds41::exl3::kDsv41GroupSlots &&
++      (uint64_t)n * (uint64_t)used * (uint64_t)ff <= d->exl3_part_cap;
++  const bool use_multi = multi_path && verify_eligible;
++  const bool use_verify = verify_eligible && !use_multi;
 +  for (uint32_t r0 = 0; r0 < n;) {
 +    const uint32_t rc = std::min<uint32_t>(chunk_cap, n - r0);
 +    const uint32_t slots = rc * (uint32_t)used;
@@ -117,14 +165,112 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 +        d->down6 + (uint64_t)r0 * used * dim_out;
 +    float* mid_dst = use_mid6 ? d->mid6 + (uint64_t)r0 * used * ff
 +                              : d->exl3_part_a;
++    if (use_verify) {
++      if (ds41_v41_exl3_moe_group_small_rows(
++              ids, slots, d->exl3_buckets, d->exl3_n_unique,
++              (uint32_t)ds41::exl3::kDsv41VerifyMaxRows) != 0)
++        return false;
++      if (ds41_v41_exl3_moe_in_transform(
++              src, table, descs, ids, slots, (uint32_t)used, kDim,
++              /*is_down=*/0, d->exl3_xh_a, d->exl3_xh_b) != 0)
++        return false;
++      /* Missing ranks and dropped routes keep zero rows: zero the outputs
++       * once before the per-width verify launches fill matching experts. */
++      if (ds41_v41_exl3_moe_zero_f32(d->exl3_part_a, d->exl3_part_b, slots,
++                                     ff) != 0)
++        return false;
++      bool ok = true;
++      widths->Each(false, [&](int width) {
++        if (ds41_v41_exl3_moe_verify(
++                width, round_bf16 ? 1 : 0, table, descs, d->exl3_buckets,
++                d->exl3_n_unique, slots, d->exl3_xh_a, d->exl3_xh_b, kDim, ff,
++                /*is_down=*/0, d->exl3_part_a, d->exl3_part_b) != 0)
++          ok = false;
++      });
++      if (!ok)
++        return false;
++      /* Fused SwiGLU + down input transform. mid6 keeps the FP32 SwiGLU rows
++       * for LoRA (non-split layout); split wide uses the chunk scratch. */
++      if (ds41_v41_exl3_moe_verify_swiglu(
++              d->exl3_part_a, d->exl3_part_b, weights, table, descs, ids,
++              slots, ff, kSwigluLimit, round_bf16 ? 1 : 0, d->exl3_xh_a,
++              use_mid6 ? mid_dst : nullptr) != 0)
++        return false;
++      if (ds41_v41_exl3_moe_zero_f32(down_dst, nullptr, slots, dim_out) != 0)
++        return false;
++      ok = true;
++      widths->Each(true, [&](int width) {
++        if (ds41_v41_exl3_moe_verify(
++                width, round_bf16 ? 1 : 0, table, descs, d->exl3_buckets,
++                d->exl3_n_unique, slots, d->exl3_xh_a, nullptr, ff, dim_out,
++                /*is_down=*/1, down_dst, nullptr) != 0)
++          ok = false;
++      });
++      if (!ok)
++        return false;
++      r0 += rc;
++      continue;
++    }
++    if (use_multi) {
++      if (ds41_v41_exl3_moe_group_small_rows(
++              ids, slots, d->exl3_buckets, d->exl3_n_unique,
++              (uint32_t)ds41::exl3::kDsv41MultiRowMaxSlots) != 0)
++        return false;
++      if (ds41_v41_exl3_moe_in_transform(
++              src, table, descs, ids, slots, (uint32_t)used, kDim,
++              /*is_down=*/0, d->exl3_xh_a, d->exl3_xh_b) != 0)
++        return false;
++      const int s_up = ds41::exl3::Dsv41MoeProjectionSplits(
++          kDim, ff, (int)slots, d->exl3_part_cap, false);
++      bool ok = true;
++      widths->Each(false, [&](int width) {
++        if (ds41_v41_exl3_moe_fast_gemv_multi(
++                width, table, descs, d->exl3_buckets, d->exl3_n_unique, slots,
++                d->exl3_xh_a, d->exl3_xh_b, kDim, ff, (uint32_t)s_up, 0,
++                d->exl3_part_a, d->exl3_part_b) != 0)
++          ok = false;
++      });
++      if (!ok)
++        return false;
++      if (ds41_v41_exl3_moe_out_transform(
++              d->exl3_part_a, d->exl3_part_b, table, descs, ids, slots, ff,
++              (uint32_t)s_up, /*is_down=*/0, round_bf16 ? 1 : 0,
++              d->exl3_part_a, d->exl3_part_b) != 0)
++        return false;
++      if (ds41_v41_swiglu(d->exl3_part_a, d->exl3_part_b, weights, mid_dst,
++                          slots, ff, kSwigluLimit) != 0)
++        return false;
++      if (ds41_v41_exl3_moe_in_transform(
++              mid_dst, table, descs, ids, slots, (uint32_t)used, ff,
++              /*is_down=*/1, d->exl3_xh_a, nullptr) != 0)
++        return false;
++      const int s_dn = ds41::exl3::Dsv41MoeProjectionSplits(
++          ff, dim_out, (int)slots, d->exl3_part_cap, true);
++      ok = true;
++      widths->Each(true, [&](int width) {
++        if (ds41_v41_exl3_moe_fast_gemv_multi(
++                width, table, descs, d->exl3_buckets, d->exl3_n_unique, slots,
++                d->exl3_xh_a, nullptr, ff, dim_out, (uint32_t)s_dn, 1,
++                d->exl3_part_a, nullptr) != 0)
++          ok = false;
++      });
++      if (!ok)
++        return false;
++      if (ds41_v41_exl3_moe_out_transform(
++              d->exl3_part_a, nullptr, table, descs, ids, slots, dim_out,
++              (uint32_t)s_dn, /*is_down=*/1, round_bf16 ? 1 : 0, down_dst,
++              nullptr) != 0)
++        return false;
++      r0 += rc;
++      continue;
++    }
 +    if (ds41_v41_exl3_moe_in_transform(
 +            src, table, descs, ids, slots, (uint32_t)used, kDim,
 +            /*is_down=*/0, d->exl3_xh_a, d->exl3_xh_b) != 0)
 +      return false;
 +    int s_up = 1;
 +    if (use_fast) {
-+      s_up = ds41::exl3::Exl3DecodeSplits(kDim, ff, (int)slots,
-+                                          d->exl3_part_cap);
++      s_up = exl3_fast_up_splits(kDim, ff, (int)slots, d->exl3_part_cap);
 +      bool ok = true;
 +      widths->Each(false, [&](int width) {
 +        if (ds41_v41_exl3_moe_fast_gemv_r1(
@@ -222,7 +368,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
    const ds41_weights* w = d->engine->weights;
    const ds41_layer_weights* l = &w->layer[il];
    const int used = (int)DS41_N_EXPERT_USED;
-@@ -2595,6 +2789,11 @@
+@@ -2595,6 +2935,11 @@
    if (f16_gate && ds41_v41_to_half(d->xn, x16, (uint64_t)n * kDim))
      return false;
    const uint16_t* shared_x16 = f16_gate ? x16 : nullptr;
@@ -234,7 +380,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
    /* A TP2 prefill pass sends the shared SwiGLU rows while the routed gate
     * and up run, and the routed rows while the shared down projection runs. */
    const bool overlap = tp && !d->engine->expert_store && n >= kOverlapRows &&
-@@ -3663,8 +3862,26 @@
+@@ -3663,8 +4008,29 @@
        DS41_N_EXPERT_USED * sizeof(int32_t) +
        (routed_plan_ints(1) - routed_plan_ints(0)) * sizeof(int32_t) +
        kDim * sizeof(float);
@@ -258,12 +404,15 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 +    fixed += slots * kDim * sizeof(uint16_t) * 2 +
 +             (std::max(slots * kDim, min_up_split) +
 +              std::max(slots * DS41_N_FF_EXP, min_up_split)) *
-+                 sizeof(float);
++                 sizeof(float) +
++             static_cast<uint64_t>(ds41::exl3::kDsv41GroupSlots) *
++                 sizeof(ds41_v41_exl3_small_bucket) +
++             sizeof(int32_t);
 +  }
    size_t free_bytes = 0, total_bytes = 0;
    bool ok = hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
    const uint64_t budget = free_bytes > kDeviceReserve + fixed
-@@ -3681,6 +3898,25 @@
+@@ -3681,6 +4047,30 @@
                                  engine->prefill_batch / 16 * 16);
    a.score_rows = std::min(rows, a.capacity);
    const uint64_t cap = a.capacity;
@@ -283,13 +432,18 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 +    a.exl3_part_a = alloc<float>(sh->device, part_a_count);
 +    a.exl3_part_b = alloc<float>(sh->device, part_b_count);
 +    a.exl3_part_cap = std::min(part_a_count, part_b_count);
++    a.exl3_buckets = reinterpret_cast<ds41_v41_exl3_small_bucket*>(
++        alloc<uint8_t>(sh->device,
++                       static_cast<uint64_t>(ds41::exl3::kDsv41GroupSlots) *
++                           sizeof(ds41_v41_exl3_small_bucket)));
++    a.exl3_n_unique = alloc<int32_t>(sh->device, 1);
 +    ok = ok && a.exl3_xh_a && a.exl3_xh_b && a.exl3_part_a &&
-+         a.exl3_part_b;
++         a.exl3_part_b && a.exl3_buckets && a.exl3_n_unique;
 +  }
    /* An engine at its full default batch can run a long prompt in wider
     * passes (DS41_WIDE_PREFILL_BATCH rows when streamed, kMaxBatch otherwise)
     * once the expert cache has made room (ds41_decoder_map_wide). A buffer
-@@ -4764,7 +5000,7 @@
+@@ -4764,7 +5154,7 @@
    const float eps = DS41_RMS_EPS;
    static_cast<Activations&>(*d) = sh.views;
    d->pos = pos0;
@@ -298,7 +452,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
    const ds41_layer_weights* l = &d->engine->weights->layer[il];
    const ds41_layer_weights* then = next_layer(d, il, true);
    const uint32_t S = sh.narrow.capacity;
-@@ -5140,9 +5376,9 @@
+@@ -5140,9 +5530,9 @@
  
  /* Evaluates n tokens; the decoder layers run the positions from keep_from
   * on (bounded replay; 0 runs every row), whose windows start there. */
@@ -311,7 +465,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
    if (!d)
      return 1;
    d->lora_nonfinite = false;
-@@ -5162,7 +5398,8 @@
+@@ -5162,7 +5552,8 @@
        return 1;
    if (d->shared->split && n > d->shared->narrow.capacity && !layer_fn &&
        !d->spec_n && !d->engine->exact_prefill && wide_split_enabled() &&
@@ -321,7 +475,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
      return eval_rows_split(d, tokens, n, keep_from, logits, logit_rows);
    const auto lora_use = lora_submission(d);
    const ds41_weights* w = d->engine->weights;
-@@ -5447,6 +5684,62 @@
+@@ -5447,6 +5838,62 @@
      d->images.assign(images, images + (images ? n_images : 0));
  }
  

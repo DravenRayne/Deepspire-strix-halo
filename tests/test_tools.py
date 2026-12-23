@@ -655,15 +655,17 @@ def test_exl3_budget_formula():
     check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "bad"}) == 16,
           "EXL3 invalid env mirrors strtol 0 -> clamp 16")
     # At 16 rows: slots=96; xh=1,966,080, part_a=1,966,080,
-    # part_b=max(221184,276480)*4=1,105,920 -> 5,038,080 bytes.
-    check(memory_budget.exl3_scratch_bytes(16, {}) == 5_038_080,
+    # part_b=max(221184,276480)*4=1,105,920, plus 384 bucket records and the
+    # unique-count word (18,436) -> 5,056,516 bytes.
+    check(memory_budget.exl3_scratch_bytes(16, {}) == 5_056_516,
           "EXL3 16-row scratch matches C++ minimum split buffers")
     check(memory_budget.exl3_scratch_bytes(2048, {"DS41_EXL3_CHUNK_ROWS": "16"})
-          == 5_038_080, "EXL3 chunk env overrides prefill batch")
+          == 5_056_516, "EXL3 chunk env overrides prefill batch")
     default_scratch = memory_budget.exl3_scratch_bytes(2048, {})
     slots = 2048 * 6
-    want = slots * memory_budget.N_EMBD * 4 + (
-        slots * memory_budget.N_EMBD + slots * memory_budget.EXL3_N_FF) * 4
+    want = (slots * memory_budget.N_EMBD * 4 + (
+        slots * memory_budget.N_EMBD + slots * memory_budget.EXL3_N_FF) * 4 +
+        memory_budget.EXL3_BUCKET_SCRATCH_BYTES)
     check(default_scratch == want,
           "EXL3 default scratch matches C++ per-slot buffers")
 

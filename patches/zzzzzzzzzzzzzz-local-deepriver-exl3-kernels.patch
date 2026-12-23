@@ -1,6 +1,6 @@
 diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41flash/extension.cmake
---- a/src/models/deepseek41flash/extension.cmake	2026-12-23 11:40:35.400366117 -0600
-+++ b/src/models/deepseek41flash/extension.cmake	2026-12-23 11:40:35.446990822 -0600
+--- a/src/models/deepseek41flash/extension.cmake	2026-12-23 13:03:05.560837135 -0600
++++ b/src/models/deepseek41flash/extension.cmake	2026-12-23 13:03:05.602845116 -0600
 @@ -92,6 +92,7 @@
    gufo_extension_hip_sources(gufo_deepseek41flash_hip
      SOURCES
@@ -19,8 +19,8 @@ diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41fl
  _deepseek41flash_test(text_lora "hip;gpu;rdna35;external-model"
    LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
 diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41flash/extension.json
---- a/src/models/deepseek41flash/extension.json	2026-12-23 11:41:00.414596959 -0600
-+++ b/src/models/deepseek41flash/extension.json	2026-12-23 11:41:00.414631985 -0600
+--- a/src/models/deepseek41flash/extension.json	2026-12-23 13:03:05.560861211 -0600
++++ b/src/models/deepseek41flash/extension.json	2026-12-23 13:03:05.603845128 -0600
 @@ -327,6 +327,14 @@
        ],
        "role": "test"
@@ -51,8 +51,8 @@ diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41fla
    "test_labels": [
 diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp
 --- a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp	1969-12-31 18:00:00.000000000 -0600
-+++ b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp	2026-12-23 11:41:00.400719002 -0600
-@@ -0,0 +1,743 @@
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp	2026-12-23 13:03:05.605042220 -0600
+@@ -0,0 +1,1339 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//
 +// DeepRiver EXL3 mul1 routed-expert decode kernels and C API (Session S4).
@@ -507,6 +507,499 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp b/src/
 +#endif
 +}
 +
++// On-GPU expert-deduplicated multi-row (rows = 2..16) K-split coalesced MoE
++// GEMV (S6; ported from Crucible v0.53.0 Dsv41MoeFastGemvMultiKernel).
++// Each bucket holds up to 8 route slots of one expert; weight tiles are
++// loaded and decoded once per bucket and reused across its slots. Grid:
++// (out_dim/128, n_mat * S, total_slots), Block: 256. Scratch=0.
++template <int K>
++__global__ void __launch_bounds__(256)
++Dsv41MoeFastGemvMultiKernel(const void* const* base_table,
++                            const ds41_v41_exl3_record_desc* raw_descs,
++                            const Dsv41MoeSmallBucket* __restrict__ buckets,
++                            const int32_t* __restrict__ d_n_unique,
++                            int total_slots, const __half* __restrict__ xh_a,
++                            const __half* __restrict__ xh_b, int in_dim,
++                            int out_dim, int S, int is_down,
++                            float* __restrict__ part_a,
++                            float* __restrict__ part_b) {
++#if defined(__HIP_DEVICE_COMPILE__)
++  const Dsv41Exl3RecordDesc* descs = RecordDescs(raw_descs);
++  const int bi = static_cast<int>(blockIdx.z);
++  const int n_unique = __builtin_amdgcn_readfirstlane(*d_n_unique);
++  if (bi >= n_unique || bi >= total_slots) return;
++
++  const Dsv41MoeSmallBucket bk = buckets[bi];
++  const int e = __builtin_amdgcn_readfirstlane(bk.expert_id);
++  const int cnt = __builtin_amdgcn_readfirstlane(bk.count);
++  if (e < 0 || cnt <= 0) return;
++
++  const int grp = static_cast<int>(blockIdx.x);
++  const int y = static_cast<int>(blockIdx.y);
++  const int z = is_down ? 0 : (y / S);
++  const int s = is_down ? y : (y - z * S);
++  const int mat =
++      is_down ? kDsv41Exl3Down : (z == 0 ? kDsv41Exl3Gate : kDsv41Exl3Up);
++  const Exl3ProjView lin = Exl3Proj(base_table, descs, e, mat);
++  if (__builtin_amdgcn_readfirstlane(lin.width_code) != K) return;
++
++  constexpr int kT = TileDwords(K);
++  constexpr int kChunk = 8;
++  constexpr int kChunkDwords = kChunk * kT;
++  constexpr int kXChunkDwords = kChunk * 8;
++  alignas(16) __shared__ uint32_t s_wt[8 * kChunkDwords];
++  alignas(16) __shared__ uint32_t s_xs[8 * 8 * kXChunkDwords];
++
++  const int tid = static_cast<int>(threadIdx.x);
++  const int lane = tid & 31;
++  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
++  const int q = lane & 3;
++  const int b = grp * 8 + wave;
++  const int A = __builtin_amdgcn_readfirstlane(in_dim >> 4);
++  const int span = __builtin_amdgcn_readfirstlane(A / S);
++  const int a0 = s * span;
++  const int n_chunks = span >> 3;
++  if (b * 16 >= out_dim || n_chunks <= 0 || (span & 7) != 0) return;
++
++  const LaneWindow<K> win(lane);
++  const int d0 = win.d0;
++  const int d1 = (win.d0 + 1) % kT;
++
++  using B64u2 = uint32_t __attribute__((ext_vector_type(2)));
++  uint32_t* wt_wave = s_wt + wave * kChunkDwords;
++  uint32_t* xs_wave = s_xs + wave * (8 * kXChunkDwords);
++  const Dsv41ExpertColumn column(b, A, out_dim >> 4, false);
++  const auto rs = StreamRsrc(
++      UniformPtr(lin.tiles) + (column.base + column.Offset(a0)) * kT,
++      static_cast<uint32_t>(column.Extent(span) * kT * 4u));
++  const uint32_t* xh_base = UniformPtr(reinterpret_cast<const uint32_t*>(
++      (z == 0) ? xh_a : xh_b));
++  const size_t x_row_u32 = static_cast<size_t>(A) * 8u;
++
++  const int off_c = __builtin_amdgcn_readfirstlane(
++      (wave * 3 + grp * 5 + z * 7 + e * 3 + s) % n_chunks);
++  auto c_at = [&](int ci) -> int {
++    int v = ci + off_c;
++    if (v >= n_chunks) v -= n_chunks;
++    return v;
++  };
++
++  Dsv41MoeChunk<K> chunk;
++  auto load_chunk = [&](int cc) { chunk.Load(rs, lane, cc * column.stride); };
++  auto store_wt = [&]() { chunk.Store(wt_wave, lane); };
++
++  float* part_s = ((z == 0) ? part_a : part_b) +
++                  static_cast<size_t>(s) *
++                      static_cast<size_t>(total_slots) *
++                      static_cast<size_t>(out_dim);
++  const int col = b * 16 + (lane >> 2);
++
++  if (cnt == 1) {
++    const int sl0 = __builtin_amdgcn_readfirstlane(bk.slots[0]);
++    const uint32_t* xg = xh_base + static_cast<size_t>(sl0) * x_row_u32;
++    float a0_acc = 0.0f;
++    float a1_acc = 0.0f;
++    load_chunk(c_at(0));
++    for (int c = 0; c < n_chunks; ++c) {
++      const int cc = c_at(c);
++      store_wt();
++      const size_t xbase = static_cast<size_t>(a0 + (cc << 3)) * 8u;
++      reinterpret_cast<B64u2*>(xs_wave)[lane] =
++          reinterpret_cast<const B64u2*>(xg + xbase)[lane];
++      GemmWaveSync();
++      if (c + 1 < n_chunks) load_chunk(c_at(c + 1));
++#pragma unroll
++      for (int f = 0; f < kChunk; ++f) {
++        const uint32_t* tp = wt_wave + f * kT;
++        __half2 P[4];
++        DecodeLane<K, kMulTrue16>(tp[d0], tp[d1], 0u, win.shift, P);
++        const uint32_t* xr = xs_wave + f * 8;
++        const uint32_t xa = xr[q];
++        const uint32_t xb = xr[4 + q];
++        a0_acc = Dot2(P[0], *reinterpret_cast<const __half2*>(&xa), a0_acc);
++        a0_acc = Dot2(P[1], *reinterpret_cast<const __half2*>(&xb), a0_acc);
++        a1_acc = Dot2(P[2], *reinterpret_cast<const __half2*>(&xa), a1_acc);
++        a1_acc = Dot2(P[3], *reinterpret_cast<const __half2*>(&xb), a1_acc);
++      }
++      GemmWaveSync();
++    }
++    a0_acc += __shfl_xor(a0_acc, 1);
++    a0_acc += __shfl_xor(a0_acc, 2);
++    a1_acc += __shfl_xor(a1_acc, 1);
++    a1_acc += __shfl_xor(a1_acc, 2);
++    if (q == 0) {
++      float* dst = part_s + static_cast<size_t>(sl0) *
++                                static_cast<size_t>(out_dim);
++      dst[col] = a0_acc;
++      dst[col + 8] = a1_acc;
++    }
++    return;
++  }
++
++  int sl[8];
++#pragma unroll
++  for (int k = 0; k < 8; ++k)
++    sl[k] = (k < cnt) ? __builtin_amdgcn_readfirstlane(bk.slots[k]) : 0;
++
++  float acc[8][2];
++#pragma unroll
++  for (int k = 0; k < 8; ++k) acc[k][0] = acc[k][1] = 0.0f;
++
++  load_chunk(c_at(0));
++  for (int c = 0; c < n_chunks; ++c) {
++    const int cc = c_at(c);
++    store_wt();
++    const size_t xbase = static_cast<size_t>(a0 + (cc << 3)) * 8u;
++#pragma unroll
++    for (int k = 0; k < 8; ++k) {
++      if (k < cnt) {
++        const uint32_t* xg = xh_base +
++                             static_cast<size_t>(sl[k]) * x_row_u32 + xbase;
++        reinterpret_cast<B64u2*>(xs_wave + k * kXChunkDwords)[lane] =
++            reinterpret_cast<const B64u2*>(xg)[lane];
++      }
++    }
++    GemmWaveSync();
++    if (c + 1 < n_chunks) load_chunk(c_at(c + 1));
++    constexpr int kTileUnroll = Dsv41ExpertColumn::Supports(K) ? 4 : kChunk;
++#pragma unroll kTileUnroll
++    for (int f = 0; f < kChunk; ++f) {
++      const uint32_t* tp = wt_wave + f * kT;
++      __half2 P[4];
++      DecodeLane<K, kMulTrue16>(tp[d0], tp[d1], 0u, win.shift, P);
++#pragma unroll
++      for (int k = 0; k < 8; ++k) {
++        if (k < cnt) {
++          const uint32_t* xr = xs_wave + k * kXChunkDwords + f * 8;
++          const uint32_t xa = xr[q];
++          const uint32_t xb = xr[4 + q];
++          acc[k][0] =
++              Dot2(P[0], *reinterpret_cast<const __half2*>(&xa), acc[k][0]);
++          acc[k][0] =
++              Dot2(P[1], *reinterpret_cast<const __half2*>(&xb), acc[k][0]);
++          acc[k][1] =
++              Dot2(P[2], *reinterpret_cast<const __half2*>(&xa), acc[k][1]);
++          acc[k][1] =
++              Dot2(P[3], *reinterpret_cast<const __half2*>(&xb), acc[k][1]);
++        }
++      }
++    }
++    GemmWaveSync();
++  }
++
++#pragma unroll
++  for (int k = 0; k < 8; ++k) {
++    if (k < cnt) {
++      float v0 = acc[k][0];
++      float v1 = acc[k][1];
++      v0 += __shfl_xor(v0, 1);
++      v0 += __shfl_xor(v0, 2);
++      v1 += __shfl_xor(v1, 1);
++      v1 += __shfl_xor(v1, 2);
++      if (q == 0) {
++        float* dst = part_s + static_cast<size_t>(sl[k]) *
++                                  static_cast<size_t>(out_dim);
++        dst[col] = v0;
++        dst[col + 8] = v1;
++      }
++    }
++  }
++#else
++  (void)base_table;
++  (void)raw_descs;
++  (void)buckets;
++  (void)d_n_unique;
++  (void)total_slots;
++  (void)xh_a;
++  (void)xh_b;
++  (void)in_dim;
++  (void)out_dim;
++  (void)S;
++  (void)is_down;
++  (void)part_a;
++  (void)part_b;
++#endif
++}
++
++// Fused multi-row verify projection (S6; ported from Crucible v0.53.0
++// non-split Dsv41VerifyExpertKernel, R_MAX=6). Each bucket of up to six route
++// slots of one expert is read once and transformed in-kernel before writing
++// each slot's output row. Buckets come from group_small_rows(max_rows=6).
++// slots absent from the buckets are left untouched (host zeroes them).
++template <int K>
++__global__ void __launch_bounds__(256)
++Dsv41VerifyExpertKernel(const void* const* base_table,
++                        const ds41_v41_exl3_record_desc* raw_descs,
++                        const Dsv41MoeSmallBucket* __restrict__ buckets,
++                        const int32_t* __restrict__ d_n_unique,
++                        const __half* __restrict__ xh_a,
++                        const __half* __restrict__ xh_b, int in_dim,
++                        int out_dim, int is_down, int round_bf16,
++                        float* __restrict__ out_a,
++                        float* __restrict__ out_b) {
++#if defined(__HIP_DEVICE_COMPILE__)
++  const Dsv41Exl3RecordDesc* descs = RecordDescs(raw_descs);
++  constexpr int R_MAX = kDsv41VerifyMaxRows;  // 6
++  constexpr int kT = TileDwords(K);
++  constexpr int kChunk = 8;
++  constexpr int kChunkDw = kChunk * kT;
++  // Reuse the weight buffer for the output WHT. K=1 needs more space for six
++  // rows than for eight waves of weights.
++  constexpr int lds_words = 8 * kChunkDw > R_MAX * 128
++                                ? 8 * kChunkDw
++                                : R_MAX * 128;
++  using Words2 = uint32_t __attribute__((ext_vector_type(2)));
++  alignas(16) __shared__ uint32_t s_wt[lds_words];
++  alignas(16) __shared__ uint32_t s_xs[8 * R_MAX * 64];
++
++  const int tid = static_cast<int>(threadIdx.x);
++  const int lane = tid & 31;
++  const int wave = __builtin_amdgcn_readfirstlane(tid >> 5);
++  const int q = lane & 3;
++  const int A = __builtin_amdgcn_readfirstlane(in_dim >> 4);
++  const int span = A;
++  const int n_chunks = span >> 3;
++  if (n_chunks <= 0 || (span & 7) != 0) return;
++  const int n_groups = __builtin_amdgcn_readfirstlane(out_dim >> 7);
++  const int n_mat = is_down ? 1 : 2;
++  const int n_u = __builtin_amdgcn_readfirstlane(*d_n_unique);
++  const int total_tasks = n_u * n_mat * n_groups;
++  if (total_tasks <= 0) return;
++
++  const LaneWindow<K> win(lane);
++  const int d0 = win.d0;
++  const int d1 = (win.d0 + 1) % kT;
++  uint32_t* wt_wave = s_wt + wave * kChunkDw;
++  uint32_t* xs_wave = s_xs + wave * R_MAX * 64;
++  const size_t xrow = static_cast<size_t>(A) * 8u;
++
++  for (int task = static_cast<int>(blockIdx.x); task < total_tasks;
++       task += static_cast<int>(gridDim.x)) {
++    const int mat_grp = n_mat * n_groups;
++    const int u = task / mat_grp;
++    const int rem_t = task - u * mat_grp;
++    const int z = (is_down || rem_t < n_groups) ? 0 : 1;
++    const int grp = z ? (rem_t - n_groups) : rem_t;
++    const int e = __builtin_amdgcn_readfirstlane(buckets[u].expert_id);
++    const int cnt = __builtin_amdgcn_readfirstlane(buckets[u].count);
++    if (e < 0 || cnt <= 0 || cnt > R_MAX) continue;
++    const int mat =
++        is_down ? kDsv41Exl3Down : (z == 0 ? kDsv41Exl3Gate : kDsv41Exl3Up);
++    const Exl3ProjView lin = Exl3Proj(base_table, descs, e, mat);
++    if (__builtin_amdgcn_readfirstlane(lin.width_code) != K) continue;
++
++    int sl[R_MAX];
++#pragma unroll
++    for (int r = 0; r < R_MAX; ++r)
++      sl[r] = (r < cnt) ? __builtin_amdgcn_readfirstlane(buckets[u].slots[r])
++                        : 0;
++    const uint32_t* xh_u32 = reinterpret_cast<const uint32_t*>(
++        UniformPtr((z == 0) ? xh_a : xh_b));
++    const int b = grp * 8 + wave;
++
++    const Dsv41ExpertColumn column(b, A, out_dim >> 4, false);
++    const auto rs = StreamRsrc(
++        UniformPtr(lin.tiles) + column.base * kT,
++        static_cast<uint32_t>(column.Extent(span) * kT * 4u));
++
++    Dsv41MoeChunk<K> weights;
++    auto load_w = [&](int cc) { weights.Load(rs, lane, cc * column.stride); };
++    auto store_chunk = [&](int cc) {
++      weights.Store(wt_wave, lane);
++      const size_t dbase = static_cast<size_t>(cc) * 64 + lane * 2;
++#pragma unroll
++      for (int r = 0; r < R_MAX; ++r) {
++        if (r < cnt) {
++          const auto x = *reinterpret_cast<const Words2*>(
++              xh_u32 + static_cast<size_t>(sl[r]) * xrow + dbase);
++          reinterpret_cast<Words2*>(xs_wave + r * 64)[lane] = x;
++        }
++      }
++      GemmWaveSync();
++    };
++
++    float acc[R_MAX][2];
++#pragma unroll
++    for (int r = 0; r < R_MAX; ++r) {
++      acc[r][0] = 0.0f;
++      acc[r][1] = 0.0f;
++    }
++    load_w(0);
++    for (int c = 0; c < n_chunks; ++c) {
++      store_chunk(c);
++      if (c + 1 < n_chunks) load_w(c + 1);
++#pragma unroll 4
++      for (int f = 0; f < kChunk; ++f) {
++        const uint32_t* tp = wt_wave + f * kT;
++        __half2 P[4];
++        DecodeLane<K, kMulTrue16>(tp[d0], tp[d1], 0u, win.shift, P);
++        const int xoff = f * 8 + q;
++#pragma unroll
++        for (int r = 0; r < R_MAX; ++r) {
++          if (r < cnt) {
++            const uint32_t* xr = xs_wave + r * 64 + xoff;
++            const uint32_t xa = xr[0];
++            const uint32_t xb = xr[4];
++            acc[r][0] =
++                Dot2(P[0], *reinterpret_cast<const __half2*>(&xa), acc[r][0]);
++            acc[r][0] =
++                Dot2(P[1], *reinterpret_cast<const __half2*>(&xb), acc[r][0]);
++            acc[r][1] =
++                Dot2(P[2], *reinterpret_cast<const __half2*>(&xa), acc[r][1]);
++            acc[r][1] =
++                Dot2(P[3], *reinterpret_cast<const __half2*>(&xb), acc[r][1]);
++          }
++        }
++      }
++      GemmWaveSync();
++    }
++
++#pragma unroll
++    for (int r = 0; r < R_MAX; ++r) {
++      if (r < cnt) {
++        acc[r][0] += __shfl_xor(acc[r][0], 1);
++        acc[r][0] += __shfl_xor(acc[r][0], 2);
++        acc[r][1] += __shfl_xor(acc[r][1], 1);
++        acc[r][1] += __shfl_xor(acc[r][1], 2);
++      }
++    }
++
++    __syncthreads();
++    float* s_out = reinterpret_cast<float*>(s_wt);
++    if (q == 0) {
++      const int c0 = lane >> 2;
++#pragma unroll
++      for (int r = 0; r < R_MAX; ++r) {
++        if (r < cnt) {
++          s_out[r * 128 + wave * 16 + c0] = acc[r][0];
++          s_out[r * 128 + wave * 16 + c0 + 8] = acc[r][1];
++        }
++      }
++    }
++    __syncthreads();
++    const __half* svh = UniformPtr(lin.out_scale);
++    const int c0 = grp * 128 + lane * 4;
++    __half sc[4];
++    LinScaleLane(svh, c0, sc);
++    float* out_base = (z == 0) ? out_a : out_b;
++    for (int r = wave; r < cnt; r += 8) {
++      const float* sr = s_out + r * 128 + lane * 4;
++      float vin[4] = {sr[0], sr[1], sr[2], sr[3]};
++      float vout[4];
++      LinOutLane<true>(vin, sc, vout);
++      const int slot = sl[r];
++      float* d = out_base + static_cast<size_t>(slot) *
++                                static_cast<size_t>(out_dim) + c0;
++#pragma unroll
++      for (int i = 0; i < 4; ++i)
++        d[i] = round_bf16 ? RoundBf16Bits(vout[i]) : vout[i];
++    }
++    __syncthreads();
++  }
++#else
++  (void)base_table;
++  (void)raw_descs;
++  (void)buckets;
++  (void)d_n_unique;
++  (void)xh_a;
++  (void)xh_b;
++  (void)in_dim;
++  (void)out_dim;
++  (void)is_down;
++  (void)round_bf16;
++  (void)out_a;
++  (void)out_b;
++#endif
++}
++
++// Fused clamped SwiGLU (route weight + optional BF16 rounding) and down
++// projection input transform (S6; ported from Crucible v0.53.0
++// Dsv41VerifySwiGluKernel, descriptor lookup adapted, F32/BF16 variants).
++__global__ void __launch_bounds__(256)
++Dsv41VerifySwiGluKernel(const void* const* base_table,
++                        const ds41_v41_exl3_record_desc* raw_descs,
++                        const int32_t* __restrict__ ids,
++                        const float* __restrict__ gate,
++                        const float* __restrict__ up,
++                        const float* __restrict__ route_w, int total_slots,
++                        int inter_dim, float limit, int round_bf16,
++                        __half* __restrict__ xh_down,
++                        float* __restrict__ mid_out) {
++#if defined(__HIP_DEVICE_COMPILE__)
++  const Dsv41Exl3RecordDesc* descs = RecordDescs(raw_descs);
++  const int blk_per_row = inter_dim >> 7;
++  const size_t total_blks =
++      static_cast<size_t>(total_slots) * static_cast<size_t>(blk_per_row);
++  const size_t w = static_cast<size_t>(blockIdx.x) * 8u +
++                   static_cast<size_t>(threadIdx.x >> 5);
++  if (w >= total_blks) return;
++  const int slot = static_cast<int>(w / static_cast<size_t>(blk_per_row));
++  const int blk =
++      static_cast<int>(w - static_cast<size_t>(slot) * static_cast<size_t>(blk_per_row));
++  const int lane = static_cast<int>(threadIdx.x & 31);
++  const int c0 = blk * 128 + lane * 4;
++  const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
++  if (e < 0) {
++    __half* dst = xh_down + static_cast<size_t>(slot) *
++                                 static_cast<size_t>(inter_dim) +
++                   static_cast<size_t>(c0);
++    if (mid_out != nullptr) {
++      float* m = mid_out + static_cast<size_t>(slot) *
++                               static_cast<size_t>(inter_dim) +
++                 static_cast<size_t>(c0);
++#pragma unroll
++      for (int i = 0; i < 4; ++i) m[i] = 0.0f;
++    }
++#pragma unroll
++    for (int i = 0; i < 4; ++i) dst[i] = __float2half(0.0f);
++    return;
++  }
++  const Exl3ProjView lin = Exl3Proj(base_table, descs, e, kDsv41Exl3Down);
++  if (__builtin_amdgcn_readfirstlane(lin.width_code) <= 0) return;
++  const size_t idx = static_cast<size_t>(slot) *
++                         static_cast<size_t>(inter_dim) +
++                     static_cast<size_t>(c0);
++  const float rw = (route_w != nullptr) ? route_w[slot] : 1.0f;
++  float s[4];
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    float gv = gate[idx + i];
++    float uv = up[idx + i];
++    if (limit > 0.0f) {
++      uv = fminf(fmaxf(uv, -limit), limit);
++      gv = fminf(gv, limit);
++    }
++    const float silu = gv / (1.0f + expf(-gv));
++    const float h = silu * uv;
++    const float v = (route_w != nullptr) ? rw * h : h;
++    if (mid_out != nullptr) mid_out[idx + i] = v;
++    s[i] = round_bf16 ? RoundBf16Bits(v) : v;
++  }
++  __half sc[4];
++  LinScaleLane(UniformPtr(lin.in_scale), c0, sc);
++  float vout[4];
++  LinInLane<false, true>(s, sc, vout);
++  __half* dst = xh_down + static_cast<size_t>(slot) *
++                               static_cast<size_t>(inter_dim) +
++                 static_cast<size_t>(c0);
++#pragma unroll
++  for (int i = 0; i < 4; ++i) dst[i] = __float2half(vout[i] * kHadNorm);
++#else
++  (void)base_table;
++  (void)raw_descs;
++  (void)ids;
++  (void)gate;
++  (void)up;
++  (void)route_w;
++  (void)total_slots;
++  (void)inter_dim;
++  (void)limit;
++  (void)round_bf16;
++  (void)xh_down;
++  (void)mid_out;
++#endif
++}
++
 +// Generic ascending per-slot GEMV fallback (also used when in/out dims are not
 +// 128-aligned or when exact dispatch selects it).
 +// Grid: (out_dim / 128, min(total_slots * (is_down ? 1 : 2), 65535)), Block: 256.
@@ -706,6 +1199,109 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp b/src/
 +  return launched ? LaunchOk("moe_fast_gemv_r1") : 1;
 +}
 +
++extern "C" int ds41_v41_exl3_moe_fast_gemv_multi(
++    int width_code, const void* const* base_table,
++    const ds41_v41_exl3_record_desc* descs,
++    const ds41_v41_exl3_small_bucket* buckets, const int32_t* n_unique,
++    uint32_t total_slots, const uint16_t* xh_a, const uint16_t* xh_b,
++    uint32_t in_dim, uint32_t out_dim, uint32_t splits, int is_down,
++    float* part_a, float* part_b) {
++  if (!base_table || !descs || !buckets || !n_unique || !xh_a || !part_a ||
++      total_slots == 0 || total_slots > kDsv41GroupSlots || splits == 0 ||
++      in_dim == 0 || out_dim == 0 || (in_dim & 127) != 0 ||
++      (out_dim & 127) != 0 || !SupportedRoutedWidth(width_code)) {
++    return 1;
++  }
++  if (!is_down && (!xh_b || !part_b)) return 1;
++  const int A = static_cast<int>(in_dim >> 4);
++  if (static_cast<int>(splits) > A || (A % static_cast<int>(splits)) != 0)
++    return 1;
++  const int span = A / static_cast<int>(splits);
++  if (span < 8 || (span & 7) != 0) return 1;
++  const dim3 grid(static_cast<unsigned>(out_dim >> 7),
++                  static_cast<unsigned>((is_down ? 1u : 2u) * splits),
++                  static_cast<unsigned>(total_slots));
++  const bool launched = DispatchWidth(width_code, [&]<int K>() {
++    hipLaunchKernelGGL(
++        Dsv41MoeFastGemvMultiKernel<K>, grid, dim3(256), 0, nullptr,
++        base_table, descs, reinterpret_cast<const Dsv41MoeSmallBucket*>(buckets),
++        n_unique, static_cast<int>(total_slots),
++        reinterpret_cast<const __half*>(xh_a),
++        reinterpret_cast<const __half*>(xh_b), static_cast<int>(in_dim),
++        static_cast<int>(out_dim), static_cast<int>(splits), is_down ? 1 : 0,
++        part_a, part_b);
++  });
++  return launched ? LaunchOk("moe_fast_gemv_multi") : 1;
++}
++
++extern "C" int ds41_v41_exl3_moe_verify(
++    int width_code, int round_bf16, const void* const* base_table,
++    const ds41_v41_exl3_record_desc* descs,
++    const ds41_v41_exl3_small_bucket* buckets, const int32_t* n_unique,
++    uint32_t total_slots, const uint16_t* xh_a, const uint16_t* xh_b,
++    uint32_t in_dim, uint32_t out_dim, int is_down, float* out_a,
++    float* out_b) {
++  if (!base_table || !descs || !buckets || !n_unique || !xh_a || !out_a ||
++      total_slots == 0 || total_slots > kDsv41GroupSlots || in_dim == 0 ||
++      out_dim == 0 || (in_dim & 127) != 0 || (out_dim & 127) != 0 ||
++      !SupportedRoutedWidth(width_code)) {
++    return 1;
++  }
++  if (!is_down && (!xh_b || !out_b)) return 1;
++  const size_t tasks =
++      static_cast<size_t>(total_slots) * (is_down ? 1u : 2u) * (out_dim >> 7);
++  if (tasks == 0) return 1;
++  const int blocks =
++      static_cast<int>(tasks < 512u ? tasks : static_cast<size_t>(512u));
++  const bool launched = DispatchWidth(width_code, [&]<int K>() {
++    hipLaunchKernelGGL(
++        Dsv41VerifyExpertKernel<K>, dim3(static_cast<unsigned>(blocks)),
++        dim3(256), 0, nullptr, base_table, descs,
++        reinterpret_cast<const Dsv41MoeSmallBucket*>(buckets), n_unique,
++        reinterpret_cast<const __half*>(xh_a),
++        reinterpret_cast<const __half*>(xh_b), static_cast<int>(in_dim),
++        static_cast<int>(out_dim), is_down ? 1 : 0, round_bf16 ? 1 : 0, out_a,
++        out_b);
++  });
++  return launched ? LaunchOk("moe_verify") : 1;
++}
++
++extern "C" int ds41_v41_exl3_moe_zero_f32(float* dst_a, float* dst_b,
++                                           uint32_t rows, uint32_t dim) {
++  if (!dst_a || rows == 0 || dim == 0) return 1;
++  const uint64_t bytes = static_cast<uint64_t>(rows) *
++                         static_cast<uint64_t>(dim) * sizeof(float);
++  if (hipMemsetAsync(dst_a, 0, static_cast<size_t>(bytes), nullptr) !=
++      hipSuccess)
++    return 1;
++  if (dst_b &&
++      hipMemsetAsync(dst_b, 0, static_cast<size_t>(bytes), nullptr) !=
++          hipSuccess)
++    return 1;
++  return LaunchOk("moe_zero_f32");
++}
++
++extern "C" int ds41_v41_exl3_moe_verify_swiglu(
++    const float* gate, const float* up, const float* route_w,
++    const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
++    const int32_t* ids, uint32_t total_slots, uint32_t inter_dim, float limit,
++    int round_bf16, uint16_t* xh_down, float* mid_out) {
++  if (!gate || !up || !base_table || !descs || !ids || !xh_down ||
++      total_slots == 0 || inter_dim == 0 || (inter_dim & 127) != 0) {
++    return 1;
++  }
++  const size_t blks =
++      static_cast<size_t>(total_slots) * static_cast<size_t>(inter_dim >> 7);
++  if (blks == 0) return 1;
++  hipLaunchKernelGGL(
++      Dsv41VerifySwiGluKernel,
++      dim3(static_cast<unsigned>((blks + 7) / 8)), dim3(256), 0, nullptr,
++      base_table, descs, ids, gate, up, route_w,
++      static_cast<int>(total_slots), static_cast<int>(inter_dim), limit,
++      round_bf16 ? 1 : 0, reinterpret_cast<__half*>(xh_down), mid_out);
++  return LaunchOk("moe_verify_swiglu");
++}
++
 +extern "C" int ds41_v41_exl3_moe_exact_gemv_generic(
 +    int width_code, const void* const* base_table,
 +    const ds41_v41_exl3_record_desc* descs, const int32_t* ids,
@@ -797,9 +1393,9 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp b/src/
 +  return launched ? LaunchOk("exl3_gemm") : 1;
 +}
 diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
---- a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h	2026-12-23 11:40:35.253433885 -0600
-+++ b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h	2026-12-23 11:40:35.447570251 -0600
-@@ -165,6 +165,80 @@
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h	2026-12-23 13:03:05.543097407 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h	2026-12-23 13:03:05.605722764 -0600
+@@ -165,6 +165,118 @@
      float* y, uint32_t m, uint32_t k, const void* const* w_table = nullptr,
      const void* const* w_up_table = nullptr, int zero_dropped = 1);
  
@@ -871,6 +1467,44 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h b/src/models/deep
 +int ds41_v41_exl3_moe_group_small_rows(
 +    const int32_t* ids, uint32_t total_slots,
 +    ds41_v41_exl3_small_bucket* buckets, int32_t* n_unique, uint32_t max_rows);
++/* On-GPU expert-deduplicated multi-row K-split GEMV (S6): each bucket of
++ * buckets[0..*n_unique) holds up to 8 route slots of one expert; the weight
++ * tiles are loaded and decoded once per bucket and reused across slots.
++ * Writes split partials [splits][total_slots][out_dim] exactly like
++ * ds41_v41_exl3_moe_fast_gemv_r1, for ds41_v41_exl3_moe_out_transform. */
++int ds41_v41_exl3_moe_fast_gemv_multi(
++    int width_code, const void* const* base_table,
++    const ds41_v41_exl3_record_desc* descs,
++    const ds41_v41_exl3_small_bucket* buckets, const int32_t* n_unique,
++    uint32_t total_slots, const uint16_t* xh_a, const uint16_t* xh_b,
++    uint32_t in_dim, uint32_t out_dim, uint32_t splits, int is_down,
++    float* part_a, float* part_b);
++/* Fused multi-row verify projection (S6): buckets come from
++ * group_small_rows with max_rows == 6 (R_MAX=6), up to 8 output columns per
++ * thread lane. Transforms the output in-kernel (FP32 or BF16 epilogue) and
++ * writes out_a (gate/down) / out_b (up) directly; slots absent from the
++ * buckets (dropped or missing routes) must be zeroed by the caller. */
++int ds41_v41_exl3_moe_verify(
++    int width_code, int round_bf16, const void* const* base_table,
++    const ds41_v41_exl3_record_desc* descs,
++    const ds41_v41_exl3_small_bucket* buckets, const int32_t* n_unique,
++    uint32_t total_slots, const uint16_t* xh_a, const uint16_t* xh_b,
++    uint32_t in_dim, uint32_t out_dim, int is_down, float* out_a,
++    float* out_b);
++/* Zero a F32 output plane (and optional second plane) before the non-split
++ * verify launches fill the routed slots; dropped/missing ranks stay zero. */
++int ds41_v41_exl3_moe_zero_f32(float* dst_a, float* dst_b, uint32_t rows,
++                               uint32_t dim);
++/* Fused clamped SwiGLU + down-projection input transform (S6), matching
++ * ds41_v41_swiglu(round_bf16) followed by the down input transform. Writes
++ * F16 xh_down[slot][inter_dim]; when mid_out is non-null also writes the
++ * unrounded FP32 SwiGLU rows for LoRA/imatrix consumers. Dropped routes are
++ * skipped. */
++int ds41_v41_exl3_moe_verify_swiglu(
++    const float* gate, const float* up, const float* route_w,
++    const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
++    const int32_t* ids, uint32_t total_slots, uint32_t inter_dim, float limit,
++    int round_bf16, uint16_t* xh_down, float* mid_out);
 +/* Single-projection EXL3 WMMA GEMM (Exl3GemmBody): tiles is the projection's
 + * tile base; partial is F32 [rows][out_dim]. */
 +int ds41_v41_exl3_gemm(int width_code, const uint32_t* tiles,
@@ -882,7 +1516,7 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h b/src/models/deep
   * tokens, W_z the z-th [m][k] matrix stored back to back; x rows hold groups *
 diff -ruN a/src/models/deepseek41flash/kernels/rocm/exl3_common.h b/src/models/deepseek41flash/kernels/rocm/exl3_common.h
 --- a/src/models/deepseek41flash/kernels/rocm/exl3_common.h	1969-12-31 18:00:00.000000000 -0600
-+++ b/src/models/deepseek41flash/kernels/rocm/exl3_common.h	2026-12-23 11:40:35.447601780 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/exl3_common.h	2026-12-23 13:03:05.606697153 -0600
 @@ -0,0 +1,648 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//
@@ -1534,8 +2168,8 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/exl3_common.h b/src/models/d
 +}  // namespace ds41::exl3
 diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deepseek41flash/tests/exl3_moe_test.cpp
 --- a/src/models/deepseek41flash/tests/exl3_moe_test.cpp	1969-12-31 18:00:00.000000000 -0600
-+++ b/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-23 11:41:00.401429123 -0600
-@@ -0,0 +1,1734 @@
++++ b/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-23 13:03:05.606845163 -0600
+@@ -0,0 +1,2273 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//
 +// GPU parity/behaviour test for the S4 EXL3 mul1 routed-expert decode kernels:
@@ -1797,6 +2431,8 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deep
 +      if (e < record_alloc.size() && record_alloc[e] && records[e]) {
 +        (void)hipFree(records[e]);
 +      }
++      if (e < records.size()) records[e] = nullptr;
++      if (e < record_alloc.size()) record_alloc[e] = false;
 +    }
 +    if (d_table) {
 +      (void)hipFree(d_table);
@@ -2725,6 +3361,532 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deep
 +}
 +
 +// ---------------------------------------------------------------------------
++// S6 multi-row GEMV and verify kernel parity
++// ---------------------------------------------------------------------------
++
++bool RunMultiRowParity(int hidden, int inter, std::mt19937& rng) {
++  const int widths[4] = {1, 15, 2, 25};
++  std::vector<SynthExpert> experts;
++  std::vector<std::vector<uint8_t>> bytes;
++  std::vector<Dsv41Exl3RecordDesc> descs;
++  for (int w : widths) {
++    const int kg = w;
++    const int ku = (w == 1) ? 15 : (w == 15) ? 2 : (w == 2) ? 25 : 1;
++    const int kd = (w == 1) ? 25 : (w == 15) ? 1 : (w == 2) ? 15 : 2;
++    experts.push_back(MakeSynthExpert(hidden, inter, kg, ku, kd, rng));
++    bytes.push_back(experts.back().record);
++    descs.push_back(experts.back().desc);
++  }
++  DeviceLayer layer;
++  if (!layer.Init(bytes, descs)) {
++    Check(false, "multi parity upload");
++    return false;
++  }
++  const int slots = 20;
++  std::vector<int32_t> ids(static_cast<size_t>(slots), 0);
++  for (int s = 0; s < slots; ++s) {
++    if (s < 10)
++      ids[s] = 0;  // >8 routes split into two cap-8 buckets
++    else if (s == 10)
++      ids[s] = -1;
++    else if (s < 15)
++      ids[s] = 1;
++    else if (s < 19)
++      ids[s] = 2;
++    else
++      ids[s] = 0;
++  }
++  int32_t* d_ids = nullptr;
++  ds41_v41_exl3_small_bucket* d_buckets = nullptr;
++  int32_t* d_n_unique = nullptr;
++  if (!Upload(ids, &d_ids) ||
++      hipMalloc(&d_buckets, static_cast<size_t>(kDsv41GroupSlots) *
++                                sizeof(ds41_v41_exl3_small_bucket)) !=
++          hipSuccess ||
++      hipMalloc(&d_n_unique, sizeof(int32_t)) != hipSuccess) {
++    Check(false, "multi parity ids/buckets alloc");
++    return false;
++  }
++  int rc = ds41_v41_exl3_moe_group_small_rows(
++      d_ids, static_cast<uint32_t>(slots), d_buckets, d_n_unique, 8);
++  Check(rc == 0, "multi parity group cap8 launch");
++  int32_t n_unique = 0;
++  (void)hipMemcpy(&n_unique, d_n_unique, sizeof(int32_t),
++                  hipMemcpyDeviceToHost);
++  Check(n_unique == 4, "multi parity cap8 bucket split count");
++  if (n_unique != 4) return false;
++
++  std::normal_distribution<float> normal(0.0f, 1.0f);
++  std::vector<float> x(static_cast<size_t>(slots) * hidden);
++  for (auto& v : x) v = normal(rng);
++  float* d_x = nullptr;
++  uint16_t* d_xh_a = nullptr;
++  uint16_t* d_xh_b = nullptr;
++  if (!Upload(x, &d_x) ||
++      hipMalloc(&d_xh_a, static_cast<size_t>(slots) * hidden * 2) !=
++          hipSuccess ||
++      hipMalloc(&d_xh_b, static_cast<size_t>(slots) * hidden * 2) !=
++          hipSuccess) {
++    Check(false, "multi parity x alloc");
++    return false;
++  }
++  rc = ds41_v41_exl3_moe_in_transform(
++      d_x, layer.table(), layer.descs(), d_ids, slots, 1, hidden, 0, d_xh_a,
++      d_xh_b);
++  Check(rc == 0, "multi parity in_transform launch");
++
++  const int max_splits = 4;
++  const size_t max_part =
++      static_cast<size_t>(max_splits) * static_cast<size_t>(slots) * inter;
++  float* d_part_a = nullptr;
++  float* d_part_b = nullptr;
++  float* d_dst_a = nullptr;
++  float* d_dst_b = nullptr;
++  if (hipMalloc(&d_part_a, max_part * 4) != hipSuccess ||
++      hipMalloc(&d_part_b, max_part * 4) != hipSuccess ||
++      hipMalloc(&d_dst_a, static_cast<size_t>(slots) * inter * 4) !=
++          hipSuccess ||
++      hipMalloc(&d_dst_b, static_cast<size_t>(slots) * inter * 4) !=
++          hipSuccess) {
++    Check(false, "multi parity up buffers");
++    return false;
++  }
++  std::set<int> up_widths;
++  for (const auto& ex : experts) {
++    up_widths.insert(ex.p[kDsv41Exl3Gate].width);
++    up_widths.insert(ex.p[kDsv41Exl3Up].width);
++  }
++  for (int splits : {4, 1}) {
++    for (int w : up_widths) {
++      rc = ds41_v41_exl3_moe_fast_gemv_multi(
++          w, layer.table(), layer.descs(), d_buckets, d_n_unique, slots,
++          d_xh_a, d_xh_b, hidden, inter, static_cast<uint32_t>(splits), 0,
++          d_part_a, d_part_b);
++      Check(rc == 0, "multi parity up gemv launch");
++    }
++    (void)hipMemset(d_dst_a, 0, static_cast<size_t>(slots) * inter * 4);
++    (void)hipMemset(d_dst_b, 0, static_cast<size_t>(slots) * inter * 4);
++    rc = ds41_v41_exl3_moe_out_transform(
++        d_part_a, d_part_b, layer.table(), layer.descs(), d_ids, slots, inter,
++        static_cast<uint32_t>(splits), 0, 0, d_dst_a, d_dst_b);
++    Check(rc == 0, "multi parity up out_transform launch");
++    std::vector<float> got_a, got_b;
++    (void)Download(d_dst_a, static_cast<size_t>(slots) * inter, &got_a);
++    (void)Download(d_dst_b, static_cast<size_t>(slots) * inter, &got_b);
++    for (int s = 0; s < slots; ++s) {
++      const int e = ids[s];
++      if (e < 0) {
++        bool zeros = true;
++        for (int i = 0; i < inter; ++i) {
++          const size_t at = static_cast<size_t>(s) * inter + i;
++          if (got_a[at] != 0.0f || got_b[at] != 0.0f) zeros = false;
++        }
++        Check(zeros, "multi parity dropped up row zero");
++        continue;
++      }
++      const SynthExpert& ex = experts[e];
++      const HostProj& pg = ex.p[kDsv41Exl3Gate];
++      const HostProj& pu = ex.p[kDsv41Exl3Up];
++      std::vector<float> ref_g(inter), ref_u(inter);
++      HostMul1MatVec(pg.tiles.data(), pg.suh.data(), pg.svh.data(), nullptr,
++                     x.data() + static_cast<size_t>(s) * hidden, hidden, inter,
++                     pg.width, ref_g.data(), true, false);
++      HostMul1MatVec(pu.tiles.data(), pu.suh.data(), pu.svh.data(), nullptr,
++                     x.data() + static_cast<size_t>(s) * hidden, hidden, inter,
++                     pu.width, ref_u.data(), true, false);
++      std::vector<float> sub_g(got_a.begin() + static_cast<size_t>(s) * inter,
++                               got_a.begin() +
++                                   static_cast<size_t>(s + 1) * inter);
++      std::vector<float> sub_u(got_b.begin() + static_cast<size_t>(s) * inter,
++                               got_b.begin() +
++                                   static_cast<size_t>(s + 1) * inter);
++      WithinGpuTol(sub_g, ref_g, "multi parity gate split " +
++                                     std::to_string(splits) + " slot " +
++                                     std::to_string(s));
++      WithinGpuTol(sub_u, ref_u, "multi parity up split " +
++                                     std::to_string(splits) + " slot " +
++                                     std::to_string(s));
++    }
++  }
++
++  // Down projection, mixed widths and split 2 vs 1.
++  std::vector<float> xd(static_cast<size_t>(slots) * inter);
++  for (auto& v : xd) v = normal(rng);
++  float* d_xd = nullptr;
++  const size_t max_dn = static_cast<size_t>(2) * slots * hidden;
++  float* d_dn_part = nullptr;
++  float* d_dn_dst = nullptr;
++  if (!Upload(xd, &d_xd) ||
++      hipMalloc(&d_dn_part, max_dn * 4) != hipSuccess ||
++      hipMalloc(&d_dn_dst, static_cast<size_t>(slots) * hidden * 4) !=
++          hipSuccess) {
++    Check(false, "multi parity down alloc");
++    return false;
++  }
++  rc = ds41_v41_exl3_moe_in_transform(
++      d_xd, layer.table(), layer.descs(), d_ids, slots, 1, inter, 1, d_xh_a,
++      nullptr);
++  Check(rc == 0, "multi parity down in_transform launch");
++  std::set<int> dn_widths;
++  for (const auto& ex : experts) dn_widths.insert(ex.p[kDsv41Exl3Down].width);
++  for (int splits : {2, 1}) {
++    for (int w : dn_widths) {
++      rc = ds41_v41_exl3_moe_fast_gemv_multi(
++          w, layer.table(), layer.descs(), d_buckets, d_n_unique, slots,
++          d_xh_a, nullptr, inter, hidden, static_cast<uint32_t>(splits), 1,
++          d_dn_part, nullptr);
++      Check(rc == 0, "multi parity down gemv launch");
++    }
++    (void)hipMemset(d_dn_dst, 0, static_cast<size_t>(slots) * hidden * 4);
++    rc = ds41_v41_exl3_moe_out_transform(
++        d_dn_part, nullptr, layer.table(), layer.descs(), d_ids, slots, hidden,
++        static_cast<uint32_t>(splits), 1, 0, d_dn_dst, nullptr);
++    Check(rc == 0, "multi parity down out_transform launch");
++    std::vector<float> got_dn;
++    (void)Download(d_dn_dst, static_cast<size_t>(slots) * hidden, &got_dn);
++    for (int s = 0; s < slots; ++s) {
++      const int e = ids[s];
++      if (e < 0) {
++        bool zeros = true;
++        for (int i = 0; i < hidden; ++i)
++          if (got_dn[static_cast<size_t>(s) * hidden + i] != 0.0f)
++            zeros = false;
++        Check(zeros, "multi parity dropped down row zero");
++        continue;
++      }
++      const SynthExpert& ex = experts[e];
++      const HostProj& pd = ex.p[kDsv41Exl3Down];
++      std::vector<float> ref(hidden);
++      HostMul1MatVec(pd.tiles.data(), pd.suh.data(), pd.svh.data(), nullptr,
++                     xd.data() + static_cast<size_t>(s) * inter, inter, hidden,
++                     pd.width, ref.data(), true, false);
++      std::vector<float> sub(got_dn.begin() + static_cast<size_t>(s) * hidden,
++                             got_dn.begin() +
++                                 static_cast<size_t>(s + 1) * hidden);
++      WithinGpuTol(sub, ref, "multi parity down split " +
++                                 std::to_string(splits) + " slot " +
++                                 std::to_string(s));
++    }
++  }
++
++  // Invalid K-split choices and bucket capacity fail closed.
++  rc = ds41_v41_exl3_moe_fast_gemv_multi(
++      15, layer.table(), layer.descs(), d_buckets, d_n_unique, slots, d_xh_a,
++      d_xh_b, hidden, inter, 3, 0, d_part_a, d_part_b);
++  Check(rc != 0, "multi parity rejects non-divisible splits");
++  rc = ds41_v41_exl3_moe_fast_gemv_multi(
++      15, layer.table(), layer.descs(), d_buckets, d_n_unique, slots, d_xh_a,
++      d_xh_b, hidden, inter, 16, 0, d_part_a, d_part_b);
++  Check(rc != 0, "multi parity rejects too-large splits");
++  rc = ds41_v41_exl3_moe_fast_gemv_multi(
++      15, layer.table(), layer.descs(), d_buckets, d_n_unique, 0, d_xh_a,
++      d_xh_b, hidden, inter, 1, 0, d_part_a, d_part_b);
++  Check(rc != 0, "multi parity rejects zero slots");
++
++  for (void* p : {static_cast<void*>(d_ids), static_cast<void*>(d_buckets),
++                  static_cast<void*>(d_n_unique), static_cast<void*>(d_x),
++                  static_cast<void*>(d_xh_a), static_cast<void*>(d_xh_b),
++                  static_cast<void*>(d_part_a), static_cast<void*>(d_part_b),
++                  static_cast<void*>(d_dst_a), static_cast<void*>(d_dst_b),
++                  static_cast<void*>(d_xd), static_cast<void*>(d_dn_part),
++                  static_cast<void*>(d_dn_dst)}) {
++    if (p) (void)hipFree(p);
++  }
++  return true;
++}
++
++bool RunVerifyParity(int hidden, int inter, std::mt19937& rng) {
++  const int widths[4] = {1, 15, 2, 25};
++  std::vector<SynthExpert> experts;
++  std::vector<std::vector<uint8_t>> bytes;
++  std::vector<Dsv41Exl3RecordDesc> descs;
++  for (int w : widths) {
++    const int kg = w;
++    const int ku = (w == 1) ? 15 : (w == 15) ? 2 : (w == 2) ? 25 : 1;
++    const int kd = (w == 1) ? 25 : (w == 15) ? 1 : (w == 2) ? 15 : 2;
++    experts.push_back(MakeSynthExpert(hidden, inter, kg, ku, kd, rng));
++    bytes.push_back(experts.back().record);
++    descs.push_back(experts.back().desc);
++  }
++  DeviceLayer layer;
++  if (!layer.Init(bytes, descs)) {
++    Check(false, "verify parity upload");
++    return false;
++  }
++  std::set<int> up_widths, dn_widths;
++  for (const auto& ex : experts) {
++    up_widths.insert(ex.p[kDsv41Exl3Gate].width);
++    up_widths.insert(ex.p[kDsv41Exl3Up].width);
++    dn_widths.insert(ex.p[kDsv41Exl3Down].width);
++  }
++  const int topk = 6;
++  std::normal_distribution<float> normal(0.0f, 1.0f);
++  for (int n = 1; n <= 16; ++n) {
++    const int slots = n * topk;
++    std::vector<int32_t> ids(static_cast<size_t>(slots), 0);
++    for (int r = 0; r < n; ++r) {
++      for (int k = 0; k < topk; ++k) {
++        const int s = r * topk + k;
++        if (((r * 7 + k) % 11) == 5)
++          ids[s] = -1;
++        else
++          ids[s] = (r * 5 + k * 3 + (r / 3)) % 4;
++      }
++    }
++    std::vector<float> x(static_cast<size_t>(n) * hidden);
++    for (auto& v : x) v = normal(rng);
++    std::vector<float> route_w(static_cast<size_t>(slots));
++    for (auto& v : route_w) v = 0.25f + 0.75f * (rng() % 1000) / 1000.0f;
++
++    int32_t* d_ids = nullptr;
++    ds41_v41_exl3_small_bucket* d_buckets = nullptr;
++    int32_t* d_n_unique = nullptr;
++    float* d_x = nullptr;
++    uint16_t* d_xh_a = nullptr;
++    uint16_t* d_xh_b = nullptr;
++    float* d_part_a = nullptr;
++    float* d_part_b = nullptr;
++    float* d_gate_bf = nullptr;
++    float* d_up_bf = nullptr;
++    float* d_mid = nullptr;
++    float* d_down = nullptr;
++    float* d_down_bf = nullptr;
++    float* d_route_w = nullptr;
++    uint16_t* d_xh_down = nullptr;
++    if (!Upload(ids, &d_ids) || !Upload(route_w, &d_route_w) ||
++        !Upload(x, &d_x) ||
++        hipMalloc(&d_buckets, static_cast<size_t>(kDsv41GroupSlots) *
++                                  sizeof(ds41_v41_exl3_small_bucket)) !=
++            hipSuccess ||
++        hipMalloc(&d_n_unique, sizeof(int32_t)) != hipSuccess ||
++        hipMalloc(&d_xh_a, static_cast<size_t>(slots) * hidden * 2) !=
++            hipSuccess ||
++        hipMalloc(&d_xh_b, static_cast<size_t>(slots) * hidden * 2) !=
++            hipSuccess ||
++        hipMalloc(&d_xh_down, static_cast<size_t>(slots) * inter * 2) !=
++            hipSuccess ||
++        hipMalloc(&d_part_a, static_cast<size_t>(slots) * inter * 4) !=
++            hipSuccess ||
++        hipMalloc(&d_part_b, static_cast<size_t>(slots) * inter * 4) !=
++            hipSuccess ||
++        hipMalloc(&d_gate_bf, static_cast<size_t>(slots) * inter * 4) !=
++            hipSuccess ||
++        hipMalloc(&d_up_bf, static_cast<size_t>(slots) * inter * 4) !=
++            hipSuccess ||
++        hipMalloc(&d_mid, static_cast<size_t>(slots) * inter * 4) !=
++            hipSuccess ||
++        hipMalloc(&d_down, static_cast<size_t>(slots) * hidden * 4) !=
++            hipSuccess ||
++        hipMalloc(&d_down_bf, static_cast<size_t>(slots) * hidden * 4) !=
++            hipSuccess) {
++      Check(false, "verify parity alloc n=" + std::to_string(n));
++      return false;
++    }
++    int rc = ds41_v41_exl3_moe_group_small_rows(
++        d_ids, static_cast<uint32_t>(slots), d_buckets, d_n_unique,
++        static_cast<uint32_t>(kDsv41VerifyMaxRows));
++    Check(rc == 0, "verify parity group launch n=" + std::to_string(n));
++    int32_t n_unique = 0;
++    (void)hipMemcpy(&n_unique, d_n_unique, sizeof(int32_t),
++                    hipMemcpyDeviceToHost);
++    Check(n_unique >= 1 && n_unique <= slots,
++          "verify parity group count n=" + std::to_string(n));
++
++    rc = ds41_v41_exl3_moe_in_transform(
++        d_x, layer.table(), layer.descs(), d_ids, slots, topk, hidden, 0,
++        d_xh_a, d_xh_b);
++    Check(rc == 0, "verify parity in_transform n=" + std::to_string(n));
++    rc = ds41_v41_exl3_moe_zero_f32(d_part_a, d_part_b, slots, inter);
++    Check(rc == 0, "verify parity zero up n=" + std::to_string(n));
++    for (int w : up_widths) {
++      rc = ds41_v41_exl3_moe_verify(
++          w, 0, layer.table(), layer.descs(), d_buckets, d_n_unique, slots,
++          d_xh_a, d_xh_b, hidden, inter, 0, d_part_a, d_part_b);
++      Check(rc == 0, "verify parity up launch n=" + std::to_string(n));
++    }
++    std::vector<float> got_gate, got_up;
++    (void)Download(d_part_a, static_cast<size_t>(slots) * inter, &got_gate);
++    (void)Download(d_part_b, static_cast<size_t>(slots) * inter, &got_up);
++
++    // Fused SwiGLU + down input transform (FP32 and BF16 variants).
++    rc = ds41_v41_exl3_moe_verify_swiglu(
++        d_part_a, d_part_b, d_route_w, layer.table(), layer.descs(), d_ids,
++        slots, inter, 10.0f, 0, d_xh_down, d_mid);
++    Check(rc == 0, "verify parity swiglu n=" + std::to_string(n));
++    std::vector<float> got_mid(static_cast<size_t>(slots) * inter);
++    std::vector<uint16_t> got_xh(static_cast<size_t>(slots) * inter);
++    (void)hipMemcpy(got_mid.data(), d_mid, got_mid.size() * 4,
++                    hipMemcpyDeviceToHost);
++    (void)hipMemcpy(got_xh.data(), d_xh_down, got_xh.size() * 2,
++                    hipMemcpyDeviceToHost);
++
++    // Down verify projection using the fused SwiGLU input.
++    rc = ds41_v41_exl3_moe_zero_f32(d_down, nullptr, slots, hidden);
++    Check(rc == 0, "verify parity zero down n=" + std::to_string(n));
++    for (int w : dn_widths) {
++      rc = ds41_v41_exl3_moe_verify(
++          w, 0, layer.table(), layer.descs(), d_buckets, d_n_unique, slots,
++          d_xh_down, nullptr, inter, hidden, 1, d_down, nullptr);
++      Check(rc == 0, "verify parity down launch n=" + std::to_string(n));
++    }
++    std::vector<float> got_down;
++    (void)Download(d_down, static_cast<size_t>(slots) * hidden, &got_down);
++
++    for (int s = 0; s < slots; ++s) {
++      const int e = ids[s];
++      if (e < 0) {
++        bool zeros = true;
++        bool mid_zero = true;
++        for (int i = 0; i < inter; ++i) {
++          const size_t at = static_cast<size_t>(s) * inter + i;
++          if (got_gate[at] != 0.0f || got_up[at] != 0.0f) zeros = false;
++          if (got_mid[at] != 0.0f) mid_zero = false;
++        }
++        for (int i = 0; i < hidden; ++i)
++          if (got_down[static_cast<size_t>(s) * hidden + i] != 0.0f)
++            zeros = false;
++        Check(zeros && mid_zero,
++              "verify parity dropped route rows zero n=" + std::to_string(n));
++        continue;
++      }
++      const int row = s / topk;
++      const SynthExpert& ex = experts[e];
++      const HostProj& pg = ex.p[kDsv41Exl3Gate];
++      const HostProj& pu = ex.p[kDsv41Exl3Up];
++      const HostProj& pd = ex.p[kDsv41Exl3Down];
++      const float* xr = x.data() + static_cast<size_t>(row) * hidden;
++      std::vector<float> ref_g(inter), ref_u(inter);
++      HostMul1MatVec(pg.tiles.data(), pg.suh.data(), pg.svh.data(), nullptr, xr,
++                     hidden, inter, pg.width, ref_g.data(), true, false);
++      HostMul1MatVec(pu.tiles.data(), pu.suh.data(), pu.svh.data(), nullptr, xr,
++                     hidden, inter, pu.width, ref_u.data(), true, false);
++      std::vector<float> sub_g(got_gate.begin() + static_cast<size_t>(s) * inter,
++                               got_gate.begin() +
++                                   static_cast<size_t>(s + 1) * inter);
++      std::vector<float> sub_u(got_up.begin() + static_cast<size_t>(s) * inter,
++                               got_up.begin() +
++                                   static_cast<size_t>(s + 1) * inter);
++      WithinGpuTol(sub_g, ref_g, "verify parity gate n=" +
++                                     std::to_string(n) + " slot " +
++                                     std::to_string(s));
++      WithinGpuTol(sub_u, ref_u, "verify parity up n=" +
++                                     std::to_string(n) + " slot " +
++                                     std::to_string(s));
++
++      // Fused SwiGLU value: compare with the host oracle on the device gate/up
++      // outputs to isolate the formula, then check the down input transform.
++      std::vector<float> exp_mid(inter);
++      for (int i = 0; i < inter; ++i) {
++        const size_t at = static_cast<size_t>(s) * inter + i;
++        exp_mid[i] = HostSwiGluValue(got_gate[at], got_up[at], route_w[s], 10.0f,
++                                     false);
++      }
++      std::vector<float> sub_mid(got_mid.begin() + static_cast<size_t>(s) * inter,
++                                 got_mid.begin() +
++                                     static_cast<size_t>(s + 1) * inter);
++      WithinGpuTol(sub_mid, exp_mid, "verify parity swiglu mid n=" +
++                                         std::to_string(n) + " slot " +
++                                         std::to_string(s));
++      // The fused down input transform is validated on the actual unrounded
++      // FP32 SwiGLU rows the kernel produced (isolating expf-oracle noise).
++      std::vector<uint16_t> sub_xh(got_xh.begin() +
++                                       static_cast<size_t>(s) * inter,
++                                   got_xh.begin() +
++                                       static_cast<size_t>(s + 1) * inter);
++      std::vector<float> mid_host_xh(inter);
++      HostActivationTransform(sub_mid.data(), pd.suh.data(), inter,
++                              mid_host_xh.data(), true);
++      bool xh_ok = true;
++      for (int i = 0; i < inter; ++i)
++        if (!HalfWithinOneUlp(sub_xh[i], mid_host_xh[i])) xh_ok = false;
++      Check(xh_ok, "verify parity swiglu down transform n=" +
++                       std::to_string(n) + " slot " + std::to_string(s));
++
++      std::vector<float> ref_down(hidden);
++      HostMul1MatVec(pd.tiles.data(), pd.suh.data(), pd.svh.data(), nullptr,
++                     exp_mid.data(), inter, hidden, pd.width, ref_down.data(),
++                     true, false);
++      std::vector<float> sub_down(
++          got_down.begin() + static_cast<size_t>(s) * hidden,
++          got_down.begin() + static_cast<size_t>(s + 1) * hidden);
++      WithinGpuTol(sub_down, ref_down, "verify parity down n=" +
++                                          std::to_string(n) + " slot " +
++                                          std::to_string(s));
++    }
++
++    // BF16 rounding variants: verify epilogue must be the exact BF16 rounding
++    // of the FP32 result; fused SwiGLU BF16 must match the rounded oracle.
++    if (n == 6) {
++      rc = ds41_v41_exl3_moe_zero_f32(d_gate_bf, d_up_bf, slots, inter);
++      Check(rc == 0, "verify parity zero bf16 up");
++      for (int w : up_widths) {
++        rc = ds41_v41_exl3_moe_verify(
++            w, 1, layer.table(), layer.descs(), d_buckets, d_n_unique, slots,
++            d_xh_a, d_xh_b, hidden, inter, 0, d_gate_bf, d_up_bf);
++        Check(rc == 0, "verify parity bf16 up launch");
++      }
++      std::vector<float> got_gb, got_ub;
++      (void)Download(d_gate_bf, static_cast<size_t>(slots) * inter, &got_gb);
++      (void)Download(d_up_bf, static_cast<size_t>(slots) * inter, &got_ub);
++      bool bf_ok = true;
++      for (int s = 0; s < slots; ++s) {
++        if (ids[s] < 0) continue;
++        for (int i = 0; i < inter; ++i) {
++          const size_t at = static_cast<size_t>(s) * inter + i;
++          if (FloatBitsToBf16(got_gb[at]) !=
++                  FloatBitsToBf16(RoundBf16(got_gate[at])) ||
++              FloatBitsToBf16(got_ub[at]) !=
++                  FloatBitsToBf16(RoundBf16(got_up[at])))
++            bf_ok = false;
++        }
++      }
++      Check(bf_ok, "verify parity BF16 epilogue matches FP32 rounding");
++      rc = ds41_v41_exl3_moe_verify_swiglu(
++          d_part_a, d_part_b, d_route_w, layer.table(), layer.descs(), d_ids,
++          slots, inter, 10.0f, 1, d_xh_down, d_mid);
++      Check(rc == 0, "verify parity bf16 swiglu launch");
++      std::vector<uint16_t> got_xh_bf(static_cast<size_t>(slots) * inter);
++      (void)hipMemcpy(got_xh_bf.data(), d_xh_down, got_xh_bf.size() * 2,
++                      hipMemcpyDeviceToHost);
++      // Reference from the SwiGLU rows rounded to BF16 before the down input
++      // transform.
++      bool sw_bf_ok = true;
++      for (int s = 0; s < slots; ++s) {
++        if (ids[s] < 0) continue;
++        const int e = ids[s];
++        const HostProj& pd = experts[e].p[kDsv41Exl3Down];
++        std::vector<float> s_bf(inter);
++        for (int i = 0; i < inter; ++i) {
++          const size_t at = static_cast<size_t>(s) * inter + i;
++          s_bf[i] = RoundBf16(got_mid[at]);
++        }
++        std::vector<float> ref_xh(inter);
++        HostActivationTransform(s_bf.data(), pd.suh.data(), inter,
++                                ref_xh.data(), true);
++        for (int i = 0; i < inter; ++i) {
++          const size_t at = static_cast<size_t>(s) * inter + i;
++          if (!HalfWithinOneUlp(got_xh_bf[at], ref_xh[i])) sw_bf_ok = false;
++        }
++      }
++      Check(sw_bf_ok, "verify parity BF16 SwiGLU down transform");
++    }
++
++    for (void* p : {static_cast<void*>(d_ids), static_cast<void*>(d_buckets),
++                    static_cast<void*>(d_n_unique), static_cast<void*>(d_x),
++                    static_cast<void*>(d_xh_a), static_cast<void*>(d_xh_b),
++                    static_cast<void*>(d_part_a), static_cast<void*>(d_part_b),
++                    static_cast<void*>(d_gate_bf), static_cast<void*>(d_up_bf),
++                    static_cast<void*>(d_mid), static_cast<void*>(d_down),
++                    static_cast<void*>(d_down_bf),
++                    static_cast<void*>(d_route_w),
++                    static_cast<void*>(d_xh_down)}) {
++      if (p) (void)hipFree(p);
++    }
++  }
++  return true;
++}
++
++// ---------------------------------------------------------------------------
 +// Real Mia layer-0 sidecar parity
 +// ---------------------------------------------------------------------------
 +
@@ -3191,8 +4353,11 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deep
 +                                static_cast<uint64_t>(inter / 16) *
 +                                static_cast<uint64_t>(TileDwords(width)) * 4;
 +    const int reps = 100;
-+    auto measure = [&](bool down) {
-+      const int S = down ? s_dn : s_up;
++    const bool sweep = [] {
++      const char* e = std::getenv("DS41_EXL3_BENCH_SWEEP");
++      return e && e[0] == '1';
++    }();
++    auto measure = [&](bool down, int S) {
 +      const int in = down ? inter : hidden;
 +      const int out = down ? hidden : inter;
 +      bool launches_ok = true;
@@ -3218,18 +4383,24 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deep
 +        return;
 +      }
 +      float ms = 0.0f;
-+      (void)hipEventElapsedTime(&ms, ev0, ev1);
++      if (hipEventElapsedTime(&ms, ev0, ev1) != hipSuccess)
++        Check(false, "microbench elapsed");
 +      const double us = ms * 1000.0 / reps;
 +      const double bytes =
 +          static_cast<double>(slots) * tile_bytes * (down ? 1.0 : 2.0);
 +      std::printf(
-+          "exl3_moe_bench width=%d %s: %.1f us / 6 slots (%.1f us/expert), "
-+          "%.1f GB/s tiles\n",
-+          width, down ? "down" : "gate+up", us, us / slots,
++          "exl3_moe_bench width=%d %s S=%d: %.1f us / 6 slots "
++          "(%.1f us/expert), %.1f GB/s tiles\n",
++          width, down ? "down" : "gate+up", S, us, us / slots,
 +          bytes / (us * 1e-6) / 1e9);
 +    };
-+    measure(false);
-+    measure(true);
++    if (sweep) {
++      for (int S : {20, 10, 8, 5, 4, 2, 1}) measure(false, S);
++      for (int S : {9, 6, 3, 2, 1}) measure(true, S);
++    } else {
++      measure(false, s_up);
++      measure(true, s_dn);
++    }
 +    layer.Release();
 +  }
 +  (void)hipEventDestroy(ev0);
@@ -3257,6 +4428,8 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deep
 +    RunGenericExactMultiSlot(width, hidden, inter, rng);
 +  }
 +  RunSyntheticMixedBatch(hidden, inter, rng);
++  RunMultiRowParity(hidden, inter, rng);
++  RunVerifyParity(hidden, inter, rng);
 +  RunRealMiaLayer0();
 +  if (const char* bench = std::getenv("DS41_EXL3_BENCH");
 +      bench && bench[0] == '1')
