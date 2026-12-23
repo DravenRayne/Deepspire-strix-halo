@@ -1253,9 +1253,9 @@ b2e6e4c26cd75e761a96800feb18c450c2987a6951b42925c79bf0728e027930  ./src/models/d
 13e5a377ee2e5fb49263562c28021c4e9d8de0a42774a7b96b8f3d1dcaf2689c  ./src/models/deepseek41flash/dspark_sampler.hpp
 e6622bdf27fed2ec592d8d42b1bdb69ca63c04904220f35bf8f755d5503a28c6  ./src/models/deepseek41flash/engine.cpp
 b3c3fd17cfef03d3759293ee7ed28afc6fb66589e0f8092b1251c3a339f27e58  ./src/models/deepseek41flash/engine.hpp
-c8d2389580787a858f071107782e0bf3da4ce5210fcaef11fde94e28185d26de  ./src/models/deepseek41flash/extension.cmake
+dee6eedb8d90d99f2369b66693113a4d65da88eb83e6cd237dc5ad9e38671168  ./src/models/deepseek41flash/extension.cmake
 b16394e7e1be9dd546d84cd9efab05e219a687329ee2675f206f8f4e5c1618dc  ./src/models/deepseek41flash/extension.cpp
-9742a9776ccc0fa70a7d57ceb6a7cc9a0dd2b113380f47e492a25be914f46064  ./src/models/deepseek41flash/extension.json
+e33be1e37a873b43dc99541daec7bba53fd5e55a5c90a844305f02f7b8515185  ./src/models/deepseek41flash/extension.json
 7cd0e4f8c6ae63fff842eae95ee0d2ff1736de0fd2d4600f1526e48391aaee7c  ./src/models/deepseek41flash/functional/devlab.json
 fee5f3307dadf30219b947f2188ad004523e878a059204cff0a6d027c1bb9e99  ./src/models/deepseek41flash/functional/impact.json
 833ee7d7068d88e8288237d829a503fd6e056f9466d5a2ea09fc083a37ddaa92  ./src/models/deepseek41flash/kernels/rocm/backend.hip.cpp
@@ -1294,6 +1294,7 @@ a05a6fa38b4fe1e0ecabf3a5ecc161a4135ee15e8e915303a2c1a7941195c43b  ./src/models/d
 9645e8a8d709e0cb62356439424b477ee733284755ae75d219f6f5096da06a2f  ./src/models/deepseek41flash/runner.cpp
 9ca53a354d3b984bc4801deb6c0ecb6ad384d4efbe2878a2f7e51a28859fd30e  ./src/models/deepseek41flash/runner.hpp
 8392d279599aa5602b3bab396cdc1bac0f7f093fbcfb7f88b5daa6156df8cddc  ./src/models/deepseek41flash/runtime/engram_row_cache.h
+687c56cfe246f00e7b3b5c52116bf0653d42730b3dd0836716e1402269244d75  ./src/models/deepseek41flash/runtime/exl3_format.h
 ea1ad56f61f988604e3fadedef33c96b939329e14b5eac8b29bdbf1c32eb4a86  ./src/models/deepseek41flash/runtime/expert_rank.inc
 94364b1e91da212d3e0a469872151150f6176fb3e4587cf5ef12aa82f8fb309f  ./src/models/deepseek41flash/runtime/expert_store.cpp
 16d736aa711628a2b8d3451971ba557d57cd855aad6217fe8ae6dcf7dcc78735  ./src/models/deepseek41flash/runtime/expert_store.h
@@ -1318,6 +1319,7 @@ e230989d8775407439f37a10bd3637723d73b0bf282ecfbf4117ad24e67e55e5  ./src/models/d
 e8e6023498208ca4b5c3a1aefd9986049337ca4c0c9a3b3ca10fa9670d3bc425  ./src/models/deepseek41flash/tests/chat_template_test.cpp
 373d150452a790c9e41df90cf44f3fac5169f78a2749f8735b7be3534ad4e425  ./src/models/deepseek41flash/tests/checkpoint_size_test.cpp
 1b8d3a9cedfe63b74493435dc1b2e2302f02a6fe407dd2eda60a962f9ca134d1  ./src/models/deepseek41flash/tests/draft_sampling_test.cpp
+37f9158cee28f3a4512b75e16503aafeb395734bd48d945d3df0719dddb79d3c  ./src/models/deepseek41flash/tests/exl3_format_test.cpp
 3fc6105d928d89ab463dbbc754fcada874fbd91abd6652277e028e58a12522f5  ./src/models/deepseek41flash/tests/expert_store_test.cpp
 39db952175d4f9cfe158329089a3e48c20b3dda20fe8f73b4f25cf6b4b1ee744  ./src/models/deepseek41flash/tests/expert_verify_bench_test.cpp
 95b7033a693b321ceaefb6f89ad07d1e0cf2b095305711f934a4ac649456739d  ./src/models/deepseek41flash/tests/fixtures/deepseek-template-1017.jinja

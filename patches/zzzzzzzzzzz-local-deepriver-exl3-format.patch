@@ -1,0 +1,1617 @@
+diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41flash/extension.cmake
+--- a/src/models/deepseek41flash/extension.cmake	2026-12-22 21:04:54.311534914 -0600
++++ b/src/models/deepseek41flash/extension.cmake	2026-12-22 21:02:15.599786268 -0600
+@@ -183,6 +183,12 @@
+   LINK_LIBRARIES gufo_deepseek41flash)
+ _deepseek41flash_test(tp_dspark "cpu;tp"
+   LINK_LIBRARIES gufo_deepseek41flash)
++_deepseek41flash_test(exl3_format "cpu;exl3"
++  LINK_LIBRARIES gufo_deepseek41flash)
++if(TARGET deepseek41flash_exl3_format_test)
++  target_compile_options(deepseek41flash_exl3_format_test PRIVATE
++    $<$<COMPILE_LANGUAGE:CXX>:-ffp-contract=off>)
++endif()
+ 
+ # The GPU tests and probes need HIP, and the ones whose fixtures use POSIX file
+ # calls need Linux: extension.json declares both, so these calls build nothing
+diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41flash/extension.json
+--- a/src/models/deepseek41flash/extension.json	2026-12-22 21:04:54.301512433 -0600
++++ b/src/models/deepseek41flash/extension.json	2026-12-22 21:02:15.612786457 -0600
+@@ -293,6 +293,12 @@
+       ],
+       "role": "test"
+     },
++    "deepseek41flash_exl3_format_test": {
++      "requires": [
++        "testing"
++      ],
++      "role": "test"
++    },
+     "deepseek41flash_vision_prompt_test": {
+       "requires": [
+         "testing",
+@@ -496,6 +502,12 @@
+       "ctest": "deepseek41flash\\.tp_dspark",
+       "check_pr": true,
+       "windows_build": true
++    },
++    {
++      "target": "deepseek41flash_exl3_format_test",
++      "ctest": "deepseek41flash\\.exl3_format",
++      "check_pr": true,
++      "windows_build": true
+     }
+   ],
+   "test_labels": [
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepseek41flash/runtime/exl3_format.h
+--- a/src/models/deepseek41flash/runtime/exl3_format.h	1969-12-31 18:00:00.000000000 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-22 21:04:14.641507107 -0600
+@@ -0,0 +1,853 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// DeepRiver EXL3 mul1 format, lane-window state extraction, host reference
++// math, sidecar record descriptors and routed-MoE dispatch policy.
++//
++// Ported/adapted from Crucible v0.53.0, peeled commit
++// 10260e8024e3aec8eb0b386f51f3f64fc2481694 (annotated tag object
++// 2e75d5f5456f7478cf4490b5112f0e341ae3e555):
++//   engine/exl3/kernels/codebook.h
++//   engine/exl3/kernels/lane_window.h
++//   engine/exl3/host_exl3.h
++//   engine/exl3/exl3.h (LinScaleLane/LinInLane/LinOutLane arithmetic)
++//   engine/model/flashnext/geometry.h (kHadNorm)
++//   engine/model/deepseekv41/{device_layout.h, expert_stripe.h,
++//                                moe_widths.h, prefill_policy.h}
++// Crucible is Apache-2.0; see THIRD_PARTY_NOTICES.md.
++//
++// The codebook and state-extraction parts are host/device-safe. Host-only
++// helpers are compiled only outside the HIP device pass; they are the CPU
++// oracle for tests and for sidecar/tool validation, not the hot path.
++//
++// Parity contract (also documented in docs/EXL3-PORT.md):
++//   * mul1 codebook over all 65,536 states, LaneWindow/LaneStates state
++//     extraction, tile repacking and HostMul1MatVec vs tools/exl3_ref.py are
++//     bit-exact.
++//   * device arithmetic is path-dependent: compare decoded weights bit-exact,
++//     transforms within one half ULP, and accumulated projections with the
++//     documented tolerances in docs/EXL3-PORT.md.
++#pragma once
++
++#include <cstddef>
++#include <cstdint>
++#include <initializer_list>
++
++#if !defined(__HIP_DEVICE_COMPILE__)
++#include <array>
++#include <cmath>
++#include <cstdio>
++#include <cstring>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#endif
++
++#if defined(__HIPCC__) || defined(__HIP__)
++#define DS41_EXL3_HD __host__ __device__ __attribute__((always_inline))
++#else
++#define DS41_EXL3_HD inline __attribute__((always_inline))
++#endif
++
++namespace ds41::exl3 {
++
++// ---------------------------------------------------------------------------
++// Format constants
++// ---------------------------------------------------------------------------
++
++constexpr uint32_t kMul1Marker = 0x83DCD12Du;
++constexpr uint32_t kMul24Marker = 0x00DCD12Du;  // rejected in the first pass
++constexpr int kHadSize = 128;
++// ExLlamaV3's constant as carried by Crucible geometry.h kHadNorm.
++constexpr float kHadNorm = 0.088388347648f;
++
++constexpr int kDsv41Layers = 40;
++constexpr int kDsv41Experts = 384;
++constexpr int kDsv41Hidden = 5120;
++constexpr int kDsv41Inter = 2304;
++constexpr uint64_t kDsv41SectionAlign = 256;
++constexpr uint64_t kDsv41RecordAlign = 4096;
++
++// Projection slots in a record descriptor. The Crucible builder stores
++// manifest projections in w1,w2,w3 order; the runtime descriptor maps them
++// explicitly: w1 = gate, w3 = up, w2 = down.
++constexpr int kDsv41Exl3Gate = 0;
++constexpr int kDsv41Exl3Up = 1;
++constexpr int kDsv41Exl3Down = 2;
++
++// ---------------------------------------------------------------------------
++// Width codes and alignment helpers (host/device)
++// ---------------------------------------------------------------------------
++
++// EXL3 width codes: 1..8 are integer K; 10*KA+5 (15, 25, ..., 65) is
++// K = KA + 0.5 with the 0xAAAA alternating-bit mask.
++DS41_EXL3_HD constexpr bool IsHalfK(int k) {
++  return k > 8 && k % 10 == 5 && k / 10 >= 1 && k / 10 <= 6;
++}
++
++DS41_EXL3_HD constexpr int TileDwords(int k) {
++  return IsHalfK(k) ? 4 * (2 * (k / 10) + 1) : 8 * k;
++}
++
++DS41_EXL3_HD constexpr bool IsSupportedExl3K(int k) {
++  return (k >= 1 && k <= 8) || IsHalfK(k);
++}
++
++// Mia's routed experts (and later MTP experts) use only K=1, 1.5, 2, 2.5.
++DS41_EXL3_HD constexpr bool IsSupportedRoutedWidth(int k) {
++  return k == 1 || k == 15 || k == 2 || k == 25;
++}
++
++DS41_EXL3_HD constexpr int WidthCodeFromTrellisWords(int64_t words_u16) {
++  if (words_u16 == 24) return 15;
++  if (words_u16 == 40) return 25;
++  if (words_u16 == 56) return 35;
++  if (words_u16 >= 16 && words_u16 <= 128 && (words_u16 % 16) == 0) {
++    return static_cast<int>(words_u16 / 16);
++  }
++  return 0;
++}
++
++// v_alignbit_b32: the low 32 bits of (hi:lo) >> (s mod 32).
++DS41_EXL3_HD uint32_t AlignBit(uint32_t hi, uint32_t lo, uint32_t s) {
++#ifdef __HIP_DEVICE_COMPILE__
++  return __builtin_amdgcn_alignbit(hi, lo, s);
++#else
++  return static_cast<uint32_t>(((static_cast<uint64_t>(hi) << 32) | lo) >>
++                               (s & 31));
++#endif
++}
++
++// Mul1 tensor-core tile order: stream position t = 8*L + e maps to the
++// row-major element (row, col) of its 16x16 tile.
++DS41_EXL3_HD constexpr void TilePos(int t, int* row, int* col) {
++  const int lane = t / 8, e = t % 8;
++  *row = 2 * (lane % 4) + (e & 1) + 8 * ((e >> 1) & 1);
++  *col = lane / 4 + 8 * (e >> 2);
++}
++
++// ---------------------------------------------------------------------------
++// Lane window and state extraction (host/device)
++// ---------------------------------------------------------------------------
++
++template <int K>
++struct LaneWindow {
++  static_assert((K > 0 && K <= 8) || IsHalfK(K));
++  int d0;     // first dword (ring index) of the 3-dword window
++  int shift;  // 1..32: the lane's first state bit is bit shift of w0:w1
++
++  DS41_EXL3_HD explicit LaneWindow(int t) {
++    if constexpr (IsHalfK(K)) {
++      constexpr int KA = K / 10, T = TileDwords(K);
++      const int s = 4 * t * (2 * KA + 1) + KA - 16;
++      const int dw = (s - 1 >= 0) ? (s - 1) / 32 : -((32 - s) / 32);
++      d0 = ((dw % T) + T) % T;
++      shift = s - dw * 32;
++    } else {
++      const int s = (8 * t + 1) * K - 16;
++      const int dw = (s - 1 >= 0) ? (s - 1) / 32 : -((32 - s) / 32);
++      d0 = ((dw % (8 * K)) + (8 * K)) % (8 * K);
++      shift = s - dw * 32;
++    }
++  }
++};
++
++template <int K>
++DS41_EXL3_HD void LaneStates(uint32_t w0, uint32_t w1, uint32_t w2,
++                             int shift, uint32_t st[8]) {
++  const uint32_t a0 = AlignBit(w0, w1, static_cast<uint32_t>(32 - shift));
++  const uint32_t a1 = AlignBit(w1, w2, static_cast<uint32_t>(32 - shift));
++  if constexpr (IsHalfK(K)) {
++    constexpr int KA = K / 10;
++#if defined(__HIP_DEVICE_COMPILE__)
++#pragma unroll
++#endif
++    for (int j = 0; j < 8; ++j) {
++      const int end = j * KA + (j + 1) / 2 + 16;
++      st[j] = end <= 32 ? a0 >> (32 - end)
++                        : AlignBit(a0, a1, static_cast<uint32_t>(64 - end));
++    }
++    return;
++  }
++  uint32_t a2 = 0;
++  if constexpr (7 * K + 16 > 64) {
++    a2 = AlignBit(w2, 0u, static_cast<uint32_t>(32 - shift));
++  }
++#if defined(__HIP_DEVICE_COMPILE__)
++#pragma unroll
++#endif
++  for (int j = 0; j < 8; ++j) {
++    const int end = j * K + 16;
++    if (end <= 32) {
++      st[j] = a0 >> (32 - end);
++    } else if (7 * K + 16 <= 64 || end <= 64) {
++      st[j] = AlignBit(a0, a1, static_cast<uint32_t>(64 - end));
++    } else {
++      st[j] = AlignBit(a1, a2, static_cast<uint32_t>(96 - end));
++    }
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Sidecar record descriptor (host/device POD) and validation helpers
++// ---------------------------------------------------------------------------
++
++// Offsets are relative to the expert's record base (the manifest record's
++// absolute offset in experts.bin is the Gufo Store's business). Byte sections
++// are 256-byte aligned; records are 4096-byte aligned for O_DIRECT.
++struct Dsv41Exl3ProjectionDesc {
++  uint32_t tiles_off = 0;
++  uint32_t in_scale_off = 0;
++  uint32_t out_scale_off = 0;
++  uint16_t width_code = 0;  // 1, 15, 2, 25 (not literal 1.5/2.5)
++  uint16_t reserved = 0;
++};
++
++struct Dsv41Exl3RecordDesc {
++  // p[kDsv41Exl3Gate] = manifest w1, p[kDsv41Exl3Up] = manifest w3,
++  // p[kDsv41Exl3Down] = manifest w2.
++  Dsv41Exl3ProjectionDesc p[3];
++};
++
++static_assert(sizeof(Dsv41Exl3ProjectionDesc) == 16,
++              "Dsv41Exl3ProjectionDesc must stay 16 bytes");
++static_assert(sizeof(Dsv41Exl3RecordDesc) == 48,
++              "Dsv41Exl3RecordDesc must stay 48 bytes");
++
++DS41_EXL3_HD constexpr uint32_t Dsv41Exl3TilesBytes(uint16_t width_code,
++                                                    int in_dim, int out_dim) {
++  if (!IsSupportedExl3K(width_code) || in_dim <= 0 || out_dim <= 0 ||
++      (in_dim % 128) != 0 || (out_dim % 128) != 0) {
++    return 0;
++  }
++  return static_cast<uint32_t>(out_dim / 16) *
++         static_cast<uint32_t>(in_dim / 16) *
++         static_cast<uint32_t>(TileDwords(width_code)) * 4u;
++}
++
++DS41_EXL3_HD constexpr uint32_t Dsv41Exl3InScaleBytes(int in_dim) {
++  return in_dim > 0 ? static_cast<uint32_t>(in_dim) * 2u : 0u;
++}
++
++DS41_EXL3_HD constexpr uint32_t Dsv41Exl3OutScaleBytes(int out_dim) {
++  return out_dim > 0 ? static_cast<uint32_t>(out_dim) * 2u : 0u;
++}
++
++// ---------------------------------------------------------------------------
++// Routed-MoE host dispatch policy (host/device constexpr)
++// ---------------------------------------------------------------------------
++
++// Verify bucket cap (Dsv41VerifyExpertKernel R_MAX=6) vs the multi-row
++// kernel's 8-slot bucket. Do not pass 7-8 routes to the verify path.
++constexpr int kDsv41VerifyMaxRows = 6;
++constexpr int kDsv41MultiRowMaxSlots = 8;
++constexpr int kDsv41RouteRowsSmall = 32;
++constexpr int kDsv41RouteRowsWide = 128;
++constexpr int kDsv41PackedMinRows = 64;
++constexpr int kDsv41RouteExperts = 512;
++constexpr int kDsv41GroupSlots = 384;
++
++// Wide MoE: 9-63 rows read each active expert once (Crucible v0.53 policy).
++DS41_EXL3_HD constexpr bool Dsv41UseWideMoe(bool exact_mode, bool fast_width,
++                                            int rows, int n_experts) {
++  return !exact_mode && fast_width && rows > 8 &&
++         rows < kDsv41PackedMinRows && n_experts <= kDsv41RouteExperts;
++}
++
++DS41_EXL3_HD constexpr int Dsv41RouteHeightFor(bool fast_width, int slots,
++                                               int experts) {
++  return fast_width && slots >= kDsv41RouteRowsSmall * experts
++             ? kDsv41RouteRowsWide
++             : kDsv41RouteRowsSmall;
++}
++
++DS41_EXL3_HD constexpr int Dsv41RouteTileCapacity(
++    int slots, int experts, int height = kDsv41RouteRowsSmall) {
++  const int active = slots < experts ? slots : experts;
++  return active + (slots - active) / height;
++}
++
++// Width codes present in a routed layer. A homogeneous layer keeps its
++// single-width dispatch; a mixed layer needs independent gate/up and down
++// masks (a width code is not a bit count).
++struct Dsv41Exl3Widths {
++  int w1 = 0;  // gate
++  int w2 = 0;  // down
++  int w3 = 0;  // up
++};
++
++struct Dsv41MoeWidths {
++  int gate_up = 0;
++  int down = 0;
++  uint64_t up_mask = 0;
++  uint64_t down_mask = 0;
++
++  DS41_EXL3_HD static constexpr bool FastWidth(int k) {
++    return k == 1 || k == 15 || k == 2 || k == 25;
++  }
++
++  DS41_EXL3_HD static constexpr bool CoalescedExact(int k, int slots,
++                                                    int in_dim, int out_dim) {
++    return FastWidth(k) && slots > 0 && slots <= 65535 && in_dim > 0 &&
++           out_dim > 0 && in_dim % 128 == 0 && out_dim % 128 == 0;
++  }
++
++  DS41_EXL3_HD constexpr bool Mixed() const {
++    return (up_mask | down_mask) != 0;
++  }
++  DS41_EXL3_HD constexpr bool Grouped() const {
++    return gate_up > 0 && down > 0;
++  }
++  DS41_EXL3_HD constexpr bool UseGrouped(int rows) const {
++    return Grouped() &&
++           (Mixed() ? rows >= kDsv41RouteRowsSmall : rows > 8);
++  }
++  DS41_EXL3_HD constexpr bool Fast() const {
++    return Mixed() || (FastWidth(gate_up) && FastWidth(down));
++  }
++
++  template <class F>
++  DS41_EXL3_HD void Each(bool is_down, F visit) const {
++    uint64_t mask = is_down ? down_mask : up_mask;
++    if (!mask) {
++      visit(is_down ? down : gate_up);
++      return;
++    }
++    for (; mask; mask &= mask - 1) {
++      const int bit = __builtin_ctzll(mask);
++      visit(bit);
++    }
++  }
++
++  // Returns an invalid/empty width set (gate_up == down == 0) on an
++  // unsupported width, matching Crucible's Detect failure policy.
++  DS41_EXL3_HD static Dsv41MoeWidths Detect(const Dsv41Exl3Widths* experts,
++                                            int count) {
++    if (experts == nullptr || count <= 0) return {};
++    const int first_gu = experts[0].w1;
++    const int first_dn = experts[0].w2;
++    uint64_t up = 0, dn = 0;
++    bool uniform = true, supported = true;
++    for (int i = 0; i < count; ++i) {
++      const int a = experts[i].w1, b = experts[i].w2, c = experts[i].w3;
++      if (a <= 0 || b <= 0 || c <= 0) return {};
++      uniform &= a == first_gu && c == first_gu && b == first_dn;
++      supported &= FastWidth(a) && FastWidth(b) && FastWidth(c);
++      if (supported) {
++        up |= (uint64_t{1} << a) | (uint64_t{1} << c);
++        dn |= uint64_t{1} << b;
++      }
++    }
++    if (uniform) return Dsv41MoeWidths{first_gu, first_dn, 0, 0};
++    if (!supported) return {};
++    return Dsv41MoeWidths{first_gu, first_dn, up, dn};
++  }
++};
++
++// K-split policy of one decode/verify GEMV. `part_cap` is the FP32 partial
++// buffer's float-element capacity (Crucible gpu_state.h exl3_part_a_cap),
++// not bytes; use Exl3SplitBytes for allocation sizing.
++inline uint64_t Exl3SplitElements(int splits, int rows, int out_dim) {
++  if (splits <= 0 || rows <= 0 || out_dim <= 0) return 0;
++  return static_cast<uint64_t>(splits) * static_cast<uint64_t>(rows) *
++         static_cast<uint64_t>(out_dim);
++}
++
++inline uint64_t Exl3SplitBytes(int splits, int rows, int out_dim) {
++  return Exl3SplitElements(splits, rows, out_dim) * sizeof(float);
++}
++
++inline int Exl3DecodeSplits(int in_dim, int out_dim, int rows,
++                            uint64_t part_cap) {
++  if (in_dim <= 0 || out_dim <= 0 || rows <= 0 || part_cap == 0 ||
++      (in_dim & 127) || (out_dim & 127)) {
++    return 1;
++  }
++  const int n_blocks = out_dim >> 7;
++  const int n_chunks = in_dim >> 7;
++  if (n_blocks >= 160) return 1;
++  const int min_chunks = n_blocks <= 6 ? 1 : 2;
++  for (int cand : {20, 16, 10, 8, 5, 4, 2}) {
++    if (n_chunks % cand == 0 && n_chunks / cand >= min_chunks &&
++        n_blocks * cand <= 360 &&
++        static_cast<uint64_t>(cand) * static_cast<uint64_t>(rows) *
++                static_cast<uint64_t>(out_dim) <=
++            part_cap) {
++      return cand;
++    }
++  }
++  return 1;
++}
++
++// Dsv41VerifyExpertKernel split layout: input spans are divided into
++// `splits` equal chunks, each a non-empty multiple of eight 16-row tiles.
++inline bool Exl3SplitValid(int in_dim, int out_dim, int splits) {
++  if (in_dim <= 0 || out_dim <= 0 || splits <= 0 || (in_dim & 127) ||
++      (out_dim & 127)) {
++    return false;
++  }
++  const int a_tiles = in_dim >> 4;
++  if (a_tiles % splits != 0) return false;
++  const int span = a_tiles / splits;
++  return span >= 8 && (span & 7) == 0;
++}
++
++// Crucible's verify path uses fixed 4-way gate/up and 2-way down splits.
++constexpr int Dsv41VerifySplits(bool is_down) { return is_down ? 2 : 4; }
++
++// Non-verify MoE chunking loops in Crucible gpu_model.h: gate/up candidates
++// {4,2,1}, down candidates {2,1}, keeping >=2 chunks per split.
++inline int Dsv41MoeProjectionSplits(int in_dim, int out_dim, int batch_slots,
++                                    uint64_t part_cap, bool is_down) {
++  if (in_dim <= 0 || out_dim <= 0 || batch_slots <= 0 || part_cap == 0 ||
++      (in_dim & 127) || (out_dim & 127)) {
++    return 1;
++  }
++  const int n_chunks = in_dim >> 7;
++  auto try_cand = [&](int cand) {
++    return n_chunks % cand == 0 && n_chunks / cand >= 2 &&
++           static_cast<uint64_t>(cand) *
++                   static_cast<uint64_t>(batch_slots) *
++                   static_cast<uint64_t>(out_dim) <=
++               part_cap;
++  };
++  if (is_down) {
++    if (try_cand(2)) return 2;
++    return 1;
++  }
++  if (try_cand(4)) return 4;
++  if (try_cand(2)) return 2;
++  return 1;
++}
++
++// ---------------------------------------------------------------------------
++// Host-only exact rounding helpers, codebook oracle, transforms and matvec
++// ---------------------------------------------------------------------------
++#if !defined(__HIP_DEVICE_COMPILE__)
++
++inline bool IsMul1Marker(uint32_t marker) noexcept {
++  return marker == kMul1Marker;
++}
++
++inline std::string Mul1MarkerError(uint32_t marker) {
++  if (IsMul1Marker(marker)) return {};
++  char hex[16];
++  std::snprintf(hex, sizeof hex, "0x%08X", marker);
++  return std::string("unsupported EXL3 codebook marker ") + hex +
++         "; only mul1 (0x83DCD12D) is supported";
++}
++
++inline void RequireMul1Marker(uint32_t marker, const std::string& name = "") {
++  if (IsMul1Marker(marker)) return;
++  std::string message = Mul1MarkerError(marker);
++  if (!name.empty()) message = name + ": " + message;
++  throw std::runtime_error(message);
++}
++
++inline float HalfBitsToF32(uint16_t h) noexcept {
++  const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
++  const uint32_t exp = (h >> 10) & 0x1Fu;
++  const uint32_t frac = h & 0x03FFu;
++  uint32_t bits = 0;
++  if (exp == 0) {
++    if (frac == 0) {
++      bits = sign;
++    } else {
++      int e = -14;
++      uint32_t m = frac;
++      while ((m & 0x0400u) == 0) {
++        m <<= 1;
++        --e;
++      }
++      m &= 0x03FFu;
++      bits = sign | (static_cast<uint32_t>(e + 127) << 23) | (m << 13);
++    }
++  } else if (exp == 31) {
++    bits = sign | 0x7F800000u | (frac << 13);
++  } else {
++    bits = sign | ((exp + 112u) << 23) | (frac << 13);
++  }
++  float out = 0.0f;
++  std::memcpy(&out, &bits, sizeof(out));
++  return out;
++}
++
++inline uint16_t F32ToHalfBits(float x) noexcept {
++  uint32_t bits = 0;
++  std::memcpy(&bits, &x, sizeof(bits));
++  const uint32_t sign = (bits >> 16) & 0x8000u;
++  const int exp = static_cast<int>((bits >> 23) & 0xFFu) - 127;
++  const uint32_t frac = bits & 0x007FFFFFu;
++  if (exp == 128) {
++    return static_cast<uint16_t>(
++        sign | 0x7C00u | (frac ? (0x0200u | (frac >> 13)) : 0u));
++  }
++  if (exp > 15) return static_cast<uint16_t>(sign | 0x7C00u);
++  if (exp < -25) return static_cast<uint16_t>(sign);
++  if (exp == -25) {
++    return static_cast<uint16_t>(sign | (frac != 0u ? 1u : 0u));
++  }
++  if (exp < -14) {
++    const uint32_t full = 0x00800000u | frac;
++    const int shift = -14 - exp + 13;
++    const uint32_t half_lsb = 1u << (shift - 1);
++    const uint32_t rem = full & ((1u << shift) - 1u);
++    uint32_t m = full >> shift;
++    if (rem > half_lsb || (rem == half_lsb && (m & 1u))) ++m;
++    return static_cast<uint16_t>(sign | m);
++  }
++  const uint32_t rem = frac & 0x1FFFu;
++  uint32_t m = frac >> 13;
++  uint32_t e = static_cast<uint32_t>(exp + 15);
++  if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
++    ++m;
++    if (m == 0x0400u) {
++      m = 0;
++      ++e;
++      if (e >= 31u) return static_cast<uint16_t>(sign | 0x7C00u);
++    }
++  }
++  return static_cast<uint16_t>(sign | (e << 10) | m);
++}
++
++// Exact binary64 -> binary16 round-to-nearest-even, used by the codebook
++// oracle where the product and sum are exact in double.
++inline uint16_t F64ToHalfBits(double x) noexcept {
++  uint64_t bits = 0;
++  std::memcpy(&bits, &x, sizeof(bits));
++  const uint16_t sign = static_cast<uint16_t>((bits >> 48) & 0x8000u);
++  const uint64_t exp64 = (bits >> 52) & 0x7FFu;
++  const uint64_t frac64 = bits & ((uint64_t{1} << 52) - 1u);
++  if (exp64 == 0x7FFu) {
++    if (frac64 == 0) return static_cast<uint16_t>(sign | 0x7C00u);
++    return static_cast<uint16_t>(sign | 0x7E00u |
++                                 static_cast<uint16_t>((frac64 >> 42) & 0x1FFu));
++  }
++  if (exp64 == 0 && frac64 == 0) return sign;
++  const double ax = x < 0.0 ? -x : x;
++  const int e = static_cast<int>(exp64) - 1023;
++  if (e > 15) return static_cast<uint16_t>(sign | 0x7C00u);
++  if (e < -25) return sign;
++  if (e < -14) {
++    const double scaled = std::ldexp(ax, 24);
++    const long long m = static_cast<long long>(std::nearbyint(scaled));
++    if (m <= 0) return sign;
++    if (m >= 1024) return static_cast<uint16_t>(sign | 0x0400u);
++    return static_cast<uint16_t>(sign | static_cast<uint16_t>(m));
++  }
++  const double scaled = std::ldexp(ax, 10 - e);
++  long long m = static_cast<long long>(std::nearbyint(scaled));
++  uint32_t half_exp = static_cast<uint32_t>(e + 15);
++  if (m >= 2048) {
++    m >>= 1;
++    ++half_exp;
++  }
++  if (half_exp >= 31u) return static_cast<uint16_t>(sign | 0x7C00u);
++  return static_cast<uint16_t>(sign | (half_exp << 10) |
++                               static_cast<uint32_t>(m & 0x3FFu));
++}
++
++inline float RoundF32ToHalf(float x) noexcept {
++  return HalfBitsToF32(F32ToHalfBits(x));
++}
++
++inline float Bf16BitsToF32(uint16_t b) noexcept {
++  const uint32_t bits = static_cast<uint32_t>(b) << 16;
++  float out = 0.0f;
++  std::memcpy(&out, &bits, sizeof(out));
++  return out;
++}
++
++inline uint16_t F32ToBf16Bits(float x) noexcept {
++  uint32_t bits = 0;
++  std::memcpy(&bits, &x, sizeof(bits));
++  if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
++    return static_cast<uint16_t>((bits >> 16) | 0x0040u);
++  }
++  const uint32_t rounding_bias = 0x00007FFFu + ((bits >> 16) & 1u);
++  return static_cast<uint16_t>((bits + rounding_bias) >> 16);
++}
++
++// Dsv41RoundBf16 bit pattern (round-to-nearest-even, NaN quieting).
++inline float RoundBf16(float x) noexcept {
++  uint32_t bits = 0;
++  std::memcpy(&bits, &x, sizeof(bits));
++  if ((bits & 0x7FFFFFFFu) > 0x7F800000u) {
++    bits = (bits | 0x00400000u) & 0xFFFF0000u;
++    float out = 0.0f;
++    std::memcpy(&out, &bits, sizeof(out));
++    return out;
++  }
++  const uint32_t bias = 0x00007FFFu + ((bits >> 16) & 1u);
++  bits = (bits + bias) & 0xFFFF0000u;
++  float out = 0.0f;
++  std::memcpy(&out, &bits, sizeof(out));
++  return out;
++}
++
++// Exact EXL3 mul1 codebook value for one 16-bit decoder state. The
++// product and sum are exact in binary64, then rounded once to half.
++inline float DecodeMul1State(uint32_t state16) noexcept {
++  const uint32_t p = (state16 & 0xFFFFu) * kMul1Marker;
++  const uint32_t bsum = (p & 0xFFu) + ((p >> 8) & 0xFFu) +
++                        ((p >> 16) & 0xFFu) + ((p >> 24) & 0xFFu);
++  const float base = HalfBitsToF32(static_cast<uint16_t>(0x6400u + bsum));
++  const float inv = HalfBitsToF32(0x1EEEu);
++  const float bias = HalfBitsToF32(0xC931u);
++  const double exact = static_cast<double>(base) * static_cast<double>(inv) +
++                       static_cast<double>(bias);
++  return HalfBitsToF32(F64ToHalfBits(exact));
++}
++
++inline const std::array<float, 65536>& HostMul1Table() {
++  static const std::array<float, 65536> table = [] {
++    std::array<float, 65536> t{};
++    for (uint32_t s = 0; s < 65536; ++s) t[s] = DecodeMul1State(s);
++    return t;
++  }();
++  return table;
++}
++
++// Orthonormal 128-point natural-order Walsh-Hadamard transform, matching
++// HostWht128Norm in Crucible host_exl3.h.
++inline void HostWht128(float* x) noexcept {
++  for (int len = 1; len < kHadSize; len <<= 1) {
++    for (int i = 0; i < kHadSize; i += (len << 1)) {
++      for (int j = 0; j < len; ++j) {
++        const float u = x[i + j];
++        const float v = x[i + j + len];
++        x[i + j] = u + v;
++        x[i + j + len] = u - v;
++      }
++    }
++  }
++  for (int i = 0; i < kHadSize; ++i) x[i] *= kHadNorm;
++}
++
++inline void HostWht128Blocks(float* x, int dim) {
++  for (int blk = 0; blk < dim; blk += kHadSize) {
++    HostWht128(x + blk);
++  }
++}
++
++// EXL3 activation transform: round_h(round_h(x) * suh), WHT128, round_h.
++// With f16_rounding=false the input multiply and WHT result stay FP32
++// (the standalone EXL3 API's optional FP32 activation path).
++inline void HostActivationTransform(const float* x_in, const uint16_t* suh_f16,
++                                    int in_dim, float* xh_out,
++                                    bool f16_rounding = true) {
++  if (!x_in || !suh_f16 || !xh_out || in_dim <= 0 ||
++      (in_dim % kHadSize) != 0) {
++    throw std::invalid_argument(
++        "exl3_format: invalid dims/pointer in HostActivationTransform");
++  }
++  for (int blk = 0; blk < in_dim; blk += kHadSize) {
++    float v[kHadSize];
++    for (int i = 0; i < kHadSize; ++i) {
++      const int idx = blk + i;
++      const float su = HalfBitsToF32(suh_f16[idx]);
++      v[i] = f16_rounding ? RoundF32ToHalf(RoundF32ToHalf(x_in[idx]) * su)
++                          : (x_in[idx] * su);
++    }
++    HostWht128(v);
++    for (int i = 0; i < kHadSize; ++i) {
++      xh_out[blk + i] = f16_rounding ? RoundF32ToHalf(v[i]) : v[i];
++    }
++  }
++}
++
++// Output epilogue for one row: sum K-split partials in increasing split
++// order, WHT128, multiply svh, optional bias, optional BF16 epilogue.
++// partial layout is [splits][out_dim].
++inline void HostOutputTransformRow(const float* partial, int splits,
++                                   const uint16_t* svh_f16, int out_dim,
++                                   float* dst, const float* bias = nullptr,
++                                   bool round_bf16_output = false) {
++  if (!partial || !svh_f16 || !dst || splits <= 0 || out_dim <= 0 ||
++      (out_dim % kHadSize) != 0) {
++    throw std::invalid_argument(
++        "exl3_format: invalid dims/pointer in HostOutputTransformRow");
++  }
++  for (int blk = 0; blk < out_dim; blk += kHadSize) {
++    float acc[kHadSize];
++    for (int i = 0; i < kHadSize; ++i) {
++      float sum = 0.0f;
++      for (int s = 0; s < splits; ++s) {
++        sum += partial[static_cast<size_t>(s) * out_dim + blk + i];
++      }
++      acc[i] = sum;
++    }
++    HostWht128(acc);
++    for (int i = 0; i < kHadSize; ++i) {
++      const int idx = blk + i;
++      float v = acc[i] * HalfBitsToF32(svh_f16[idx]);
++      if (bias) v += bias[idx];
++      if (round_bf16_output) v = RoundBf16(v);
++      dst[idx] = v;
++    }
++  }
++}
++
++// Deprecated/value alias used in tests.
++inline float HostSwiGluValue(float gate, float up, float route_w,
++                             float limit, bool round_bf16_output) {
++  if (limit > 0.0f) {
++    up = std::fmin(std::fmax(up, -limit), limit);
++    gate = std::fmin(gate, limit);
++  }
++  const float silu = gate / (1.0f + std::exp(-gate));
++  const float h = silu * up;
++  const float v = (route_w != 1.0f) ? (route_w * h) : h;
++  return round_bf16_output ? RoundBf16(v) : v;
++}
++
++// Repacks row-major safetensors trellis [A=I/16, B=O/16, words_u16] I16
++// into Crucible column-block-major order [B, A, TileDwords(k)] U32.
++inline void RepackTrellisToCrucible(const uint8_t* src_bytes, int in_dim,
++                                    int out_dim, int k, uint32_t* dst_tiles) {
++  if (!src_bytes || !dst_tiles) {
++    throw std::invalid_argument(
++        "exl3_format: null pointer in RepackTrellisToCrucible");
++  }
++  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 ||
++      (out_dim % 128) != 0 || !IsSupportedExl3K(k)) {
++    throw std::invalid_argument(
++        "exl3_format: invalid EXL3 dims or K for tile repack");
++  }
++  const int a_blocks = in_dim / 16;
++  const int b_blocks = out_dim / 16;
++  const size_t t_dwords = static_cast<size_t>(TileDwords(k));
++  const size_t t_bytes = t_dwords * sizeof(uint32_t);
++  for (int a = 0; a < a_blocks; ++a) {
++    const uint8_t* src_row =
++        src_bytes + static_cast<size_t>(a) * static_cast<size_t>(b_blocks) *
++                        t_bytes;
++    for (int b = 0; b < b_blocks; ++b) {
++      const size_t dst_tile =
++          static_cast<size_t>(b) * static_cast<size_t>(a_blocks) +
++          static_cast<size_t>(a);
++      std::memcpy(dst_tiles + dst_tile * t_dwords,
++                  src_row + static_cast<size_t>(b) * t_bytes, t_bytes);
++    }
++  }
++}
++
++inline void RepackCrucibleToTrellis(const uint32_t* src_tiles, int in_dim,
++                                    int out_dim, int k, uint8_t* dst_bytes) {
++  if (!src_tiles || !dst_bytes) {
++    throw std::invalid_argument(
++        "exl3_format: null pointer in RepackCrucibleToTrellis");
++  }
++  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 ||
++      (out_dim % 128) != 0 || !IsSupportedExl3K(k)) {
++    throw std::invalid_argument(
++        "exl3_format: invalid EXL3 dims or K for reverse tile repack");
++  }
++  const int a_blocks = in_dim / 16;
++  const int b_blocks = out_dim / 16;
++  const size_t t_dwords = static_cast<size_t>(TileDwords(k));
++  const size_t t_bytes = t_dwords * sizeof(uint32_t);
++  for (int b = 0; b < b_blocks; ++b) {
++    for (int a = 0; a < a_blocks; ++a) {
++      const size_t src_tile =
++          static_cast<size_t>(b) * static_cast<size_t>(a_blocks) +
++          static_cast<size_t>(a);
++      uint8_t* dst = dst_bytes +
++                     static_cast<size_t>(a) * static_cast<size_t>(b_blocks) *
++                         t_bytes +
++                     static_cast<size_t>(b) * t_bytes;
++      std::memcpy(dst, src_tiles + src_tile * t_dwords, t_bytes);
++    }
++  }
++}
++
++// Host reference for y = (H_O(W_hat^T H_I(round_h(round_h(x) * suh)))) * svh.
++// tiles is Crucible-order [B, A, TileDwords(k)] U32. Accumulation order is
++// the fixed tile a -> lane -> state order of HostMul1MatVec/DecodeLane; the
++// provided test target compiles with -ffp-contract=off so this is bit-exact
++// with tools/exl3_ref.py host_mul1_matvec.
++inline void HostMul1MatVec(const uint32_t* crucible_tiles,
++                           const uint16_t* suh_f16, const uint16_t* svh_f16,
++                           const float* bias, const float* x_in, int in_dim,
++                           int out_dim, int k, float* y_out,
++                           bool f16_rounding = true,
++                           bool round_bf16_output = false) {
++  if (!crucible_tiles || !suh_f16 || !svh_f16 || !x_in || !y_out) {
++    throw std::invalid_argument(
++        "exl3_format: null pointer in HostMul1MatVec");
++  }
++  if (in_dim <= 0 || out_dim <= 0 || (in_dim % 128) != 0 ||
++      (out_dim % 128) != 0 || !IsSupportedExl3K(k)) {
++    throw std::invalid_argument(
++        "exl3_format: invalid EXL3 dims or K in HostMul1MatVec");
++  }
++  std::vector<float> xh(static_cast<size_t>(in_dim));
++  HostActivationTransform(x_in, suh_f16, in_dim, xh.data(), f16_rounding);
++
++  const int A = in_dim / 16;
++  const int B = out_dim / 16;
++  const int T = TileDwords(k);
++  const auto& table = HostMul1Table();
++  std::vector<float> partial(static_cast<size_t>(out_dim), 0.0f);
++
++  auto run_k = [&]<int KCode>() {
++    for (int b = 0; b < B; ++b) {
++      float col_acc[16] = {};
++      for (int a = 0; a < A; ++a) {
++        const uint32_t* tile =
++            crucible_tiles +
++            (static_cast<size_t>(b) * A + static_cast<size_t>(a)) *
++                static_cast<size_t>(T);
++        for (int lane = 0; lane < 32; ++lane) {
++          const LaneWindow<KCode> win(lane);
++          const uint32_t w0 = tile[win.d0];
++          const uint32_t w1 = tile[(win.d0 + 1) % T];
++          const uint32_t w2 = tile[(win.d0 + 2) % T];
++          uint32_t st[8];
++          LaneStates<KCode>(w0, w1, w2, win.shift, st);
++          const int r0 = 2 * (lane & 3);
++          const int c0 = lane >> 2;
++          const int rows[4] = {r0, r0 + 1, r0 + 8, r0 + 9};
++          for (int e = 0; e < 4; ++e) {
++            const float xv = xh[static_cast<size_t>(a * 16 + rows[e])];
++            const float w_lo = table[st[e] & 0xFFFFu];
++            const float w_hi = table[st[e + 4] & 0xFFFFu];
++            // Volatile product prevents FMA contraction so the oracle is
++            // stable across compilers/flags and matches NumPy f32 ops.
++            const volatile float p_lo = w_lo * xv;
++            const volatile float p_hi = w_hi * xv;
++            col_acc[c0] = col_acc[c0] + p_lo;
++            col_acc[c0 + 8] = col_acc[c0 + 8] + p_hi;
++          }
++        }
++      }
++      for (int c = 0; c < 16; ++c) {
++        partial[static_cast<size_t>(b * 16 + c)] = col_acc[c];
++      }
++    }
++  };
++
++  switch (k) {
++    case 1: run_k.template operator()<1>(); break;
++    case 15: run_k.template operator()<15>(); break;
++    case 2: run_k.template operator()<2>(); break;
++    case 25: run_k.template operator()<25>(); break;
++    case 3: run_k.template operator()<3>(); break;
++    case 35: run_k.template operator()<35>(); break;
++    case 4: run_k.template operator()<4>(); break;
++    case 5: run_k.template operator()<5>(); break;
++    case 6: run_k.template operator()<6>(); break;
++    case 7: run_k.template operator()<7>(); break;
++    case 8: run_k.template operator()<8>(); break;
++    default:
++      throw std::invalid_argument("exl3_format: unsupported EXL3 K");
++  }
++
++  HostOutputTransformRow(partial.data(), 1, svh_f16, out_dim, y_out, bias,
++                         round_bf16_output);
++}
++
++#endif  // !defined(__HIP_DEVICE_COMPILE__)
++
++}  // namespace ds41::exl3
++
++#undef DS41_EXL3_HD
+diff -ruN a/src/models/deepseek41flash/tests/exl3_format_test.cpp b/src/models/deepseek41flash/tests/exl3_format_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_format_test.cpp	1969-12-31 18:00:00.000000000 -0600
++++ b/src/models/deepseek41flash/tests/exl3_format_test.cpp	2026-12-22 21:04:14.672507552 -0600
+@@ -0,0 +1,711 @@
++// CPU-only tests for runtime/exl3_format.h (Session S1 / M0).
++// No GPU or model is required; the real Mia layer-0 expert-0 check runs when
++// the source shard is present (DS41_EXL3_MIA_ROOT or the local default) and
++// otherwise the test exits 77 (ctest SKIP_RETURN_CODE).
++#include "runtime/exl3_format.h"
++
++#include <gufo/ext/json.hpp>
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <random>
++#include <string>
++#include <vector>
++
++namespace {
++
++using namespace ds41::exl3;
++
++int failures = 0;
++
++void Expect(bool condition, const std::string& what) {
++  if (!condition) {
++    std::fprintf(stderr, "FAIL: %s\n", what.c_str());
++    ++failures;
++  }
++}
++
++uint64_t Fnv1a64Bytes(const uint8_t* data, size_t size) {
++  uint64_t h = 1469598103934665603ull;
++  for (size_t i = 0; i < size; ++i) {
++    h ^= data[i];
++    h *= 1099511628211ull;
++  }
++  return h;
++}
++
++uint64_t HashFloats(const std::vector<float>& values) {
++  std::vector<uint8_t> bytes;
++  bytes.reserve(values.size() * 4);
++  for (float value : values) {
++    uint32_t bits = 0;
++    std::memcpy(&bits, &value, sizeof(bits));
++    for (int b = 0; b < 4; ++b) {
++      bytes.push_back(static_cast<uint8_t>((bits >> (8 * b)) & 0xFFu));
++    }
++  }
++  return Fnv1a64Bytes(bytes.data(), bytes.size());
++}
++
++// Independent literal bit-ring state for one 256-symbol tile. Width code k:
++// integer 1..8 or half 15/25/35/45/55/65 (KA=k/10, alternating widths).
++uint32_t RefRingState(const std::vector<uint32_t>& words, int k, int pos) {
++  const int nbits = static_cast<int>(words.size()) * 32;
++  const int widths_k = k;
++  auto width_at = [&](int i) -> int {
++    if (IsHalfK(widths_k)) return widths_k / 10 + (i & 1);
++    return widths_k;
++  };
++  int end = 0;
++  for (int i = 0; i <= pos; ++i) end += width_at(i);
++  uint32_t state = 0;
++  for (int m = 0; m < 16; ++m) {
++    int x = (end - 16 + m) % nbits;
++    if (x < 0) x += nbits;
++    const uint32_t word = words[static_cast<size_t>(x / 32)];
++    state = (state << 1) | ((word >> (31 - (x % 32))) & 1u);
++  }
++  return state;
++}
++
++void TestCodebook() {
++  const auto& table = HostMul1Table();
++  for (uint32_t s = 0; s < 65536; ++s) {
++    Expect(table[s] == DecodeMul1State(s), "codebook table matches formula");
++    const uint16_t bits = F32ToHalfBits(table[s]);
++    Expect(HalfBitsToF32(bits) == table[s], "codebook value is an exact half");
++  }
++  std::vector<uint8_t> bytes(65536 * 2);
++  for (uint32_t s = 0; s < 65536; ++s) {
++    const uint16_t bits = F32ToHalfBits(table[s]);
++    bytes[2 * s] = static_cast<uint8_t>(bits & 0xFFu);
++    bytes[2 * s + 1] = static_cast<uint8_t>(bits >> 8);
++  }
++  const uint64_t digest = Fnv1a64Bytes(bytes.data(), bytes.size());
++  Expect(digest == 0xD2F0598DF9B1F4F1ull,
++         "mul1 exhaustive codebook hash matches Python/Crucible oracle");
++  Expect(F32ToHalfBits(table[0]) == 0xC2E8u, "mul1 state 0 value");
++  Expect(F32ToHalfBits(table[65535]) == 0xB936u, "mul1 state 65535 value");
++
++  Expect(IsMul1Marker(0x83DCD12Du), "0x83DCD12D is mul1");
++  Expect(!IsMul1Marker(0x00DCD12Du), "mul24 marker is rejected");
++  Expect(Mul1MarkerError(0x83DCD12Du).empty(), "valid marker has no error");
++  const std::string error = Mul1MarkerError(0x00DCD12Du);
++  Expect(error.find("mul1") != std::string::npos &&
++             error.find("0x00DCD12D") != std::string::npos,
++         "invalid marker error identifies marker and supported value");
++  bool threw = false;
++  try {
++    RequireMul1Marker(0x00DCD12Du, "tensor");
++  } catch (const std::runtime_error& e) {
++    threw = std::string(e.what()).find("tensor:") == 0;
++  }
++  Expect(threw, "RequireMul1Marker throws fail-closed");
++  bool ok = true;
++  try {
++    RequireMul1Marker(0x83DCD12Du, "tensor");
++  } catch (...) {
++    ok = false;
++  }
++  Expect(ok, "RequireMul1Marker accepts mul1");
++
++  Expect(WidthCodeFromTrellisWords(24) == 15, "width code from 24 words");
++  Expect(WidthCodeFromTrellisWords(40) == 25, "width code from 40 words");
++  Expect(WidthCodeFromTrellisWords(16) == 1, "width code from 16 words");
++  Expect(WidthCodeFromTrellisWords(17) == 0, "invalid trellis word count");
++  Expect(TileDwords(1) == 8 && TileDwords(15) == 12 && TileDwords(2) == 16 &&
++             TileDwords(25) == 20,
++         "TileDwords width codes");
++  Expect(IsSupportedRoutedWidth(15) && IsSupportedRoutedWidth(25) &&
++             !IsSupportedRoutedWidth(3),
++         "routed width set is {1,15,2,25}");
++}
++
++void TestTilePosAndRepack() {
++  std::array<bool, 256> seen{};
++  for (int t = 0; t < 256; ++t) {
++    int row = 0, col = 0;
++    TilePos(t, &row, &col);
++    Expect(row >= 0 && row < 16 && col >= 0 && col < 16, "TilePos in range");
++    const int idx = row * 16 + col;
++    Expect(!seen[idx], "TilePos is bijective");
++    seen[idx] = true;
++  }
++  for (bool s : seen) Expect(s, "TilePos covers all 256 positions");
++  int r0 = 0, c0 = 0;
++  TilePos(0, &r0, &c0);
++  Expect(r0 == 0 && c0 == 0, "TilePos position 0");
++  int r7 = 0, c7 = 0;
++  TilePos(7, &r7, &c7);
++  Expect(r7 == 9 && c7 == 8, "TilePos position 7");
++
++  std::mt19937 rng(7);
++  for (int k : {1, 15, 2, 25}) {
++    const int in_dim = 256, out_dim = 384;
++    const int a_blocks = in_dim / 16, b_blocks = out_dim / 16;
++    const int t_dwords = TileDwords(k);
++    const int words = 2 * t_dwords;
++    std::vector<uint8_t> src(static_cast<size_t>(a_blocks) * b_blocks *
++                             words * 2);
++    for (uint8_t& b : src) b = static_cast<uint8_t>(rng());
++    std::vector<uint32_t> tiles(
++        static_cast<size_t>(a_blocks) * b_blocks * t_dwords);
++    RepackTrellisToCrucible(src.data(), in_dim, out_dim, k, tiles.data());
++    const size_t tile_bytes = static_cast<size_t>(t_dwords) * 4;
++    for (int a = 0; a < a_blocks; ++a) {
++      for (int b = 0; b < b_blocks; ++b) {
++        const uint8_t* src_tile =
++            src.data() + (static_cast<size_t>(a) * b_blocks + b) * tile_bytes;
++        const uint32_t* dst_tile =
++            tiles.data() +
++            (static_cast<size_t>(b) * a_blocks + a) * t_dwords;
++        Expect(std::memcmp(src_tile, dst_tile, tile_bytes) == 0,
++               "repack tile order K=" + std::to_string(k));
++      }
++    }
++    std::vector<uint8_t> back(src.size());
++    RepackCrucibleToTrellis(tiles.data(), in_dim, out_dim, k, back.data());
++    Expect(back == src, "repack round-trip K=" + std::to_string(k));
++    bool invalid_threw = false;
++    try {
++      RepackTrellisToCrucible(src.data(), 100, out_dim, k, tiles.data());
++    } catch (const std::invalid_argument&) {
++      invalid_threw = true;
++    }
++    Expect(invalid_threw, "repack rejects unaligned dims");
++  }
++}
++
++void TestLaneWindows() {
++  std::mt19937 rng(20261222);
++  for (int k : {1, 15, 2, 25}) {
++    const int t_dwords = TileDwords(k);
++    for (int trial = 0; trial < 8; ++trial) {
++      std::vector<uint32_t> words(t_dwords);
++      for (uint32_t& w : words) w = rng();
++      if (trial == 0) std::fill(words.begin(), words.end(), 0xFFFFFFFFu);
++      if (trial == 1) std::fill(words.begin(), words.end(), 0u);
++      std::array<bool, 256> covered{};
++      for (int lane = 0; lane < 32; ++lane) {
++        auto check = [&]<int KC>() {
++          const LaneWindow<KC> win(lane);
++          Expect(win.d0 >= 0 && win.d0 < t_dwords && win.shift >= 1 &&
++                     win.shift <= 32,
++                 "lane window bounds K=" + std::to_string(k));
++          Expect(win.shift + (IsHalfK(KC) ? 7 * (KC / 10) + 20 : 7 * KC + 16) <=
++                     96,
++                 "lane window fits three dwords");
++          uint32_t st[8];
++          LaneStates<KC>(words[win.d0], words[(win.d0 + 1) % t_dwords],
++                         words[(win.d0 + 2) % t_dwords], win.shift, st);
++          for (int j = 0; j < 8; ++j) {
++            const int pos = lane * 8 + j;
++            covered[pos] = true;
++            Expect((st[j] & 0xFFFFu) == RefRingState(words, KC, pos),
++                   "lane state K=" + std::to_string(k) +
++                       " pos=" + std::to_string(pos));
++          }
++        };
++        if (k == 1) check.template operator()<1>();
++        else if (k == 15) check.template operator()<15>();
++        else if (k == 2) check.template operator()<2>();
++        else check.template operator()<25>();
++      }
++      for (int pos = 0; pos < 256; ++pos) {
++        Expect(covered[pos], "all 256 positions covered");
++      }
++    }
++  }
++}
++
++void TestHadamardAndRounding() {
++  float delta[kHadSize] = {};
++  delta[0] = 1.0f;
++  HostWht128(delta);
++  for (int i = 0; i < kHadSize; ++i) {
++    Expect(delta[i] == kHadNorm, "WHT128 delta constant");
++  }
++  std::mt19937 rng(13);
++  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
++  std::vector<float> x(256);
++  for (float& v : x) v = dist(rng);
++  std::vector<float> y = x;
++  HostWht128Blocks(y.data(), 256);
++  std::vector<float> inv = y;
++  HostWht128Blocks(inv.data(), 256);
++  for (size_t i = 0; i < x.size(); ++i) {
++    Expect(std::fabs(inv[i] - x[i]) < 2e-5f, "WHT128 is its own inverse");
++  }
++  // Block isolation.
++  std::vector<float> block(256, 0.0f);
++  block[0] = 1.0f;
++  HostWht128Blocks(block.data(), 256);
++  for (int i = 0; i < 128; ++i) Expect(block[i] == kHadNorm, "block 0");
++  for (int i = 128; i < 256; ++i) Expect(block[i] == 0.0f, "block 1");
++
++  // Activation transform scaling and rounding contract.
++  std::vector<uint16_t> suh(256), svh(256);
++  for (int i = 0; i < 256; ++i) {
++    suh[i] = F32ToHalfBits(dist(rng));
++    svh[i] = F32ToHalfBits(dist(rng));
++  }
++  std::vector<float> xh16(256), xh32(256);
++  HostActivationTransform(x.data(), suh.data(), 256, xh16.data(), true);
++  HostActivationTransform(x.data(), suh.data(), 256, xh32.data(), false);
++  bool differ = false;
++  for (int i = 0; i < 256; ++i) {
++    Expect(RoundF32ToHalf(xh16[i]) == xh16[i],
++           "f16 activation output is half-representable");
++    if (!(RoundF32ToHalf(xh32[i]) == xh32[i])) differ = true;
++  }
++  Expect(differ, "FP32 and f16 activation transforms differ");
++  std::vector<uint16_t> zero_suh(256, 0);
++  HostActivationTransform(x.data(), zero_suh.data(), 256, xh16.data(), true);
++  for (float v : xh16) Expect(v == 0.0f, "zero suh zeroes activation");
++
++  // Output epilogue scaling, bias order and rounding toggles.
++  std::vector<float> partial(256);
++  for (float& v : partial) v = dist(rng) * 4.0f;
++  std::vector<float> out_f32(256), out_bf16(256), out_zero_bias(256),
++      out_bias(256);
++  std::vector<float> zero_bias(256, 0.0f), one_bias(256, 1.0f);
++  HostOutputTransformRow(partial.data(), 1, svh.data(), 256, out_f32.data());
++  HostOutputTransformRow(partial.data(), 1, svh.data(), 256, out_bf16.data(),
++                         nullptr, true);
++  HostOutputTransformRow(partial.data(), 1, svh.data(), 256,
++                         out_zero_bias.data(), zero_bias.data(), false);
++  HostOutputTransformRow(partial.data(), 1, svh.data(), 256, out_bias.data(),
++                         one_bias.data(), false);
++  for (int i = 0; i < 256; ++i) {
++    Expect(out_f32[i] == out_zero_bias[i], "zero bias is bias-free");
++    Expect(std::fabs(out_bias[i] - (out_f32[i] + 1.0f)) < 1e-5f,
++           "bias adds after svh");
++    Expect(out_bf16[i] == RoundBf16(out_f32[i]), "bf16 output toggle");
++  }
++  bool bf16_diff = false;
++  for (int i = 0; i < 256; ++i) {
++    if (out_bf16[i] != out_f32[i]) bf16_diff = true;
++  }
++  Expect(bf16_diff, "bf16 epilogue actually rounds");
++  std::vector<uint16_t> zero_svh(256, 0);
++  HostOutputTransformRow(partial.data(), 1, zero_svh.data(), 256,
++                         out_f32.data());
++  for (float v : out_f32) Expect(v == 0.0f, "zero svh zeroes output");
++
++  // Split-K sum in ascending split order.
++  std::vector<float> splits(3 * 256);
++  for (int s = 0; s < 3; ++s) {
++    for (int i = 0; i < 256; ++i) {
++      splits[s * 256 + i] = (s == 1) ? 0.0f : partial[i] * (s == 0 ? 1.0f : 0.25f);
++    }
++  }
++  std::vector<float> split_out(256);
++  HostOutputTransformRow(splits.data(), 3, svh.data(), 256, split_out.data());
++  std::vector<float> summed(256);
++  for (int i = 0; i < 256; ++i) summed[i] = partial[i] + 0.25f * partial[i];
++  HostOutputTransformRow(summed.data(), 1, svh.data(), 256, out_f32.data());
++  for (int i = 0; i < 256; ++i) {
++    Expect(std::fabs(split_out[i] - out_f32[i]) < 1e-4f,
++           "split-K reduction is additive");
++  }
++
++  // SwiGLU oracle: asym clamp, route weight, BF16 toggle.
++  const float g = 12.0f, u = 2.0f, w = 0.25f;
++  const float s32 = HostSwiGluValue(g, u, w, 10.0f, false);
++  const float sbf = HostSwiGluValue(g, u, w, 10.0f, true);
++  const float expect = w * (10.0f / (1.0f + std::exp(-10.0f))) * 2.0f;
++  Expect(std::fabs(s32 - expect) < 1e-5f, "SwiGLU clamp/route value");
++  Expect(sbf == RoundBf16(s32), "SwiGLU bf16 toggle");
++  const float clamped = HostSwiGluValue(1.0f, -20.0f, 1.0f, 10.0f, false);
++  const float expect_clamped =
++      (1.0f / (1.0f + std::exp(-1.0f))) * (-10.0f);
++  Expect(std::fabs(clamped - expect_clamped) < 1e-5f,
++         "SwiGLU clamps up to -limit");
++
++  // Explicit BF16 rounding bit behavior.
++  Expect(RoundBf16(1.0f) == 1.0f, "bf16 1.0");
++  Expect(F32ToBf16Bits(1.0f + 1.0f / 256.0f) == F32ToBf16Bits(1.0f),
++         "bf16 tie to even stays");
++  Expect(F32ToBf16Bits(1.0f + 3.0f / 256.0f) ==
++             F32ToBf16Bits(1.0f + 4.0f / 256.0f),
++         "bf16 tie odd rounds up");
++  Expect(std::isnan(RoundBf16(std::nanf(""))), "bf16 NaN stays NaN");
++}
++
++void TestSyntheticMatvec() {
++  std::mt19937 rng(41);
++  for (int k : {1, 15, 2, 25}) {
++    const int in_dim = 128, out_dim = 256;
++    const int a_blocks = in_dim / 16, b_blocks = out_dim / 16;
++    const int t_dwords = TileDwords(k);
++    std::vector<uint32_t> tiles(static_cast<size_t>(a_blocks) * b_blocks *
++                                t_dwords);
++    for (uint32_t& w : tiles) w = rng();
++    std::vector<uint16_t> suh(in_dim), svh(out_dim);
++    std::vector<float> x(in_dim);
++    std::uniform_real_distribution<float> scale_dist(-0.5f, 0.5f);
++    std::uniform_real_distribution<float> x_dist(-1.0f, 1.0f);
++    for (uint16_t& s : suh) s = F32ToHalfBits(scale_dist(rng));
++    for (uint16_t& s : svh) s = F32ToHalfBits(scale_dist(rng));
++    for (float& v : x) v = x_dist(rng);
++    std::vector<float> y(out_dim);
++    HostMul1MatVec(tiles.data(), suh.data(), svh.data(), nullptr, x.data(),
++                   in_dim, out_dim, k, y.data());
++    Expect(*std::max_element(y.begin(), y.end()) != 0.0f ||
++               *std::min_element(y.begin(), y.end()) != 0.0f,
++           "synthetic matvec nonzero K=" + std::to_string(k));
++    // Independent ring-based decode then float64 dot, in LED order, for a
++    // tolerance check (not the exact lane accumulation order).
++    std::vector<double> y_ref(out_dim, 0.0);
++    std::vector<float> xh(in_dim);
++    HostActivationTransform(x.data(), suh.data(), in_dim, xh.data(), true);
++    for (int a = 0; a < a_blocks; ++a) {
++      for (int b = 0; b < b_blocks; ++b) {
++        const uint32_t* tile =
++            tiles.data() +
++            (static_cast<size_t>(b) * a_blocks + a) * t_dwords;
++        std::vector<uint32_t> words(t_dwords);
++        std::memcpy(words.data(), tile, t_dwords * 4);
++        for (int pos = 0; pos < 256; ++pos) {
++          const uint32_t state = RefRingState(words, k, pos);
++          int row = 0, col = 0;
++          TilePos(pos, &row, &col);
++          const double wv = DecodeMul1State(state);
++          y_ref[b * 16 + col] +=
++              wv * static_cast<double>(xh[a * 16 + row]);
++        }
++      }
++    }
++    // Apply output transform to the independently accumulated partial in f32.
++    std::vector<float> ref_in(out_dim);
++    for (int i = 0; i < out_dim; ++i) ref_in[i] = static_cast<float>(y_ref[i]);
++    std::vector<float> y_ref_out(out_dim);
++    HostOutputTransformRow(ref_in.data(), 1, svh.data(), out_dim,
++                           y_ref_out.data());
++    double max_abs = 0.0, max_ref = 0.0;
++    for (int i = 0; i < out_dim; ++i) {
++      max_abs = std::max(max_abs,
++                         std::fabs(static_cast<double>(y[i] - y_ref_out[i])));
++      max_ref = std::max(max_ref, std::fabs(static_cast<double>(y[i])));
++    }
++    Expect(max_abs <= 2e-4 * std::max(1.0, max_ref),
++           "synthetic matvec matches independent ring decode K=" +
++               std::to_string(k));
++    std::vector<float> y_bf16(out_dim);
++    HostMul1MatVec(tiles.data(), suh.data(), svh.data(), nullptr, x.data(),
++                   in_dim, out_dim, k, y_bf16.data(), true, true);
++    for (int i = 0; i < out_dim; ++i) {
++      Expect(y_bf16[i] == RoundBf16(y[i]), "matvec bf16 output toggle");
++    }
++    std::vector<float> zero_bias(out_dim, 0.0f), y_bias(out_dim);
++    HostMul1MatVec(tiles.data(), suh.data(), svh.data(), zero_bias.data(),
++                   x.data(), in_dim, out_dim, k, y_bias.data());
++    Expect(y_bias == y, "matvec zero bias is bias-free");
++    bool threw = false;
++    try {
++      HostMul1MatVec(tiles.data(), suh.data(), svh.data(), nullptr, x.data(),
++                     in_dim, out_dim, 9, y.data());
++    } catch (const std::invalid_argument&) {
++      threw = true;
++    }
++    Expect(threw, "matvec rejects unsupported K=9");
++  }
++}
++
++void TestHostDispatchPolicy() {
++  const int H = kDsv41Hidden, I = kDsv41Inter;
++  const uint64_t big = uint64_t{1} << 40;
++  Expect(Exl3DecodeSplits(H, I, 1, big) == 20, "max up split 20");
++  Expect(Exl3DecodeSplits(I, H, 1, big) == 2, "max down split 2");
++  Expect(Exl3DecodeSplits(H, I, 1, 0) == 1, "zero cap split 1");
++  Expect(Exl3DecodeSplits(H, I, 1, 100) == 1, "tiny cap split 1");
++  const uint64_t up20 = Exl3SplitElements(20, 1, I);
++  Expect(up20 == 20ull * I, "up split elements");
++  Expect(Exl3SplitBytes(20, 1, I) == up20 * 4, "up split bytes");
++  Expect(Exl3DecodeSplits(H, I, 1, up20) == 20, "exact cap accepts 20");
++  Expect(Exl3DecodeSplits(H, I, 1, up20 - 1) == 10,
++         "one element under drops to 10");
++  const uint64_t dn2 = Exl3SplitElements(2, 6, H);
++  Expect(Exl3DecodeSplits(I, H, 6, dn2) == 2, "exact cap accepts down 2");
++  Expect(Exl3DecodeSplits(I, H, 6, dn2 - 1) == 1, "under cap down 1");
++
++  Expect(Exl3SplitValid(H, I, 4), "up verify split 4 valid");
++  Expect(Exl3SplitValid(H, I, 5), "up split 5 valid");
++  Expect(!Exl3SplitValid(H, I, 3), "up split 3 invalid");
++  Expect(!Exl3SplitValid(H, I, 16), "up split 16 invalid");
++  Expect(Exl3SplitValid(I, H, 2), "down verify split 2 valid");
++  Expect(!Exl3SplitValid(I, H, 4), "down split 4 invalid");
++  Expect(Exl3SplitValid(I, H, 3), "down split 3 valid");
++  Expect(!Exl3SplitValid(H, I, 0), "split 0 invalid");
++  Expect(!Exl3SplitValid(100, I, 1), "unaligned in_dim invalid");
++  Expect(Dsv41VerifySplits(false) == 4 && Dsv41VerifySplits(true) == 2,
++         "verify fixed 4/2 splits");
++  Expect(kDsv41VerifyMaxRows == 6 && kDsv41MultiRowMaxSlots == 8,
++         "verify cap 6 vs multi-row cap 8");
++
++  const int slots = 6;
++  const uint64_t up4 = Exl3SplitElements(4, slots, I);
++  Expect(Dsv41MoeProjectionSplits(H, I, slots, big, false) == 4,
++         "MoE up chooses 4");
++  Expect(Dsv41MoeProjectionSplits(H, I, slots, up4 - 1, false) == 2,
++         "MoE up drops to 2 one element under 4");
++  Expect(Dsv41MoeProjectionSplits(
++             H, I, slots, Exl3SplitElements(2, slots, I) - 1, false) == 1,
++         "MoE up drops to 1 under 2");
++  const uint64_t dn_cap2 = Exl3SplitElements(2, slots, H);
++  Expect(Dsv41MoeProjectionSplits(I, H, slots, dn_cap2, true) == 2,
++         "MoE down chooses 2");
++  Expect(Dsv41MoeProjectionSplits(I, H, slots, dn_cap2 - 1, true) == 1,
++         "MoE down drops to 1");
++  Expect(Dsv41MoeProjectionSplits(H, I, 0, big, false) == 1,
++         "zero batch slots falls back to 1");
++  Expect(Exl3SplitBytes(20, 1, I) == 20ull * 2304 * 4, "up max scratch bytes");
++  Expect(Exl3SplitBytes(2, 1, H) == 2ull * 5120 * 4, "down max scratch bytes");
++
++  Expect(!Dsv41UseWideMoe(false, true, 8, 384), "row 8 not wide MoE");
++  Expect(Dsv41UseWideMoe(false, true, 9, 384), "row 9 wide MoE");
++  Expect(Dsv41UseWideMoe(false, true, 63, 384), "row 63 wide MoE");
++  Expect(!Dsv41UseWideMoe(false, true, 64, 384), "row 64 leaves wide MoE");
++  Expect(!Dsv41UseWideMoe(true, true, 12, 384), "exact disables wide MoE");
++  Expect(Dsv41RouteTileCapacity(10, 384) == 10, "route capacity short list");
++  Expect(Dsv41RouteTileCapacity(384, 384) == 384, "route capacity one each");
++  Expect(Dsv41RouteHeightFor(true, 384 * 32, 384) == 128, "route height 128");
++  Expect(Dsv41RouteHeightFor(true, 10, 384) == 32, "route height 32");
++
++  const Dsv41Exl3Widths uniform[4] = {{15, 15, 15}, {15, 15, 15},
++                                      {15, 15, 15}, {15, 15, 15}};
++  const Dsv41MoeWidths uw = Dsv41MoeWidths::Detect(uniform, 4);
++  Expect(uw.gate_up == 15 && uw.down == 15 && !uw.Mixed() && uw.Fast() &&
++             uw.Grouped(),
++         "uniform width detection");
++  const Dsv41Exl3Widths mixed[3] = {{15, 25, 15}, {15, 2, 15}, {2, 25, 2}};
++  const Dsv41MoeWidths mw = Dsv41MoeWidths::Detect(mixed, 3);
++  Expect(mw.gate_up == 15 && mw.down == 25 && mw.Mixed() && mw.Fast() &&
++             mw.Grouped(),
++         "mixed width detection");
++  Expect(mw.up_mask == ((uint64_t{1} << 15) | (uint64_t{1} << 2)),
++         "mixed up mask");
++  Expect(mw.down_mask == ((uint64_t{1} << 25) | (uint64_t{1} << 2)),
++         "mixed down mask");
++  std::array<int, 4> visited{};
++  int nvisited = 0;
++  mw.Each(false, [&](int k) {
++    if (nvisited < 4) visited[nvisited++] = k;
++  });
++  Expect(nvisited == 2 &&
++             ((visited[0] == 2 && visited[1] == 15) ||
++              (visited[0] == 15 && visited[1] == 2)),
++         "Each visits mixed up widths");
++  const Dsv41Exl3Widths unsupported[2] = {{15, 15, 15}, {3, 15, 3}};
++  const Dsv41MoeWidths bad = Dsv41MoeWidths::Detect(unsupported, 2);
++  Expect(bad.gate_up == 0 && !bad.Fast(), "unsupported width fails closed");
++  const Dsv41MoeWidths empty = Dsv41MoeWidths::Detect(nullptr, 0);
++  Expect(empty.gate_up == 0 && !empty.Fast(), "empty widths fail closed");
++  Expect(Dsv41MoeWidths::CoalescedExact(15, 6, H, I), "coalesced exact");
++  Expect(!Dsv41MoeWidths::CoalescedExact(3, 6, H, I),
++         "coalesced exact rejects width 3");
++
++  Expect(kDsv41Layers == 40 && kDsv41Experts == 384 && kDsv41Hidden == 5120 &&
++             kDsv41Inter == 2304,
++         "Mia geometry constants");
++  Expect(Dsv41Exl3TilesBytes(15, H, I) == 320u * 144u * 12u * 4u,
++         "descriptor tiles bytes K=1.5");
++  Expect(Dsv41Exl3TilesBytes(25, I, H) == 144u * 320u * 20u * 4u,
++         "descriptor tiles bytes K=2.5");
++  Expect(Dsv41Exl3TilesBytes(3, H, I) != 0, "tiles bytes supports host K=3");
++  Expect(Dsv41Exl3TilesBytes(0, H, I) == 0, "invalid width tiles bytes 0");
++  Expect(Dsv41Exl3InScaleBytes(I) == I * 2u &&
++             Dsv41Exl3OutScaleBytes(H) == H * 2u,
++         "scale byte sizes");
++}
++
++struct SafetensorsTensor {
++  std::string dtype;
++  std::vector<size_t> shape;
++  std::vector<uint8_t> bytes;
++};
++
++bool ReadSafetensorsTensor(const std::string& path, const std::string& name,
++                           SafetensorsTensor* out, std::string* error) {
++  std::ifstream in(path, std::ios::binary);
++  if (!in) {
++    *error = "cannot open " + path;
++    return false;
++  }
++  uint64_t header_len = 0;
++  in.read(reinterpret_cast<char*>(&header_len), sizeof(header_len));
++  if (!in || header_len == 0 || header_len > (64ull << 20)) {
++    *error = "bad safetensors header length";
++    return false;
++  }
++  std::string header_text(static_cast<size_t>(header_len), '\0');
++  in.read(header_text.data(), static_cast<std::streamsize>(header_len));
++  if (!in) {
++    *error = "short safetensors header";
++    return false;
++  }
++  gufo::json::Value header;
++  try {
++    header = gufo::json::parse(header_text);
++  } catch (const std::exception& e) {
++    *error = std::string("safetensors header JSON: ") + e.what();
++    return false;
++  }
++  const gufo::json::Value* info = header.find(name);
++  if (!info) {
++    *error = "missing tensor " + name;
++    return false;
++  }
++  out->dtype = info->member_str("dtype");
++  out->shape.clear();
++  if (const auto* shape = info->find("shape")) {
++    for (const auto& v : shape->items()) out->shape.push_back(v.as_size());
++  }
++  const auto* offsets = info->find("data_offsets");
++  if (!offsets || offsets->items().size() != 2) {
++    *error = "bad data_offsets";
++    return false;
++  }
++  const size_t begin = offsets->items()[0].as_size();
++  const size_t end = offsets->items()[1].as_size();
++  if (end < begin) {
++    *error = "data_offsets reversed";
++    return false;
++  }
++  in.seekg(static_cast<std::streamoff>(8 + header_len + begin));
++  out->bytes.resize(end - begin);
++  in.read(reinterpret_cast<char*>(out->bytes.data()),
++          static_cast<std::streamsize>(out->bytes.size()));
++  if (!in) {
++    *error = "short tensor read";
++    return false;
++  }
++  return true;
++}
++
++// Returns true if the real pack was present; sets skipped when absent.
++bool TestRealMiaLayer0Expert0(bool* skipped) {
++  const char* env = std::getenv("DS41_EXL3_MIA_ROOT");
++  const std::string root =
++      (env && *env) ? env : "/opt/models/deepriver/mia-1214-exl3-155";
++  const std::string shard = root + "/routed-00.safetensors";
++  {
++    std::ifstream probe(shard, std::ios::binary);
++    if (!probe) {
++      std::printf("note: Mia source pack absent at %s; real check skipped\n",
++                  shard.c_str());
++      *skipped = true;
++      return true;
++    }
++  }
++  struct Expected {
++    const char* projection;
++    int in_dim;
++    int out_dim;
++    int width_code;
++    size_t a_blocks;
++    size_t b_blocks;
++    size_t words;
++    uint64_t hash;
++    uint32_t first[4];
++  };
++  const Expected expected[3] = {
++      {"w1", 5120, 2304, 15, 320, 144, 24, 0x5EBD53835EF2B67Full,
++       {0xBFDC830Cu, 0x3EC1E361u, 0x3E25F925u, 0xBF8C840Bu}},
++      {"w2", 2304, 5120, 25, 144, 320, 40, 0xF9637041398EEB1Dull,
++       {0x3F928D62u, 0x3E5513FEu, 0x3F20F73Fu, 0x3EFCB99Du}},
++      {"w3", 5120, 2304, 15, 320, 144, 24, 0x13497446F115F0D3ull,
++       {0xBF9E4579u, 0xBF8DB391u, 0x3FA57F02u, 0xBFE8A804u}},
++  };
++  for (const Expected& exp : expected) {
++    const std::string prefix =
++        std::string("layers.0.ffn.experts.0.") + exp.projection;
++    SafetensorsTensor trellis, suh, svh, marker;
++    std::string error;
++    if (!ReadSafetensorsTensor(shard, prefix + ".trellis", &trellis, &error) ||
++        !ReadSafetensorsTensor(shard, prefix + ".suh", &suh, &error) ||
++        !ReadSafetensorsTensor(shard, prefix + ".svh", &svh, &error) ||
++        !ReadSafetensorsTensor(shard, prefix + ".mul1", &marker, &error)) {
++      Expect(false, std::string("Mia ") + exp.projection + " read: " + error);
++      continue;
++    }
++    Expect(trellis.dtype == "I16" && trellis.shape.size() == 3 &&
++               trellis.shape[0] == exp.a_blocks &&
++               trellis.shape[1] == exp.b_blocks &&
++               trellis.shape[2] == exp.words,
++           std::string("Mia ") + exp.projection + " trellis shape");
++    const int width_code =
++        WidthCodeFromTrellisWords(static_cast<int64_t>(trellis.shape[2]));
++    Expect(width_code == exp.width_code,
++           std::string("Mia ") + exp.projection + " width code");
++    Expect(marker.dtype == "I32" && marker.bytes.size() == 4,
++           std::string("Mia ") + exp.projection + " marker shape");
++    uint32_t marker_bits = 0;
++    std::memcpy(&marker_bits, marker.bytes.data(), 4);
++    Expect(IsMul1Marker(marker_bits),
++           std::string("Mia ") + exp.projection + " mul1 marker");
++    Expect(suh.dtype == "F16" &&
++               suh.bytes.size() == static_cast<size_t>(exp.in_dim) * 2u &&
++               svh.dtype == "F16" &&
++               svh.bytes.size() == static_cast<size_t>(exp.out_dim) * 2u,
++           std::string("Mia ") + exp.projection + " scale shapes");
++    std::vector<uint32_t> tiles(static_cast<size_t>(exp.a_blocks) *
++                                exp.b_blocks * TileDwords(width_code));
++    RepackTrellisToCrucible(trellis.bytes.data(), exp.in_dim, exp.out_dim,
++                            width_code, tiles.data());
++    std::vector<uint16_t> suh16(exp.in_dim), svh16(exp.out_dim);
++    std::memcpy(suh16.data(), suh.bytes.data(), suh.bytes.size());
++    std::memcpy(svh16.data(), svh.bytes.data(), svh.bytes.size());
++    std::vector<float> x(exp.in_dim);
++    for (int i = 0; i < exp.in_dim; ++i) {
++      x[i] = static_cast<float>((i * 37 + 11) % 257 - 128) / 64.0f;
++    }
++    std::vector<float> y(exp.out_dim);
++    HostMul1MatVec(tiles.data(), suh16.data(), svh16.data(), nullptr, x.data(),
++                   exp.in_dim, exp.out_dim, width_code, y.data());
++    const uint64_t hash = HashFloats(y);
++    Expect(hash == exp.hash,
++           std::string("Mia ") + exp.projection + " host matvec hash (got " +
++               std::to_string(hash) + ")");
++    for (int i = 0; i < 4; ++i) {
++      uint32_t bits = 0;
++      std::memcpy(&bits, &y[static_cast<size_t>(i)], 4);
++      Expect(bits == exp.first[i],
++             std::string("Mia ") + exp.projection + " first output bits " +
++                 std::to_string(i));
++    }
++    std::printf("mia %s K=%d: %d outputs, hash %016llx\n", exp.projection,
++                width_code, exp.out_dim,
++                static_cast<unsigned long long>(hash));
++  }
++  return true;
++}
++
++}  // namespace
++
++int main() {
++  TestCodebook();
++  TestTilePosAndRepack();
++  TestLaneWindows();
++  TestHadamardAndRounding();
++  TestSyntheticMatvec();
++  TestHostDispatchPolicy();
++  bool skipped = false;
++  TestRealMiaLayer0Expert0(&skipped);
++  if (failures != 0) {
++    std::fprintf(stderr, "exl3_format_test: %d failure(s)\n", failures);
++    return 1;
++  }
++  if (skipped) {
++    std::printf("exl3_format_test: CPU checks passed; real pack skipped\n");
++    return 77;
++  }
++  std::printf("exl3_format_test: all passed\n");
++  return 0;
++}

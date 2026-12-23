@@ -1,0 +1,141 @@
+# EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
+
+Date: 2026-12-22 (Session 1)
+Status: S1 (M0) complete — host oracle and CPU tests only; no GPU engine
+changes and no change to the default GGUF lane.
+
+## 1. Scope and provenance
+
+The first pass adds EXL3 `mul1` routed-expert support for the Mia 1214 pack
+(40 layers × 384 experts, hidden 5120, intermediate 2304, expert widths
+`K ∈ {1, 1.5, 2, 2.5}` = codes `{1, 15, 2, 25}`). S1 establishes the format
+oracle before any kernel port:
+
+- `tools/exl3_ref.py` — NumPy reference adapted from Crucible
+  `ref/exl3_ref.py` plus DeepRiver host-oracle helpers (activation/output
+  transforms, FP32/BF16 rounding, split-K/dispatch policy).
+- `tests/test_exl3_ref.py` — CPU tests, including the real Mia layer-0
+  expert-0 `w1`/`w2`/`w3` check when the source pack is present.
+- `runtime/exl3_format.h` (patch series) — host/device-safe `mul1` constants,
+  width codes, `LaneWindow`/`LaneStates`, record descriptor structs, routed-MoE
+  host dispatch policy and host reference functions.
+- `tests/exl3_format_test.cpp` (patch series) — CPU test target
+  `deepseek41flash_exl3_format_test`, ctest name
+  `deepseek41flash.exl3_format`.
+
+Source pin: Crucible v0.53.0, annotated tag object
+`2e75d5f5456f7478cf4490b5112f0e341ae3e555`, peeled release commit
+`10260e8024e3aec8eb0b386f51f3f64fc2481694`. Ported definitions come from
+`engine/exl3/kernels/{codebook.h,lane_window.h}`, `engine/exl3/host_exl3.h`,
+`engine/exl3/exl3.h`, `engine/model/flashnext/geometry.h` (`kHadNorm`) and
+`engine/model/deepseekv41/{device_layout.h,expert_stripe.h,moe_widths.h,
+prefill_policy.h}`. Crucible is Apache-2.0; see `THIRD_PARTY_NOTICES.md`.
+The EXL3 format itself follows ExLlamaV3 commit
+`d3739fd393337b1ff4d6c2a342b12f0c87a9592f` as documented by Crucible
+`docs/EXL3_FORMAT.md`.
+
+## 2. Format rules pinned by the oracle
+
+- Stored linear prefix: `.trellis` I16 `[I/16, O/16, 16*K]`, `.suh`/`.svh`
+  F16 `[I]`/`[O]`, `.mul1` I32 scalar marker `0x83DCD12D`. Other codebook
+  markers (including `mul24` `0x00DCD12D`) are fail-closed in the first pass.
+- Tile order: stored `(a,b)` is input-row tile `a`, output-column tile `b`.
+  Sidecar repacking is column-block-major `[B, A, TileDwords(K)]` U32, where
+  `TileDwords(1)=8`, `TileDwords(15)=12`, `TileDwords(2)=16`,
+  `TileDwords(25)=20`.
+- Stream positions are tensor-core fragment order; a state is the 16-bit
+  window ending at its symbol end, wrapping inside the same 256-weight tile.
+  Half-integer widths alternate `floor(K)` and `floor(K)+1` new bits
+  (`0xAAAA` mask).
+- `mul1` codebook: `p = uint32(state * 0x83DCD12D)`, byte sum
+  `b = sum(p bytes)`, `value = fp16_fma(fp16(1024+b), fp16(0x1eee),
+  fp16(0xc931))` (one half rounding). All 65,536 states are checked
+  bit-exact in both Python and C++.
+- Activation transform: `round_h(round_h(x) * suh)`, natural-order 128-point
+  WHT (F32 butterfly), `* 0.088388347648f`, cast to half once. The first
+  DeepRiver pass keeps this EXL3 activation rounding contract and keeps
+  routed intermediates in FP32 (`round_bf16 = 0` equivalent).
+- Output transform: sum split-K partials in increasing split order, WHT128,
+  multiply by `svh` after the transform, optional bias after that. `suh`/`svh`
+  are signed magnitudes, not sign-only vectors.
+- No per-tensor global scale is stored or applied; the builder/sidecar has no
+  `.bias` support, and validation rejects `.bias` in the first pass.
+
+## 3. Host-dispatch and split-K policy
+
+`runtime/exl3_format.h` and `tools/exl3_ref.py` mirror the same rules for
+tests:
+
+- Generic decode GEMV splits: `Exl3DecodeSplits(in, out, rows, cap)` with
+  candidates `{20,16,10,8,5,4,2}`, `out_blocks < 160`, split candidates
+  keeping at least two chunks, and `out_blocks * splits <= 360`. `cap` is
+  float-element capacity, **not** bytes (Crucible `exl3_part_a_cap`
+  convention); `Exl3SplitElements`/`Exl3SplitBytes` give both sizes.
+  For the 1214 expert shapes: gate/up (`5120 -> 2304`) supports up to 20
+  splits (scratch 20 × rows × 2304 floats); down (`2304 -> 5120`) supports up
+  to 2 splits (2 × rows × 5120 floats).
+- Verify kernel split layout: input span must be a multiple of eight 16-row
+  tiles. For the 1214 shapes, gate/up verify uses fixed 4-way splits and
+  down uses 2-way; invalid choices such as up split 3/16 and down split 4 are
+  rejected by `Exl3SplitValid`.
+- Non-verify MoE chunk loops use up candidates `{4,2,1}` and down `{2,1}`
+  with at least two chunks per split and the same float-element cap.
+- Verify bucket cap is 6 (`R_MAX=6`); the multi-row kernel bucket cap is 8.
+  Never pass 7–8 routes to the verify path.
+- `Dsv41MoeWidths::Detect` builds independent per-layer gate/up and down
+  width masks for mixed-K layers (`w1`/`w3` share K in Mia, `w2` may differ).
+- Wide-MoE policy is the Crucible v0.53 9–63-row window
+  (`Dsv41UseWideMoe`, 512 experts / 384-slot capacity); route tile height
+  switches between 32 and 128 rows with `Dsv41RouteHeightFor`.
+- Record descriptor layout: `Dsv41Exl3RecordDesc` is 3 × 16-byte
+  `Dsv41Exl3ProjectionDesc` (`tiles_off`, `in_scale_off`, `out_scale_off`,
+  `width_code`, reserved), 48 bytes total. Offsets are relative to the expert
+  record base; mapping is `p[Gate]=w1`, `p[Up]=w3`, `p[Down]=w2`.
+
+## 4. Parity contract and documented tolerances
+
+Bit-exact (0 ULP, enforced in both CPU tests):
+
+- `mul1` codebook over all 65,536 states (Python scalar oracle ↔
+  `tools/exl3_ref.py` ↔ `runtime/exl3_format.h`, shared FNV hash
+  `0xd2f0598df9b1f4f1`).
+- `LaneWindow`/`LaneStates` state extraction for every lane/window position
+  and K code `{1,15,2,25}` against a literal bit-ring reader, including
+  all-ones/all-zero tiles and wrap-around.
+- Tile permutation bijectivity, tile repack round-trip, and host matrix-vector
+  accumulation between Python and C++ (fixed tile → lane → state order,
+  explicit non-FMA multiply/add).
+- FP32/BF16 rounding helpers (`Dsv41RoundBf16` bit pattern, ties-to-even,
+  NaN quieting) and the FP32/BF16 output-epilogue toggle.
+- Real Mia layer-0 expert-0 `w1`/`w2`/`w3` host matvec hashes and first
+  output bits, cross-checked between Python and C++:
+  - `w1` K=15: `0x5ebd53835ef2b67f`
+  - `w2` K=25: `0xf9637041398eeb1d`
+  - `w3` K=15: `0x13497446f115f0d3`
+
+Device arithmetic is path-dependent (EXL3 dot products use F16/F32
+accumulators with different summation order than the host reference). For
+future GPU parity tests (S4+), use these tolerances, not bit-exact equality:
+
+| Stage | Reference | Documented tolerance |
+| --- | --- | --- |
+| Decoded tile weights / codebook | host oracle | bit-exact (0 ULP, half bit pattern) |
+| Activation input transform (`xh`) | `HostActivationTransform` | exact or ≤ 1 half ULP per element |
+| Output transform / epilogue (`suh`/`svh`, bias-free) | `HostOutputTransformRow` | max abs ≤ `1e-3 * max(1, max\|ref\|)` (FP32 lane); ≤ 1 BF16 ULP when BF16 toggle is on |
+| Decode GEMV / verify GEMV / grouped prefill projection vs host | `HostMul1MatVec` + output transform | relative L2 error ≤ `1e-3`; max abs ≤ `1e-3 * max(1, max\|ref\|)` |
+| Device-vs-device exact GEMV vs WMMA grouped path | same weights/inputs | relative L2 ≤ `5e-4` (FP32 lane) after the same transform rounding |
+| SwiGLU / mixed-route and split-K reductions | `swiglu_oracle` / `output_epilogue` | relative ≤ `1e-5`; BF16 toggle matches BF16 rounding of the FP32 result within 1 BF16 ULP |
+
+These match Crucible's end-to-end `max_abs <= 1e-3` parity gate on real-model
+synthetic tests and leave headroom for gfx1151 WMMA reduction order; tighten
+per-stage once S4/S5 measurements land.
+
+## 5. Follow-ups
+
+- S2 (M1): copy/adapt the sidecar builder, build layer 0 then all 40 layers,
+  add `runtime/exl3_manifest.{h,cpp}` validation (fingerprint pin, section
+  bounds/overlap, fail-closed bias/marker checks).
+- S3 (M2a): variable-record Gufo Store, descriptor table upload and option/load
+  plumbing.
+- S4 (M2b): device helpers, decode kernels, GPU parity test using the
+  tolerances above and this host oracle.

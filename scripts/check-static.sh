@@ -8,6 +8,10 @@ echo "== tools tests"
 python3 tests/test_tools.py
 
 echo
+echo "== EXL3 format oracle tests"
+python3 tests/test_exl3_ref.py
+
+echo
 echo "== loader discovery tests"
 scripts/test-loader.sh
 
