@@ -110,9 +110,12 @@ def test_mul1_codebook_exhaustive():
         lambda: ref.require_mul1_marker(0x00DCD12D),
         "mul24 marker rejected fail-closed",
     )
-    check(ref.width_code_from_trellis_words(24) == 15, "width code 1.5")
-    check(ref.width_code_from_trellis_words(40) == 25, "width code 2.5")
-    check(ref.width_code_from_trellis_words(16) == 1, "width code 1")
+    for code, words in ((1, 16), (2, 32), (3, 48), (4, 64), (5, 80),
+                        (6, 96), (7, 112), (8, 128), (15, 24), (25, 40),
+                        (35, 56), (45, 72), (55, 88), (65, 104)):
+        check(ref.width_code_from_trellis_words(words) == code,
+              f"width code from {words} words")
+        check(ref.is_supported_exl3_k(code), f"width code {code} supported")
     check(ref.width_code_from_trellis_words(17) == 0, "invalid trellis words")
     check(ref.is_supported_routed_width(25), "routed width 2.5 supported")
     check(not ref.is_supported_routed_width(3), "K=3 not an expert width")
@@ -459,6 +462,11 @@ def test_split_k_and_host_dispatch_policy():
         "unsupported width fails closed",
     )
     check(
+        ref.dsv41_moe_widths_detect([(3, 3, 3)] * 4)
+        == {"gate_up": 0, "down": 0, "up_mask": 0, "down_mask": 0},
+        "uniform unsupported width fails closed",
+    )
+    check(
         ref.dsv41_moe_widths_detect([])["gate_up"] == 0,
         "empty expert set fails closed",
     )
@@ -480,7 +488,7 @@ def test_split_k_and_host_dispatch_policy():
 
 def test_synthetic_matvec_all_widths():
     rng = np.random.default_rng(41)
-    for k in (1, 15, 2, 25):
+    for k in (1, 2, 3, 4, 5, 6, 7, 8, 15, 25, 35, 45, 55, 65):
         in_dim, out_dim = 128, 256
         words = 2 * ref.tile_dwords(k)
         trellis = rng.integers(

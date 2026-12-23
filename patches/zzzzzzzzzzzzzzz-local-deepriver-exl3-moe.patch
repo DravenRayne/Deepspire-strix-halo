@@ -1,78 +1,6 @@
-diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/deepseek41flash/runtime/expert_store.cpp
---- a/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-22 22:41:47.000000000 -0600
-+++ b/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-22 23:34:38.928445397 -0600
-@@ -86,6 +86,7 @@
-   bool is_exl3 = false;
-   gufo::platform::PlatformFile exl3_bin = gufo::platform::kInvalidFile;
-   ds41::exl3::Dsv41Exl3RecordDesc* descriptors = nullptr;
-+  std::array<ds41::exl3::Dsv41MoeWidths, DS41_N_LAYER> exl3_widths{};
-   std::string exl3_sidecar_id;
-   std::string exl3_fingerprint;
- };
-@@ -365,6 +366,30 @@
-         static_cast<ds41::exl3::Dsv41Exl3RecordDesc*>(descriptors);
-     owner->exl3_sidecar_id = manifest.sidecar_id;
-     owner->exl3_fingerprint = manifest.checkpoint_fingerprint;
-+    std::array<ds41::exl3::Dsv41Exl3Widths, DS41_MAX_EXPERT> layer_widths{};
-+    for (uint32_t layer = 0; layer < DS41_N_LAYER; ++layer) {
-+      for (uint32_t e = 0; e < owner->n_expert; ++e) {
-+        const auto& desc = manifest.Descriptor(static_cast<int>(layer),
-+                                               static_cast<int>(e));
-+        layer_widths[e].w1 = desc.p[ds41::exl3::kDsv41Exl3Gate].width_code;
-+        layer_widths[e].w2 = desc.p[ds41::exl3::kDsv41Exl3Down].width_code;
-+        layer_widths[e].w3 = desc.p[ds41::exl3::kDsv41Exl3Up].width_code;
-+      }
-+      owner->exl3_widths[layer] = ds41::exl3::Dsv41MoeWidths::Detect(
-+          layer_widths.data(), static_cast<int>(owner->n_expert));
-+      if (owner->exl3_widths[layer].gate_up == 0 ||
-+          owner->exl3_widths[layer].down == 0 ||
-+          !owner->exl3_widths[layer].Fast()) {
-+        fprintf(stderr,
-+                "ds41: EXL3 sidecar layer %u has an unsupported routed width "
-+                "set\n",
-+                layer);
-+        (void)hipFree(descriptors);
-+        (void)hipGetLastError();
-+        gufo::platform::CloseFile(bin);
-+        return nullptr;
-+      }
-+    }
-     fprintf(stderr,
-             "ds41: EXL3 expert sidecar %s: %d layers x %d experts, %.2f GiB "
-             "records, sidecar_id=%s\n",
-@@ -508,6 +533,13 @@
-   return store && store->is_exl3 ? store->descriptors : nullptr;
- }
- 
-+const ds41::exl3::Dsv41MoeWidths* ds41_expert_store_exl3_layer_widths(
-+    const ds41_expert_store* store, uint32_t layer) {
-+  return store && store->is_exl3 && layer < DS41_N_LAYER
-+             ? &store->exl3_widths[layer]
-+             : nullptr;
-+}
-+
- bool ds41_expert_store_attach_tails(ds41_expert_store* store,
-                                     const char* path) {
-   if (!store || !path)
-diff -ruN a/src/models/deepseek41flash/runtime/expert_store.h b/src/models/deepseek41flash/runtime/expert_store.h
---- a/src/models/deepseek41flash/runtime/expert_store.h	2026-12-22 22:41:47.000000000 -0600
-+++ b/src/models/deepseek41flash/runtime/expert_store.h	2026-12-22 23:34:33.292367809 -0600
-@@ -52,6 +52,12 @@
- const ds41::exl3::Dsv41Exl3RecordDesc* ds41_expert_store_exl3_descriptors(
-     const ds41_expert_store* store);
- 
-+/* Per-layer routed width masks of an EXL3 store (independent gate/up and down
-+ * masks for mixed-K layers), or null for a GGUF store or an out-of-range
-+ * layer. The host dispatch loops over the widths present in each mask. */
-+const ds41::exl3::Dsv41MoeWidths* ds41_expert_store_exl3_layer_widths(
-+    const ds41_expert_store* store, uint32_t layer);
-+
- /* Splits every expert read between the model's GGUF and a tails file built by
-  * tools/models/deepseek41flash/pack_expert_tails.py, normally on a second
-  * drive, so both read at once. Call before the cache is filled. The file must
 diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deepseek41flash/runtime/v41_decode.cpp
---- a/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-22 22:41:47.000000000 -0600
-+++ b/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-22 23:42:14.297667665 -0600
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 11:40:35.261340942 -0600
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 11:41:00.402248782 -0600
 @@ -114,6 +114,20 @@
  constexpr uint64_t kEngramRowsPerThread = 4;
  constexpr float kSwigluLimit = DS41_SWIGLU_CLAMP_EXP;
@@ -110,7 +38,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
    float *sg = nullptr, *su = nullptr, *sm = nullptr, *sd = nullptr;
    float *engram_in = nullptr, *engram_kv = nullptr, *logits = nullptr;
    /* Pinned staging for the Engram rows of a batch (capacity rows), per
-@@ -2464,6 +2487,165 @@
+@@ -2464,11 +2487,182 @@
    return true;
  }
  
@@ -123,7 +51,8 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 + * blocking prepare (no overlap callback) and exact per-slot GEMV for multi-row
 + * batches; S6 adds multi-row/verify kernels and overlap. */
 +bool exl3_moe(ds41_decoder* d, uint32_t il, uint32_t n, int used, bool small,
-+              bool side_router, const uint16_t* shared_x16) {
++              bool side_router, const uint16_t* shared_x16,
++              const int32_t* ranked, uint32_t ranks, bool split_wide) {
 +  static const bool round_bf16 = [] {
 +    const char* e = std::getenv("DS41_EXL3_ROUND_BF16");
 +    return e && e[0] == '1';
@@ -143,10 +72,12 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 +      d->exl3_chunk_rows == 0)
 +    return false;
 +  /* The shared expert runs on the null stream while Prepare waits for the
-+   * records; in a split wide pass its gate/up fills sm and split_moe_layer
-+   * runs the down projection per close slice. */
++   * records; only the split wide driver defers its down projection to
++   * split_moe_layer()'s close slices. Ordinary block()/narrow evaluations
++   * always run the complete shared expert. */
 +  const bool split_shared =
-+      d->shared->split && n > d->shared->narrow.capacity;
++      split_wide && d->shared->split && n > d->shared->narrow.capacity;
++  if (split_shared && d->lora) return false;
 +  if (!side_router && d->routes_ready &&
 +      hipEventRecord(d->routes_ready, nullptr) != hipSuccess)
 +    return false;
@@ -156,16 +87,25 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 +  } else if (!shared_moe(d, l, n, shared_x16, false)) {
 +    return false;
 +  }
++  struct Exl3Prediction {
++    ds41_decoder* d;
++    uint32_t il, n;
++  } prediction{d, il, n};
++  const auto exl3_overlap = [](void* context,
++                               const ds41_expert_overlap* info) {
++    Exl3Prediction& w = *static_cast<Exl3Prediction*>(context);
++    predict_next_layer(w.d, w.il, w.n, info ? info->miss_bytes : 0);
++    return true;
++  };
 +  const void* base_table = nullptr;
-+  if (!ds41_expert_store_prepare_exl3(store, il, d->route_ids, n,
-+                                      &base_table, nullptr,
-+                                      d->routes_ready) ||
++  if (!ds41_expert_store_prepare_exl3(
++          store, il, ranked ? ranked : d->route_ids, n, &base_table, nullptr,
++          d->routes_ready, ranks, exl3_overlap, &prediction) ||
 +      !base_table)
 +    return false;
 +  const auto* table = static_cast<const void* const*>(base_table);
 +  const bool use_fast = n == 1;
-+  const bool use_mid6 =
-+      !d->shared->split || n <= d->shared->narrow.capacity;
++  const bool use_mid6 = !split_shared;
 +  const uint32_t chunk_cap = d->exl3_chunk_rows;
 +  for (uint32_t r0 = 0; r0 < n;) {
 +    const uint32_t rc = std::min<uint32_t>(chunk_cap, n - r0);
@@ -276,18 +216,25 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
  /* input_ready, when given, is an event recorded on the null stream after
   * the FFN input and before anything else moe would wait behind; a side
   * router waits on it instead of recording its own. */
-@@ -2595,6 +2777,10 @@
+ bool moe(ds41_decoder* d, uint32_t il, uint32_t n,
+-         hipEvent_t input_ready = nullptr) {
++         hipEvent_t input_ready = nullptr, bool split_wide = false) {
+   const ds41_weights* w = d->engine->weights;
+   const ds41_layer_weights* l = &w->layer[il];
+   const int used = (int)DS41_N_EXPERT_USED;
+@@ -2595,6 +2789,11 @@
    if (f16_gate && ds41_v41_to_half(d->xn, x16, (uint64_t)n * kDim))
      return false;
    const uint16_t* shared_x16 = f16_gate ? x16 : nullptr;
 +  /* EXL3 sidecar: branch before the GGUF three-table prepare/overlap path. */
 +  if (d->engine->expert_store &&
 +      ds41_expert_store_is_exl3(d->engine->expert_store))
-+    return exl3_moe(d, il, n, used, small, side_router, shared_x16);
++    return exl3_moe(d, il, n, used, small, side_router, shared_x16, ranked,
++                    ranks, split_wide);
    /* A TP2 prefill pass sends the shared SwiGLU rows while the routed gate
     * and up run, and the routed rows while the shared down projection runs. */
    const bool overlap = tp && !d->engine->expert_store && n >= kOverlapRows &&
-@@ -3663,8 +3849,26 @@
+@@ -3663,8 +3862,26 @@
        DS41_N_EXPERT_USED * sizeof(int32_t) +
        (routed_plan_ints(1) - routed_plan_ints(0)) * sizeof(int32_t) +
        kDim * sizeof(float);
@@ -316,7 +263,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
    size_t free_bytes = 0, total_bytes = 0;
    bool ok = hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
    const uint64_t budget = free_bytes > kDeviceReserve + fixed
-@@ -3681,6 +3885,25 @@
+@@ -3681,6 +3898,25 @@
                                  engine->prefill_batch / 16 * 16);
    a.score_rows = std::min(rows, a.capacity);
    const uint64_t cap = a.capacity;
@@ -342,134 +289,98 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
    /* An engine at its full default batch can run a long prompt in wider
     * passes (DS41_WIDE_PREFILL_BATCH rows when streamed, kMaxBatch otherwise)
     * once the expert cache has made room (ds41_decoder_map_wide). A buffer
-diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deepseek41flash/tests/exl3_moe_test.cpp
---- a/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-22 22:41:47.000000000 -0600
-+++ b/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-22 23:44:30.068510708 -0600
-@@ -448,6 +448,19 @@
-   }
-   Check(bf_ok, wname + " BF16 epilogue toggle matches rounding/host");
+@@ -4764,7 +5000,7 @@
+   const float eps = DS41_RMS_EPS;
+   static_cast<Activations&>(*d) = sh.views;
+   d->pos = pos0;
+-  if (!moe(d, il, n)) return false;
++  if (!moe(d, il, n, nullptr, true)) return false;
+   const ds41_layer_weights* l = &d->engine->weights->layer[il];
+   const ds41_layer_weights* then = next_layer(d, il, true);
+   const uint32_t S = sh.narrow.capacity;
+@@ -5140,9 +5376,9 @@
  
-+  // FP32 gate/up output transform with dst aliasing partial plane 0 (the
-+  // decode/verify wiring reuses the projection buffers in place).
-+  rc = ds41_v41_exl3_moe_out_transform(
-+      d_part_a, d_part_b, layer.table(), layer.descs(), d_ids, 1, inter,
-+      s_up, 0, 0, d_part_a, d_part_b);
-+  Check(rc == 0, wname + " in-place out_transform launch");
-+  std::vector<float> got_gate_ip;
-+  std::vector<float> got_up_ip;
-+  (void)Download(d_part_a, static_cast<size_t>(inter), &got_gate_ip);
-+  (void)Download(d_part_b, static_cast<size_t>(inter), &got_up_ip);
-+  Check(got_gate_ip == got_gate && got_up_ip == got_up,
-+        wname + " in-place out_transform matches");
-+
-   // --- down path -----------------------------------------------------------
-   std::vector<float> xd(static_cast<size_t>(inter));
-   for (auto& v : xd) v = normal(rng);
-@@ -1414,6 +1427,97 @@
-   return true;
+ /* Evaluates n tokens; the decoder layers run the positions from keep_from
+  * on (bounded replay; 0 runs every row), whose windows start there. */
+-int eval_rows(ds41_decoder* d, const int* tokens, uint32_t n,
+-              uint32_t keep_from, float* logits, uint32_t logit_rows,
+-              ds41_decoder_layer_fn layer_fn, void* ctx) {
++int eval_rows_inner(ds41_decoder* d, const int* tokens, uint32_t n,
++                    uint32_t keep_from, float* logits, uint32_t logit_rows,
++                    ds41_decoder_layer_fn layer_fn, void* ctx) {
+   if (!d)
+     return 1;
+   d->lora_nonfinite = false;
+@@ -5162,7 +5398,8 @@
+       return 1;
+   if (d->shared->split && n > d->shared->narrow.capacity && !layer_fn &&
+       !d->spec_n && !d->engine->exact_prefill && wide_split_enabled() &&
+-      !d->lora && !d->tracing && n <= d->shared->views.capacity)
++      !d->lora && !d->tracing && n <= d->shared->views.capacity &&
++      kept <= d->shared->narrow.capacity)
+     return eval_rows_split(d, tokens, n, keep_from, logits, logit_rows);
+   const auto lora_use = lora_submission(d);
+   const ds41_weights* w = d->engine->weights;
+@@ -5447,6 +5684,62 @@
+     d->images.assign(images, images + (images ? n_images : 0));
  }
  
-+// Optional early microbench (DS41_EXL3_BENCH=1): decode fast-R1 GEMV time and
-+// effective tile bandwidth per width for the 1214 expert shapes, six distinct
-+// expert slots per launch (one decode token's routes).
-+bool RunMicrobench(std::mt19937& rng) {
-+  const int hidden = 5120, inter = 2304, slots = 6;
-+  const std::vector<int32_t> ids = {0, 1, 2, 3, 4, 5};
-+  int32_t* d_ids = nullptr;
-+  if (!Upload(ids, &d_ids)) return false;
-+  const uint64_t up_cap = Exl3SplitElements(20, slots, inter);
-+  const int s_up = Exl3DecodeSplits(hidden, inter, slots, up_cap);
-+  const int s_dn = Exl3DecodeSplits(inter, hidden, slots, up_cap);
-+  const size_t part_floats = static_cast<size_t>(up_cap);
-+  float* d_part_a = nullptr;
-+  float* d_part_b = nullptr;
-+  uint16_t* d_xh_a = nullptr;
-+  uint16_t* d_xh_b = nullptr;
-+  if (hipMalloc(&d_part_a, part_floats * 4) != hipSuccess ||
-+      hipMalloc(&d_part_b, part_floats * 4) != hipSuccess ||
-+      hipMalloc(&d_xh_a, static_cast<size_t>(slots) * hidden * 2) !=
-+          hipSuccess ||
-+      hipMalloc(&d_xh_b, static_cast<size_t>(slots) * hidden * 2) !=
-+          hipSuccess) {
-+    std::fprintf(stderr, "exl3_moe_test: microbench alloc failed\n");
-+    return false;
-+  }
-+  std::vector<uint16_t> xh(static_cast<size_t>(slots) * hidden);
-+  for (auto& v : xh) v = RandomScaleHalf(rng);
-+  (void)hipMemcpy(d_xh_a, xh.data(), xh.size() * 2, hipMemcpyHostToDevice);
-+  (void)hipMemcpy(d_xh_b, xh.data(), xh.size() * 2, hipMemcpyHostToDevice);
-+  hipEvent_t ev0 = nullptr, ev1 = nullptr;
-+  (void)hipEventCreate(&ev0);
-+  (void)hipEventCreate(&ev1);
-+  for (int width : {1, 15, 2, 25}) {
-+    std::vector<SynthExpert> ex(slots);
-+    std::vector<std::vector<uint8_t>> records(slots);
-+    std::vector<Dsv41Exl3RecordDesc> descs(slots);
-+    for (int e = 0; e < slots; ++e) {
-+      ex[e] = MakeSynthExpert(hidden, inter, width, width, width, rng);
-+      records[e] = ex[e].record;
-+      descs[e] = ex[e].desc;
++/* Split-layout wide rows are only valid in eval_rows_split() (group-wide
++ * streams plus narrow close slices). Evaluations it cannot represent (LoRA,
++ * layer callbacks, tracing, spec, exact prefill, or decoder rows wider than
++ * the narrow set) are rebatched into narrow chunks here instead of letting
++ * ordinary block() overflow narrow scratch or defer the shared down. */
++int eval_rows(ds41_decoder* d, const int* tokens, uint32_t n,
++              uint32_t keep_from, float* logits, uint32_t logit_rows,
++              ds41_decoder_layer_fn layer_fn, void* ctx) {
++  if (!d) return 1;
++  sync_views(d);
++  const SharedActivations& sh = *d->shared;
++  if (!sh.split || n <= sh.narrow.capacity ||
++      n > ds41_decoder_batch_capacity(d) || !tokens || n == 0)
++    return eval_rows_inner(d, tokens, n, keep_from, logits, logit_rows,
++                           layer_fn, ctx);
++  const uint32_t pos0 = d->pos;
++  const uint32_t skip =
++      std::clamp(keep_from, pos0, pos0 + n) - pos0;
++  const uint32_t kept = n - skip;
++  if (logit_rows > kept || (logit_rows > kLogitRows && !logits))
++    return 1;
++  const bool split_ok =
++      !layer_fn && !d->spec_n && !d->engine->exact_prefill &&
++      wide_split_enabled() && !d->lora && !d->tracing &&
++      kept <= sh.narrow.capacity;
++  if (split_ok)
++    return eval_rows_inner(d, tokens, n, keep_from, logits, logit_rows,
++                           layer_fn, ctx);
++  const uint32_t S = sh.narrow.capacity;
++  const uint32_t out_start = pos0 + n - logit_rows;
++  for (uint32_t off = 0; off < n;) {
++    const uint32_t m = std::min<uint32_t>(S, n - off);
++    const uint32_t slice_pos = d->pos;
++    const uint32_t slice_kept_start =
++        std::max(slice_pos, pos0 + skip);
++    const uint32_t slice_end = slice_pos + m;
++    float* slice_logits = nullptr;
++    uint32_t slice_logit_rows = 0;
++    if (logit_rows && slice_end > out_start) {
++      const uint32_t begin = std::max(slice_kept_start, out_start);
++      if (slice_end > begin) {
++        slice_logit_rows = slice_end - begin;
++        if (logits)
++          slice_logits = logits +
++                         static_cast<size_t>(begin - out_start) * DS41_N_VOCAB;
++      }
 +    }
-+    DeviceLayer layer;
-+    if (!layer.Init(records, descs)) {
-+      Check(false, "microbench device layer");
-+      break;
-+    }
-+    const uint64_t tile_bytes = static_cast<uint64_t>(hidden / 16) *
-+                                static_cast<uint64_t>(inter / 16) *
-+                                static_cast<uint64_t>(TileDwords(width)) * 4;
-+    const int reps = 100;
-+    auto measure = [&](bool down) {
-+      const int S = down ? s_dn : s_up;
-+      const int in = down ? inter : hidden;
-+      const int out = down ? hidden : inter;
-+      for (int r = 0; r < 5; ++r)
-+        (void)ds41_v41_exl3_moe_fast_gemv_r1(
-+            width, 0, layer.table(), layer.descs(), d_ids, slots, d_xh_a,
-+            down ? nullptr : d_xh_b, in, out, S, down ? 1 : 0, d_part_a,
-+            down ? nullptr : d_part_b);
-+      (void)hipEventRecord(ev0);
-+      for (int r = 0; r < reps; ++r)
-+        (void)ds41_v41_exl3_moe_fast_gemv_r1(
-+            width, 0, layer.table(), layer.descs(), d_ids, slots, d_xh_a,
-+            down ? nullptr : d_xh_b, in, out, S, down ? 1 : 0, d_part_a,
-+            down ? nullptr : d_part_b);
-+      (void)hipEventRecord(ev1);
-+      (void)hipEventSynchronize(ev1);
-+      float ms = 0.0f;
-+      (void)hipEventElapsedTime(&ms, ev0, ev1);
-+      const double us = ms * 1000.0 / reps;
-+      const double bytes =
-+          static_cast<double>(slots) * tile_bytes * (down ? 1.0 : 2.0);
-+      std::printf(
-+          "exl3_moe_bench width=%d %s: %.1f us / 6 slots (%.1f us/expert), "
-+          "%.1f GB/s tiles\n",
-+          width, down ? "down" : "gate+up", us, us / slots,
-+          bytes / (us * 1e-6) / 1e9);
-+    };
-+    measure(false);
-+    measure(true);
-+    layer.Release();
++    const int rc = eval_rows_inner(d, tokens + off, m, keep_from,
++                                   slice_logits, slice_logit_rows,
++                                   layer_fn, ctx);
++    if (rc != 0) return rc;
++    off += m;
 +  }
-+  (void)hipEventDestroy(ev0);
-+  (void)hipEventDestroy(ev1);
-+  for (void* q : {static_cast<void*>(d_ids), static_cast<void*>(d_part_a),
-+                  static_cast<void*>(d_part_b), static_cast<void*>(d_xh_a),
-+                  static_cast<void*>(d_xh_b)})
-+    if (q) (void)hipFree(q);
-+  return true;
++  return 0;
 +}
 +
- }  // namespace
- 
- int main() {
-@@ -1430,6 +1534,9 @@
-   }
-   RunSyntheticMixedBatch(hidden, inter, rng);
-   RunRealMiaLayer0();
-+  if (const char* bench = std::getenv("DS41_EXL3_BENCH");
-+      bench && bench[0] == '1')
-+    RunMicrobench(rng);
-   if (failures != 0) {
-     std::fprintf(stderr, "exl3_moe_test: %d failure(s)\n", failures);
-     return 1;
+ int ds41_decoder_eval(ds41_decoder* d, const int* tokens, uint32_t n,
+                       float* logits, uint32_t logit_rows,
+                       ds41_decoder_layer_fn layer_fn, void* ctx) {

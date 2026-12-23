@@ -10,7 +10,9 @@ Run: python3 tests/test_exl3_sidecar.py
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -26,6 +28,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 
 import build_dsv41_expert_sidecar as builder  # noqa: E402
 import exl3_ref as ref  # noqa: E402
+import memory_budget  # noqa: E402
 import verify_exl3_sidecar as verifier  # noqa: E402
 
 MUL1 = 0x83DCD12D
@@ -163,6 +166,7 @@ def test_builder_and_verifier_roundtrip():
         _write_ckpt(ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
         builder.build(ckpt, out, layers=1, experts=2, hidden=HIDDEN, inter=INTER)
         manifest_text = (out / "manifest.tsv").read_text()
+        manifest_bytes = (out / "manifest.tsv").read_bytes()
         lines = manifest_text.splitlines()
         meta = {}
         for line in lines:
@@ -174,9 +178,12 @@ def test_builder_and_verifier_roundtrip():
         check(meta["format"] == "crucible-dsv41-expert-sidecar", "manifest format")
         check(meta["version"] == "3", "manifest v3")
         check(meta["layers"] == "1" and meta["experts"] == "2", "manifest geometry")
-        sidecar_id = hashlib.sha256(manifest_text.encode()).hexdigest()
+        sidecar_id = hashlib.sha256(manifest_bytes).hexdigest()
         manifest_json = json.loads((out / "manifest.json").read_text())
         check(manifest_json["sidecar_id"] == sidecar_id, "manifest.json sidecar_id")
+        check(manifest_bytes == manifest_text.encode("utf-8"),
+              "manifest.tsv is written as exact LF bytes")
+        check(b"\r\n" not in manifest_bytes, "manifest.tsv has no CRLF bytes")
         check(manifest_json["records"] == 2, "manifest.json record count")
         check(
             manifest_json["bin_bytes"] == (out / "experts.bin").stat().st_size,
@@ -354,6 +361,345 @@ def test_verifier_detects_corruption():
         )
 
 
+
+def _build_small(ckpt: Path, out: Path, **kwargs) -> None:
+    builder.build(ckpt, out, layers=kwargs.get("layers", 1),
+                  experts=kwargs.get("experts", 1),
+                  hidden=kwargs.get("hidden", HIDDEN),
+                  inter=kwargs.get("inter", INTER))
+
+
+def test_builder_rejects_unsupported_width_and_bad_geometry():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ckpt = tmp_path / "ckpt"
+        out = tmp_path / "sidecar"
+        _write_ckpt(ckpt, ks=((3, 3, 3),))
+        check_raises(
+            lambda: _build_small(ckpt, out),
+            ValueError,
+            "w1.trellis",
+            "builder rejects unsupported routed width with tensor name",
+        )
+        check(not (out / "experts.bin").exists(),
+              "unsupported width leaves no output")
+        ckpt2 = tmp_path / "ckpt2"
+        out2 = tmp_path / "sidecar2"
+        _write_ckpt(ckpt2)
+        check_raises(
+            lambda: _build_small(ckpt2, out2, hidden=HIDDEN + 1),
+            ValueError,
+            "multiples of 128",
+            "builder rejects unaligned hidden geometry",
+        )
+        check_raises(
+            lambda: _build_small(ckpt2, out2, inter=INTER - 1),
+            ValueError,
+            "multiples of 128",
+            "builder rejects unaligned inter geometry",
+        )
+        check(not out2.exists() or not (out2 / "experts.bin").exists(),
+              "bad geometry leaves no live output")
+
+
+def test_verifier_rejects_bad_geometry_and_manifest_only_overlap():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ckpt = tmp_path / "ckpt"
+        out = tmp_path / "sidecar"
+        _write_ckpt(ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        _build_small(ckpt, out, experts=2)
+        raw = (out / "manifest.tsv").read_bytes().replace(
+            b"# hidden=128", b"# hidden=129")
+        check_raises(
+            lambda: verifier.parse_manifest_tsv(raw),
+            verifier.VerifyError,
+            "multiples of 128",
+            "verifier rejects non-128-aligned geometry",
+        )
+        # Corrupt record offsets so records overlap across layers/experts,
+        # keep manifest.json consistent with the TSV and test manifest-only.
+        lines = (out / "manifest.tsv").read_text().splitlines()
+        rows = [i for i, line in enumerate(lines)
+                if line and not line.startswith("#") and not line.startswith("layer\t")]
+        fields = lines[rows[1]].split("\t")
+        fields[2] = fields[2]  # keep row shape
+        first = lines[rows[0]].split("\t")
+        fields[2] = first[2]  # duplicate span start
+        lines[rows[1]] = "\t".join(fields)
+        tsv = ("\n".join(lines) + "\n").encode("utf-8")
+        new_id = hashlib.sha256(tsv).hexdigest()
+        doc = json.loads((out / "manifest.json").read_text())
+        doc["sidecar_id"] = new_id
+        entry = next(e for e in doc["experts"]
+                     if (e["layer"], e["expert"]) ==
+                     (int(fields[0]), int(fields[1])))
+        entry["offset"] = int(fields[2])
+        (out / "manifest.tsv").write_bytes(tsv)
+        (out / "manifest.json").write_text(json.dumps(doc))
+        check_raises(
+            lambda: verifier.verify_sidecar(out, manifest_only=True, workers=1),
+            verifier.VerifyError,
+            "overlapping records",
+            "manifest-only verification rejects overlapping records",
+        )
+
+
+def test_verifier_rejects_manifest_symlinks_and_strict_json():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ckpt = tmp_path / "ckpt"
+        out = tmp_path / "sidecar"
+        _write_ckpt(ckpt)
+        _build_small(ckpt, out)
+
+        # symlink experts.bin -> must be rejected without following it
+        real_bin = tmp_path / "real-experts.bin"
+        out_bin = out / "experts.bin"
+        out_bin.rename(real_bin)
+        out_bin.symlink_to(real_bin)
+        check_raises(
+            lambda: verifier.verify_sidecar(out, manifest_only=True, workers=1),
+            verifier.VerifyError,
+            "experts.bin",
+            "verifier rejects symlinked experts.bin",
+        )
+        out_bin.unlink()
+        real_bin.rename(out_bin)
+
+        # symlink manifest.tsv
+        real_tsv = tmp_path / "real-manifest.tsv"
+        out_tsv = out / "manifest.tsv"
+        out_tsv.rename(real_tsv)
+        out_tsv.symlink_to(real_tsv)
+        check_raises(
+            lambda: verifier.verify_sidecar(out, manifest_only=True, workers=1),
+            verifier.VerifyError,
+            "manifest.tsv",
+            "verifier rejects symlinked manifest.tsv",
+        )
+        out_tsv.unlink()
+        real_tsv.rename(out_tsv)
+
+        # missing sidecar_id
+        doc = json.loads((out / "manifest.json").read_text())
+        original_doc = dict(doc)
+        doc.pop("sidecar_id")
+        (out / "manifest.json").write_text(json.dumps(doc))
+        check_raises(
+            lambda: verifier.verify_sidecar(out, manifest_only=True, workers=1),
+            verifier.VerifyError,
+            "sidecar_id",
+            "verifier requires manifest.json sidecar_id",
+        )
+        # bool/float integer coercion must fail strict JSON validation
+        for field, value in (("version", True), ("records", 1.0),
+                             ("bin_bytes", float(original_doc["bin_bytes"]))):
+            doc = dict(original_doc)
+            doc[field] = value
+            (out / "manifest.json").write_text(json.dumps(doc))
+            check_raises(
+                lambda: verifier.verify_sidecar(out, manifest_only=True, workers=1),
+                verifier.VerifyError,
+                field,
+                f"verifier rejects non-integer manifest.json {field}",
+            )
+        (out / "manifest.json").write_text(json.dumps(original_doc))
+
+
+def test_builder_atomic_publication_fault_injection():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        old_ckpt = tmp_path / "old-ckpt"
+        new_ckpt = tmp_path / "new-ckpt"
+        _write_ckpt(old_ckpt, experts=1, ks=((15, 25, 15),))
+        _write_ckpt(new_ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        original_replace = builder.os.replace
+        for fail_at in range(1, 9):
+            out = tmp_path / f"sidecar-{fail_at}"
+            _build_small(old_ckpt, out)
+            old_id = json.loads((out / "manifest.json").read_text())["sidecar_id"]
+            calls = {"n": 0}
+            def flaky_replace(src, dst):
+                calls["n"] += 1
+                if calls["n"] == fail_at:
+                    raise OSError(f"injected replace failure {fail_at}")
+                return original_replace(src, dst)
+            builder.os.replace = flaky_replace
+            failed = False
+            try:
+                _build_small(new_ckpt, out, experts=2)
+            except OSError:
+                failed = True
+            finally:
+                builder.os.replace = original_replace
+            # Either the complete old or the complete new generation loads.
+            info = verifier.verify_sidecar(out, manifest_only=True, workers=1)
+            if failed:
+                check(info["sidecar_id"] == old_id,
+                      f"fault at replace {fail_at} rolls back to old sidecar")
+            else:
+                check(info["records"] == 2,
+                      f"fault at replace {fail_at} leaves complete new sidecar")
+            check(not list(out.glob(".*.tmp")),
+                  f"fault at replace {fail_at} leaves no temp/backup files")
+
+
+def test_verifier_source_io_errors_fail_closed():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ckpt = tmp_path / "ckpt"
+        out = tmp_path / "sidecar"
+        _write_ckpt(ckpt)
+        _build_small(ckpt, out)
+        verifier.verify_sidecar(out, root=ckpt, manifest_only=True, workers=1)
+        (ckpt / "config.json").unlink()
+        check_raises(
+            lambda: builder.checkpoint_fingerprint(ckpt),
+            ValueError,
+            "missing source file",
+            "fingerprint propagates missing config",
+        )
+        check_raises(
+            lambda: verifier.verify_sidecar(out, root=ckpt,
+                                            manifest_only=True, workers=1),
+            verifier.VerifyError,
+            "source checkpoint",
+            "root verification fails on missing source file",
+        )
+        # Missing shards must also fail rather than fingerprint an empty list.
+        empty = tmp_path / "empty"
+        empty.mkdir()
+        (_write_ckpt(tmp_path / "other"))
+        (empty / "config.json").write_text("{}")
+        (empty / "quantization_config.json").write_text("{}")
+        (empty / "model.safetensors.index.json").write_text("{}")
+        check_raises(
+            lambda: builder.checkpoint_fingerprint(empty),
+            ValueError,
+            "no safetensors shards",
+            "fingerprint rejects missing source shards",
+        )
+
+
+def _write_tiny_gguf(path: Path, routed_dims=(64, 64, 1)):
+    def put_u32(buf, v):
+        buf.extend(struct.pack("<I", v))
+
+    def put_u64(buf, v):
+        buf.extend(struct.pack("<Q", v))
+
+    def put_str(buf, text):
+        b = text.encode()
+        put_u64(buf, len(b))
+        buf.extend(b)
+
+    tensors = [
+        ("token_embd.weight", [32, 32], 0),
+        ("output.weight", [32, 32], 0),
+        ("blk.0.ffn_gate_exps.weight", list(routed_dims), 0),
+        ("blk.0.ffn_up_exps.weight", list(routed_dims), 0),
+        ("blk.0.ffn_down_exps.weight", list(routed_dims), 0),
+    ]
+    out = bytearray()
+    put_u32(out, 0x46554747)
+    put_u32(out, 3)
+    put_u64(out, len(tensors))
+    put_u64(out, 0)  # kv
+    offset = 0
+    for name, dims, ttype in tensors:
+        put_str(out, name)
+        put_u32(out, len(dims))
+        for d in dims:
+            put_u64(out, d)
+        put_u32(out, ttype)
+        put_u64(out, offset)
+        offset += 32
+    out.extend(b"\0" * ((-len(out)) % 32))
+    out.extend(b"\0" * offset)
+    path.write_bytes(bytes(out))
+
+
+def test_memory_budget_uses_sidecar_manifest_and_exl3_scratch():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ckpt = tmp_path / "ckpt"
+        out = tmp_path / "sidecar"
+        _write_ckpt(ckpt, ks=((15, 25, 15),))
+        _build_small(ckpt, out)
+        info = verifier.verify_sidecar(out, manifest_only=True, workers=1)
+        acct = memory_budget.exl3_sidecar_accounting(str(out))
+        check(acct["record_bytes"] == info["record_bytes"],
+              "sidecar accounting exposes record bytes")
+        root = tmp_path / "model"
+        root.mkdir()
+        _write_tiny_gguf(root / "m-00001-of-00001.gguf")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = memory_budget.main([
+                "--model-root", str(root),
+                "--exl3-expert-sidecar", str(out),
+                "--context", "1024", "--sessions", "1",
+                "--prefill-batch", "2048", "--cache-ram-bytes", "0",
+                "--available-bytes", str(200 * memory_budget.GIB), "--json"])
+        check(rc in (None, 0), "memory budget accepts valid EXL3 sidecar")
+        doc = json.loads(buf.getvalue())
+        check(doc["model"]["expert_lane"] == "exl3-sidecar",
+              "memory budget reports EXL3 expert lane")
+        check(abs(doc["model"]["routed_experts_gib"]
+                  - info["record_bytes"] / memory_budget.GIB) < 1e-9,
+              "memory budget uses sidecar record bytes for expert share")
+        check(doc["model"]["gguf_routed_experts_gib"]
+              != doc["model"]["routed_experts_gib"],
+              "sidecar and GGUF routed sizes are distinct")
+        check(abs(doc["budget"]["exl3_scratch_gib"]
+                  - memory_budget.exl3_scratch_bytes(2048) / memory_budget.GIB)
+              < 1e-9, "memory budget accounts C++ EXL3 scratch formula")
+        check(abs(doc["budget"]["exl3_headroom_gib"] - 1.0) < 1e-9,
+              "memory budget mirrors EXL3 runtime headroom")
+        check(abs(doc["budget"]["exl3_wide_margin_gib"] - 0.5) < 1e-9,
+              "memory budget mirrors EXL3 wide prefill margin")
+        old_env = os.environ.get("DS41_EXL3_CHUNK_ROWS")
+        os.environ["DS41_EXL3_CHUNK_ROWS"] = "16"
+        try:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = memory_budget.main([
+                    "--model-root", str(root),
+                    "--exl3-expert-sidecar", str(out),
+                    "--context", "1024", "--sessions", "1",
+                    "--prefill-batch", "2048", "--cache-ram-bytes", "0",
+                    "--available-bytes", str(200 * memory_budget.GIB), "--json"])
+            doc = json.loads(buf.getvalue())
+            check(abs(doc["budget"]["exl3_scratch_gib"]
+                      - memory_budget.exl3_scratch_bytes(16) / memory_budget.GIB)
+                  < 1e-9,
+                  "CHUNK_ROWS env changes planned EXL3 scratch")
+        finally:
+            if old_env is None:
+                os.environ.pop("DS41_EXL3_CHUNK_ROWS", None)
+            else:
+                os.environ["DS41_EXL3_CHUNK_ROWS"] = old_env
+        # Missing/malformed sidecar fails closed in the planner.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = memory_budget.main([
+                "--model-root", str(root), "--exl3-expert-sidecar",
+                str(tmp_path / "missing"), "--context", "1024",
+                "--cache-ram-bytes", "0", "--available-bytes",
+                str(200 * memory_budget.GIB), "--json"])
+        check(rc != 0 and "invalid EXL3 sidecar" in err.getvalue(),
+              "memory budget fails closed on missing sidecar")
+        (out / "manifest.json").unlink()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = memory_budget.main([
+                "--model-root", str(root), "--exl3-expert-sidecar", str(out),
+                "--context", "1024", "--cache-ram-bytes", "0",
+                "--available-bytes", str(200 * memory_budget.GIB), "--json"])
+        check(rc != 0 and "invalid EXL3 sidecar" in err.getvalue(),
+              "memory budget fails closed on malformed sidecar")
+
 MIA_EXPECTED = {
     "w1": (15, 5120, 2304, 0x5EBD53835EF2B67F),
     "w2": (25, 2304, 5120, 0xF9637041398EEB1D),
@@ -455,6 +801,12 @@ def main() -> int:
         test_source_weight_change_changes_fingerprint,
         test_ignores_predictable_temp_symlinks,
         test_verifier_detects_corruption,
+        test_builder_rejects_unsupported_width_and_bad_geometry,
+        test_verifier_rejects_bad_geometry_and_manifest_only_overlap,
+        test_verifier_rejects_manifest_symlinks_and_strict_json,
+        test_builder_atomic_publication_fault_injection,
+        test_verifier_source_io_errors_fail_closed,
+        test_memory_budget_uses_sidecar_manifest_and_exl3_scratch,
         test_real_mia_layer0_record_parity,
     ]
     for test in tests:

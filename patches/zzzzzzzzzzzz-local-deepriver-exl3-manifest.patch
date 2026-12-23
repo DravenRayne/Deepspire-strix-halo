@@ -1,6 +1,6 @@
 diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41flash/extension.cmake
---- a/src/models/deepseek41flash/extension.cmake	2026-12-22 21:40:00.810260674 -0600
-+++ b/src/models/deepseek41flash/extension.cmake	2026-12-22 21:37:13.526031619 -0600
+--- a/src/models/deepseek41flash/extension.cmake	2026-12-23 11:40:35.308860221 -0600
++++ b/src/models/deepseek41flash/extension.cmake	2026-12-23 11:40:35.353989568 -0600
 @@ -7,6 +7,7 @@
      chat_template.cpp
      extension.cpp
@@ -19,22 +19,23 @@ diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41fl
  # The GPU tests and probes need HIP, and the ones whose fixtures use POSIX file
  # calls need Linux: extension.json declares both, so these calls build nothing
 diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41flash/extension.json
---- a/src/models/deepseek41flash/extension.json	2026-12-22 21:40:00.810303174 -0600
-+++ b/src/models/deepseek41flash/extension.json	2026-12-22 21:37:13.526031619 -0600
-@@ -299,6 +299,12 @@
+--- a/src/models/deepseek41flash/extension.json	2026-12-23 11:40:35.308900447 -0600
++++ b/src/models/deepseek41flash/extension.json	2026-12-23 11:41:00.414547886 -0600
+@@ -299,6 +299,13 @@
        ],
        "role": "test"
      },
 +    "deepseek41flash_exl3_manifest_test": {
 +      "requires": [
-+        "testing"
++        "testing",
++        "linux"
 +      ],
 +      "role": "test"
 +    },
      "deepseek41flash_vision_prompt_test": {
        "requires": [
          "testing",
-@@ -508,6 +514,12 @@
+@@ -508,6 +515,12 @@
        "ctest": "deepseek41flash\\.exl3_format",
        "check_pr": true,
        "windows_build": true
@@ -43,14 +44,14 @@ diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41fla
 +      "target": "deepseek41flash_exl3_manifest_test",
 +      "ctest": "deepseek41flash\\.exl3_manifest",
 +      "check_pr": true,
-+      "windows_build": true
++      "windows_build": false
      }
    ],
    "test_labels": [
 diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.cpp b/src/models/deepseek41flash/runtime/exl3_manifest.cpp
 --- a/src/models/deepseek41flash/runtime/exl3_manifest.cpp	1969-12-31 18:00:00.000000000 -0600
-+++ b/src/models/deepseek41flash/runtime/exl3_manifest.cpp	2026-12-22 21:36:06.220167214 -0600
-@@ -0,0 +1,419 @@
++++ b/src/models/deepseek41flash/runtime/exl3_manifest.cpp	2026-12-23 11:41:00.387668157 -0600
+@@ -0,0 +1,468 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//
 +// DeepRiver EXL3 sidecar manifest v3 parser/validator.
@@ -63,20 +64,18 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.cpp b/src/models/de
 +
 +#include <gufo/ext/sha256.hpp>
 +
++#include <gufo/ext/platform/fs.hpp>
++
 +#include <algorithm>
 +#include <array>
-+#include <cerrno>
 +#include <charconv>
 +#include <cstdint>
 +#include <cstring>
-+#include <fcntl.h>
 +#include <limits>
 +#include <sstream>
 +#include <stdexcept>
 +#include <string>
 +#include <system_error>
-+#include <sys/stat.h>
-+#include <unistd.h>
 +#include <utility>
 +#include <vector>
 +
@@ -119,31 +118,37 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.cpp b/src/models/de
 +  return value;
 +}
 +
-+std::string ReadManifestBytes(const std::string& path) {
-+  const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-+  if (fd < 0) {
-+    throw Error("cannot open " + path + ": " +
-+                std::system_category().message(errno));
++std::string ReadManifestBytes(const gufo::platform::Directory& dir,
++                              const std::string& path) {
++  std::error_code ec;
++  gufo::platform::PlatformFile file =
++      gufo::platform::OpenAt(dir, "manifest.tsv", gufo::platform::FileMode::kRead,
++                             ec);
++  if (!gufo::platform::FileValid(file)) {
++    throw Error("cannot open " + path + ": " + ec.message());
 +  }
-+  struct FdGuard {
-+    int fd;
-+    ~FdGuard() {
-+      if (fd >= 0) ::close(fd);
++  struct FileGuard {
++    gufo::platform::PlatformFile file;
++    ~FileGuard() {
++      if (gufo::platform::FileValid(file))
++        gufo::platform::CloseFile(file);
 +    }
-+  } guard{fd};
-+  struct stat sb {};
-+  if (::fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size <= 0 ||
-+      static_cast<uint64_t>(sb.st_size) > kExl3ManifestMaxBytes) {
++  } guard{file};
++  gufo::platform::FileInfo info{};
++  if (!gufo::platform::Stat(file, &info, ec) || !info.regular ||
++      info.size == 0 || info.size > kExl3ManifestMaxBytes) {
 +    throw Error("invalid manifest size or type " + path);
 +  }
-+  std::string content(static_cast<size_t>(sb.st_size), '\0');
++  std::string content(static_cast<size_t>(info.size), '\0');
 +  size_t done = 0;
 +  while (done < content.size()) {
-+    const ssize_t got =
-+        ::pread(fd, content.data() + done, content.size() - done, static_cast<off_t>(done));
-+    if (got < 0 && errno == EINTR) continue;
-+    if (got <= 0) throw Error("cannot read " + path);
-+    done += static_cast<size_t>(got);
++    const size_t got = gufo::platform::ReadAt(
++        file, done, content.data() + done, content.size() - done, ec);
++    if (got == 0) {
++      if (ec == std::errc::interrupted) continue;
++      throw Error("cannot read " + path);
++    }
++    done += got;
 +  }
 +  return content;
 +}
@@ -325,8 +330,14 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.cpp b/src/models/de
 +
 +  std::string base = options.sidecar_dir;
 +  while (base.size() > 1 && base.back() == '/') base.pop_back();
++  std::error_code ec;
++  gufo::platform::Directory dir;
++  if (!dir.Open(base, ec)) {
++    throw Error("cannot open sidecar directory " + base + ": " +
++                ec.message());
++  }
 +  const std::string manifest_path = base + "/manifest.tsv";
-+  const std::string content = ReadManifestBytes(manifest_path);
++  const std::string content = ReadManifestBytes(dir, manifest_path);
 +  const std::string computed_sidecar_id = gufo::crypto::Sha256Hex(
 +      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()),
 +                               content.size()));
@@ -446,18 +457,28 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.cpp b/src/models/de
 +    }
 +  }
 +  const std::string bin_path = base + "/experts.bin";
-+  const int bin_fd = ::open(bin_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-+  if (bin_fd < 0) {
-+    throw Error("cannot open " + bin_path + ": " +
-+                std::system_category().message(errno));
++  gufo::platform::PlatformFile bin_fd =
++      gufo::platform::OpenAt(dir, "experts.bin", gufo::platform::FileMode::kRead,
++                             ec);
++  if (!gufo::platform::FileValid(bin_fd)) {
++    throw Error("cannot open " + bin_path + ": " + ec.message());
 +  }
-+  struct stat bin_sb {};
-+  const int stat_rc = ::fstat(bin_fd, &bin_sb);
-+  ::close(bin_fd);
-+  if (stat_rc != 0 || !S_ISREG(bin_sb.st_mode) || bin_sb.st_size <= 0) {
++  struct BinGuard {
++    gufo::platform::PlatformFile file;
++    ~BinGuard() {
++      if (gufo::platform::FileValid(file))
++        gufo::platform::CloseFile(file);
++    }
++  } bin_guard{bin_fd};
++  gufo::platform::FileInfo bin_info{};
++  if (!gufo::platform::Stat(bin_fd, &bin_info, ec) || !bin_info.regular ||
++      bin_info.size == 0) {
 +    throw Error("invalid sidecar file " + bin_path);
 +  }
-+  out.bin_bytes = static_cast<uint64_t>(bin_sb.st_size);
++  out.bin_device = bin_info.device;
++  out.bin_inode = bin_info.inode;
++  out.bin_changed_ns = bin_info.changed_ns;
++  out.bin_bytes = bin_info.size;
 +  for (const auto& r : out.records) {
 +    if (r.offset > out.bin_bytes || r.length > out.bin_bytes - r.offset) {
 +      throw Error("manifest record lies outside experts.bin");
@@ -469,11 +490,40 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.cpp b/src/models/de
 +  return out;
 +}
 +
-+}  // namespace ds41::exl3
++gufo::platform::PlatformFile OpenValidatedExl3Bin(
++    const Exl3Manifest& manifest, const std::string& sidecar_dir,
++    std::string* error) {
++  const auto fail = [&](const std::string& what) {
++    if (error) *error = what;
++    return gufo::platform::kInvalidFile;
++  };
++  std::string base = sidecar_dir;
++  while (base.size() > 1 && base.back() == '/') base.pop_back();
++  std::error_code ec;
++  gufo::platform::Directory dir;
++  if (!dir.Open(base, ec))
++    return fail("cannot open sidecar directory " + base + ": " + ec.message());
++  gufo::platform::PlatformFile file =
++      gufo::platform::OpenAt(dir, "experts.bin", gufo::platform::FileMode::kRead,
++                             ec);
++  if (!gufo::platform::FileValid(file))
++    return fail("cannot open " + base + "/experts.bin: " + ec.message());
++  gufo::platform::FileInfo info{};
++  if (!gufo::platform::Stat(file, &info, ec) || !info.regular ||
++      info.size != manifest.bin_bytes || info.device != manifest.bin_device ||
++      info.inode != manifest.bin_inode ||
++      info.changed_ns != manifest.bin_changed_ns) {
++    gufo::platform::CloseFile(file);
++    return fail("EXL3 experts.bin changed after validation");
++  }
++  return file;
++}
++
++ }  // namespace ds41::exl3
 diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.h b/src/models/deepseek41flash/runtime/exl3_manifest.h
 --- a/src/models/deepseek41flash/runtime/exl3_manifest.h	1969-12-31 18:00:00.000000000 -0600
-+++ b/src/models/deepseek41flash/runtime/exl3_manifest.h	2026-12-22 21:36:06.219167201 -0600
-@@ -0,0 +1,104 @@
++++ b/src/models/deepseek41flash/runtime/exl3_manifest.h	2026-12-23 11:41:00.385976081 -0600
+@@ -0,0 +1,119 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//
 +// DeepRiver EXL3 sidecar manifest v3 parser/validator.
@@ -493,6 +543,8 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.h b/src/models/deep
 +#pragma once
 +
 +#include "runtime/exl3_format.h"
++
++#include <gufo/ext/platform/mapped_file.hpp>
 +
 +#include <array>
 +#include <cstdint>
@@ -556,6 +608,11 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.h b/src/models/deep
 +  std::string checkpoint_fingerprint;
 +  std::string sidecar_id;  // SHA-256 of manifest.tsv
 +  uint64_t bin_bytes = 0;
++  // File identity of the validated experts.bin (device/inode/change time);
++  // OpenValidatedExl3Bin checks it again after reopening the path.
++  uint64_t bin_device = 0;
++  uint64_t bin_inode = 0;
++  int64_t bin_changed_ns = 0;
 +  uint64_t max_record_bytes = 0;
 +  std::vector<Exl3ManifestRecord> records;   // [layer * experts + expert]
 +  std::vector<Dsv41Exl3RecordDesc> descriptors;  // same order, device table
@@ -573,6 +630,14 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.h b/src/models/deep
 +// violation; fail-closed.
 +Exl3Manifest LoadExl3Manifest(const Exl3ManifestOptions& options);
 +
++// Reopen <sidecar_dir>/experts.bin without following symlinks and verify that
++// it is the same regular file validated by LoadExl3Manifest (device, inode,
++// size and change time). Returns kInvalidFile and sets *error on mismatch.
++// The caller owns the returned handle.
++gufo::platform::PlatformFile OpenValidatedExl3Bin(
++    const Exl3Manifest& manifest, const std::string& sidecar_dir,
++    std::string* error);
++
 +// Map manifest order (w1, w2, w3) to the kernel descriptor order
 +// (Gate=w1, Up=w3, Down=w2). Throws on out-of-range descriptor fields.
 +Dsv41Exl3RecordDesc BuildExl3RecordDesc(const Exl3ManifestRecord& record);
@@ -580,8 +645,8 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.h b/src/models/deep
 +}  // namespace ds41::exl3
 diff -ruN a/src/models/deepseek41flash/tests/exl3_manifest_test.cpp b/src/models/deepseek41flash/tests/exl3_manifest_test.cpp
 --- a/src/models/deepseek41flash/tests/exl3_manifest_test.cpp	1969-12-31 18:00:00.000000000 -0600
-+++ b/src/models/deepseek41flash/tests/exl3_manifest_test.cpp	2026-12-22 21:41:58.718727142 -0600
-@@ -0,0 +1,611 @@
++++ b/src/models/deepseek41flash/tests/exl3_manifest_test.cpp	2026-12-23 11:41:00.389099381 -0600
+@@ -0,0 +1,636 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//
 +// CPU-only tests for runtime/exl3_manifest.cpp (Session S2 / M1).
@@ -880,6 +945,31 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_manifest_test.cpp b/src/models
 +  Expect(manifest.Record(1, 1).offset + manifest.Record(1, 1).length ==
 +             sidecar.bin_bytes,
 +         "last synthetic record ends at bin_bytes");
++
++  // The reopened experts.bin must be the same file that was validated; a
++  // rename + same-size replacement between validation and open is rejected.
++  {
++    std::string error;
++    gufo::platform::PlatformFile original =
++        OpenValidatedExl3Bin(manifest, dir, &error);
++    Expect(gufo::platform::FileValid(original),
++           "validated experts.bin reopens with matching identity");
++    if (gufo::platform::FileValid(original))
++      gufo::platform::CloseFile(original);
++    const std::string backup = dir + "/experts.bin.old";
++    Expect(::rename((dir + "/experts.bin").c_str(), backup.c_str()) == 0,
++           "rename validated experts.bin");
++    WriteBin(dir + "/experts.bin", sidecar.bin_bytes);
++    gufo::platform::PlatformFile replaced =
++        OpenValidatedExl3Bin(manifest, dir, &error);
++    Expect(!gufo::platform::FileValid(replaced),
++           "same-size replacement after validation is rejected");
++    Expect(error.find("changed after validation") != std::string::npos,
++           "identity mismatch has a clear error");
++    ::unlink((dir + "/experts.bin").c_str());
++    Expect(::rename(backup.c_str(), (dir + "/experts.bin").c_str()) == 0,
++           "restore validated experts.bin");
++  }
 +
 +  // Missing manifest / bin and invalid pins.
 +  Exl3ManifestOptions missing = options;

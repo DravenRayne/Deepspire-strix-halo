@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import sys
 import time
@@ -66,6 +67,46 @@ class VerifyError(RuntimeError):
     pass
 
 
+def open_regular_nofollow(path: Path, label: str):
+    """Open a regular file without following a final-component symlink."""
+    flags = (os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0))
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise VerifyError(f"cannot open {label} {path}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+    except OSError as exc:
+        os.close(fd)
+        raise VerifyError(f"cannot stat {label} {path}: {exc}") from exc
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise VerifyError(f"{label} is not a regular file: {path}")
+    return fd, st.st_size
+
+
+def read_regular_nofollow(path: Path, label: str, max_bytes: int | None = None) -> bytes:
+    fd, size = open_regular_nofollow(path, label)
+    try:
+        if max_bytes is not None and size > max_bytes:
+            raise VerifyError(f"{label} is too large: {path} ({size} bytes)")
+        chunks = []
+        remaining = size
+        while remaining:
+            data = os.read(fd, min(1 << 20, remaining))
+            if not data:
+                raise VerifyError(f"short read of {label} {path}")
+            chunks.append(data)
+            remaining -= len(data)
+        return b"".join(chunks)
+    except OSError as exc:
+        raise VerifyError(f"cannot read {label} {path}: {exc}") from exc
+    finally:
+        os.close(fd)
+
+
 def parse_uint(text: str, what: str) -> int:
     if not UINT_RE.match(text):
         raise VerifyError(f"invalid {what}: {text!r}")
@@ -88,6 +129,12 @@ def width_code_from_trellis_words(words_u16: int) -> int:
         return 25
     if words_u16 == 56:
         return 35
+    if words_u16 == 72:
+        return 45
+    if words_u16 == 88:
+        return 55
+    if words_u16 == 104:
+        return 65
     if 16 <= words_u16 <= 128 and words_u16 % 16 == 0:
         return words_u16 // 16
     return -1
@@ -173,6 +220,10 @@ def parse_manifest_tsv(data: bytes, expected: dict | None = None):
             inter = parse_int(meta["inter"], "manifest inter")
             if layers <= 0 or experts <= 0 or hidden <= 0 or inter <= 0:
                 raise VerifyError("manifest.tsv: non-positive geometry")
+            if hidden % 128 or inter % 128:
+                raise VerifyError(
+                    "manifest.tsv: hidden and inter must be multiples of 128"
+                )
             if len(meta) != 7:
                 raise VerifyError("manifest.tsv: unexpected metadata key set")
             fingerprint = meta["checkpoint_fingerprint"]
@@ -325,36 +376,55 @@ def check_manifest_json(
 ) -> str:
     """Validate manifest.json against manifest.tsv; returns computed sidecar_id."""
     computed_id = hashlib.sha256(manifest_bytes).hexdigest()
-    if not path.is_file():
-        raise VerifyError(f"missing manifest.json: {path}")
     try:
-        doc = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        raw = read_regular_nofollow(path, "manifest.json", max_bytes=512 << 20)
+        doc = json.loads(raw.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        if isinstance(exc, VerifyError):
+            raise
         raise VerifyError(f"invalid manifest.json: {exc}") from exc
     if not isinstance(doc, dict):
         raise VerifyError("manifest.json is not an object")
-    expect_top = {
+
+    def exact_int(value, what: str) -> int:
+        if type(value) is not int:
+            raise VerifyError(f"manifest.json: {what} must be an integer")
+        return value
+
+    expect_str = {
         "format": FORMAT,
-        "version": VERSION,
         "bin": "experts.bin",
+        "checkpoint_fingerprint": meta["checkpoint_fingerprint"],
+    }
+    for key, want in expect_str.items():
+        value = doc.get(key)
+        if type(value) is not str or value != want:
+            raise VerifyError(
+                f"manifest.json: {key}={value!r}, expected {want!r}"
+            )
+    expect_int = {
+        "version": VERSION,
         "alignment": SECTION_ALIGN,
         "record_alignment": RECORD_ALIGN,
         "layers": int(meta["layers"]),
         "experts_per_layer": int(meta["experts"]),
         "hidden_size": int(meta["hidden"]),
         "moe_intermediate_size": int(meta["inter"]),
-        "checkpoint_fingerprint": meta["checkpoint_fingerprint"],
         "records": len(records),
         "bin_bytes": bin_size,
     }
-    for key, want in expect_top.items():
-        if doc.get(key) != want:
+    for key, want in expect_int.items():
+        value = doc.get(key)
+        if type(value) is not int or value != want:
             raise VerifyError(
-                f"manifest.json: {key}={doc.get(key)!r}, expected {want!r}"
+                f"manifest.json: {key}={value!r}, expected {want!r}"
             )
-    if "sidecar_id" in doc and doc["sidecar_id"] != computed_id:
+    sidecar_id = doc.get("sidecar_id")
+    if type(sidecar_id) is not str or not HEX64.match(sidecar_id):
+        raise VerifyError("manifest.json: missing or invalid sidecar_id")
+    if sidecar_id != computed_id:
         raise VerifyError(
-            f"manifest.json: sidecar_id={doc.get('sidecar_id')!r}, "
+            f"manifest.json: sidecar_id={sidecar_id!r}, "
             f"expected SHA-256(manifest.tsv)={computed_id!r}"
         )
     experts = doc.get("experts")
@@ -364,106 +434,116 @@ def check_manifest_json(
     for entry in experts:
         if not isinstance(entry, dict):
             raise VerifyError("manifest.json: non-object expert entry")
-        try:
-            key = (int(entry["layer"]), int(entry["expert"]))
-        except (KeyError, TypeError, ValueError) as exc:
-            raise VerifyError(f"manifest.json: bad expert key: {exc}") from exc
+        layer_raw = entry.get("layer")
+        expert_raw = entry.get("expert")
+        if type(layer_raw) is not int or type(expert_raw) is not int:
+            raise VerifyError("manifest.json: bad expert key")
+        key = (layer_raw, expert_raw)
         if key in seen:
             raise VerifyError(f"manifest.json: duplicate expert {key}")
         seen.add(key)
         row = records.get(key)
         if row is None:
             raise VerifyError(f"manifest.json: unknown expert {key}")
-        if entry.get("offset") != row["offset"] or entry.get("length") != row["length"]:
+        if (type(entry.get("offset")) is not int
+                or type(entry.get("length")) is not int
+                or entry.get("offset") != row["offset"]
+                or entry.get("length") != row["length"]):
             raise VerifyError(f"manifest.json: span mismatch for {key}")
-        if entry.get("sha256") != row["sha256"]:
+        if (type(entry.get("sha256")) is not str
+                or entry.get("sha256") != row["sha256"]):
             raise VerifyError(f"manifest.json: sha256 mismatch for {key}")
         for p in ("w1", "w2", "w3"):
             jp = entry.get(p)
             if not isinstance(jp, dict):
                 raise VerifyError(f"manifest.json: missing {p} for {key}")
-            rp = {
-                "k": jp.get("k"),
-                "in_dim": jp.get("in_dim"),
-                "out_dim": jp.get("out_dim"),
-                "tiles_off": jp.get("tiles_off"),
-                "tiles_bytes": jp.get("tiles_bytes"),
-                "in_off": jp.get("in_scale_off"),
-                "in_bytes": jp.get("in_scale_bytes"),
-                "out_off": jp.get("out_scale_off"),
-                "out_bytes": jp.get("out_scale_bytes"),
+            expected = {
+                "k": row[f"{p}_k"],
+                "in_dim": row[f"{p}_in_dim"],
+                "out_dim": row[f"{p}_out_dim"],
+                "tiles_off": row[f"{p}_tiles_off"],
+                "tiles_bytes": row[f"{p}_tiles_bytes"],
+                "in_scale_off": row[f"{p}_in_off"],
+                "in_scale_bytes": row[f"{p}_in_bytes"],
+                "out_scale_off": row[f"{p}_out_off"],
+                "out_scale_bytes": row[f"{p}_out_bytes"],
             }
-            if rp != {k: row[f"{p}_{k}"] for k in rp}:
-                raise VerifyError(
-                    f"manifest.json: {p} mismatch for expert {key}"
-                )
+            for field, want in expected.items():
+                got = jp.get(field)
+                if type(got) is not int or got != want:
+                    raise VerifyError(
+                        f"manifest.json: {p}.{field} mismatch for expert {key}"
+                    )
     return computed_id
 
 
-def hash_records(bin_path: Path, records: dict, workers: int) -> None:
-    ordered = sorted(records.values(), key=lambda r: r["offset"])
+def validate_record_spans(records: dict, bin_size: int) -> None:
+    """Common global span check: no overlap, no span outside the bin file."""
+    ordered = sorted(records.values(), key=lambda r: (r["offset"], r["layer"], r["expert"]))
     previous_end = 0
-    spans = []
     for row in ordered:
         if row["offset"] < previous_end:
             raise VerifyError(
                 f"overlapping records at layer {row['layer']} expert {row['expert']}"
             )
         end = row["offset"] + row["length"]
+        if end > bin_size:
+            raise VerifyError(
+                f"record outside experts.bin at layer {row['layer']} "
+                f"expert {row['expert']}"
+            )
         previous_end = end
+
+
+def hash_records(fd: int, records: dict, workers: int) -> None:
+    spans = []
+    for row in sorted(records.values(), key=lambda r: r["offset"]):
         spans.append((row["offset"], row["length"], row["sha256"], row["layer"], row["expert"]))
-    file_size = bin_path.stat().st_size
-    if spans and spans[-1][0] + spans[-1][1] > file_size:
-        raise VerifyError("manifest record lies outside experts.bin")
 
-    fd = os.open(bin_path, os.O_RDONLY)
-    try:
-        def verify_one(item):
-            offset, length, want, layer, expert = item
-            h = hashlib.sha256()
-            pos = 0
-            chunk = 4 << 20
-            while pos < length:
-                want_len = min(chunk, length - pos)
-                data = os.pread(fd, want_len, offset + pos)
-                if len(data) != want_len:
-                    raise VerifyError(
-                        f"short read for layer {layer} expert {expert}"
-                    )
-                h.update(data)
-                pos += want_len
-            got = h.hexdigest()
-            if got != want:
+    def verify_one(item):
+        offset, length, want, layer, expert = item
+        h = hashlib.sha256()
+        pos = 0
+        chunk = 4 << 20
+        while pos < length:
+            want_len = min(chunk, length - pos)
+            data = os.pread(fd, want_len, offset + pos)
+            if len(data) != want_len:
                 raise VerifyError(
-                    f"record digest mismatch at layer {layer} expert {expert}: "
-                    f"got {got}, want {want}"
+                    f"short read for layer {layer} expert {expert}"
                 )
+            h.update(data)
+            pos += want_len
+        got = h.hexdigest()
+        if got != want:
+            raise VerifyError(
+                f"record digest mismatch at layer {layer} expert {expert}: "
+                f"got {got}, want {want}"
+            )
 
-        if workers <= 1:
-            for item in spans:
-                verify_one(item)
-        else:
-            with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-                # Keep a bounded window of queued jobs.
-                futures = set()
-                it = iter(spans)
-                for _ in range(workers * 2):
+    if workers <= 1:
+        for item in spans:
+            verify_one(item)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            # Keep a bounded window of queued jobs.
+            futures = set()
+            it = iter(spans)
+            for _ in range(workers * 2):
+                try:
+                    futures.add(pool.submit(verify_one, next(it)))
+                except StopIteration:
+                    break
+            while futures:
+                done, futures = concurrent.futures.wait(
+                    futures, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for fut in done:
+                    fut.result()
                     try:
                         futures.add(pool.submit(verify_one, next(it)))
                     except StopIteration:
-                        break
-                while futures:
-                    done, futures = concurrent.futures.wait(
-                        futures, return_when=concurrent.futures.FIRST_COMPLETED
-                    )
-                    for fut in done:
-                        fut.result()
-                        try:
-                            futures.add(pool.submit(verify_one, next(it)))
-                        except StopIteration:
-                            pass
-    finally:
-        os.close(fd)
+                        pass
 
 
 def verify_sidecar(
@@ -478,10 +558,8 @@ def verify_sidecar(
     manifest_path = sidecar / "manifest.tsv"
     json_path = sidecar / "manifest.json"
     bin_path = sidecar / "experts.bin"
-    try:
-        manifest_bytes = manifest_path.read_bytes()
-    except OSError as exc:
-        raise VerifyError(f"cannot read {manifest_path}: {exc}") from exc
+    manifest_bytes = read_regular_nofollow(manifest_path, "manifest.tsv",
+                                            max_bytes=64 << 20)
     expected = {}
     if expected_sidecar_id:
         expected["sidecar_id"] = expected_sidecar_id
@@ -494,43 +572,49 @@ def verify_sidecar(
             f"manifest.tsv sidecar_id {computed_sidecar_id} != pinned "
             f"{expected_sidecar_id}"
         )
-    if not bin_path.is_file():
-        raise VerifyError(f"missing {bin_path}")
-    bin_size = bin_path.stat().st_size
-    computed = check_manifest_json(json_path, manifest_bytes, meta, records, bin_size)
-    if computed != computed_sidecar_id:
-        raise VerifyError("manifest.tsv SHA-256 mismatch")
-    for row in records.values():
-        if row["offset"] + row["length"] > bin_size:
-            raise VerifyError(
-                f"record outside experts.bin at layer {row['layer']} "
-                f"expert {row['expert']}"
+    bin_fd, bin_size = open_regular_nofollow(bin_path, "experts.bin")
+    try:
+        computed = check_manifest_json(json_path, manifest_bytes, meta, records,
+                                       bin_size)
+        if computed != computed_sidecar_id:
+            raise VerifyError("manifest.tsv SHA-256 mismatch")
+        validate_record_spans(records, bin_size)
+        if root is not None:
+            root = root.resolve()
+            try:
+                actual_fp = builder.checkpoint_fingerprint(root)
+            except Exception as exc:  # noqa: BLE001
+                raise VerifyError(f"source checkpoint verification failed: {exc}") from exc
+            if actual_fp != meta["checkpoint_fingerprint"]:
+                raise VerifyError(
+                    "source checkpoint fingerprint mismatch: "
+                    f"got {actual_fp}, manifest has {meta['checkpoint_fingerprint']}"
+                )
+            try:
+                index = json.loads(
+                    (root / "model.safetensors.index.json").read_text()
+                )
+                builder.reject_expert_bias(index["weight_map"].keys())
+            except Exception as exc:  # noqa: BLE001
+                raise VerifyError(f"source bias scan failed: {exc}") from exc
+        if not manifest_only:
+            t0 = time.time()
+            hash_records(bin_fd, records, workers)
+            dt = time.time() - t0
+            print(
+                f"verified {len(records)} records, {bin_size} bytes in {dt:.1f}s "
+                f"({bin_size / 2**30 / max(dt, 1e-9):.2f} GiB/s)",
+                file=sys.stderr,
             )
-    if root is not None:
-        root = root.resolve()
-        actual_fp = builder.checkpoint_fingerprint(root)
-        if actual_fp != meta["checkpoint_fingerprint"]:
-            raise VerifyError(
-                "source checkpoint fingerprint mismatch: "
-                f"got {actual_fp}, manifest has {meta['checkpoint_fingerprint']}"
-            )
-        builder.reject_expert_bias(
-            json.loads((root / "model.safetensors.index.json").read_text())[
-                "weight_map"
-            ].keys()
-        )
-    if not manifest_only:
-        t0 = time.time()
-        hash_records(bin_path, records, workers)
-        dt = time.time() - t0
-        print(
-            f"verified {len(records)} records, {bin_size} bytes in {dt:.1f}s "
-            f"({bin_size / 2**30 / max(dt, 1e-9):.2f} GiB/s)",
-            file=sys.stderr,
-        )
+    finally:
+        os.close(bin_fd)
     sizes = sorted({r["length"] for r in records.values()})
+    total_record_bytes = sum(r["length"] for r in records.values())
     return {
         "records": len(records),
+        "record_bytes": total_record_bytes,
+        "layers": int(meta["layers"]),
+        "experts_per_layer": int(meta["experts"]),
         "bin_bytes": bin_size,
         "sidecar_id": computed_sidecar_id,
         "fingerprint": meta["checkpoint_fingerprint"],

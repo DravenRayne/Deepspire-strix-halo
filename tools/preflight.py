@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import shlex
 import shutil
 import socket
 import subprocess
@@ -165,15 +166,50 @@ def check_files(manifest: dict, root: str, hash_mode: str,
     return problems, notes
 
 
-def run_json(script: str, args: list[str]) -> tuple[int, dict | None, str]:
+def run_json(script: str, args: list[str],
+             env: dict[str, str] | None = None) -> tuple[int, dict | None, str]:
     proc = subprocess.run([sys.executable, os.path.join(HERE, script), *args, "--json"],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, env=env)
     if not proc.stdout.strip():
         return proc.returncode, None, proc.stderr.strip()
     try:
         return proc.returncode, json.loads(proc.stdout), proc.stderr.strip()
     except json.JSONDecodeError:
         return proc.returncode, None, proc.stdout[:2000]
+
+
+
+def extra_arg_value(extra: str, option: str) -> str | None:
+    """Last value of `option` in shell-like EXTRA_ARGS text, or None."""
+    if not extra.strip():
+        return None
+    try:
+        tokens = shlex.split(extra)
+    except ValueError:
+        tokens = extra.split()
+    value = None
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if token == option:
+            if i + 1 >= len(tokens):
+                return None
+            value = tokens[i + 1]
+            i += 2
+            continue
+        if token.startswith(option + "="):
+            value = token.split("=", 1)[1]
+        i += 1
+    return value
+
+
+def resolve_exl3_sidecar(cli: str | None, extra: str | None,
+                         env_value: str | None) -> str:
+    if cli is not None:
+        return cli
+    if extra is not None:
+        return extra
+    return (env_value or "").strip()
 
 
 def sidecar_sha256(path: str) -> str:
@@ -251,6 +287,8 @@ def main(argv=None):
     ap.add_argument("--profile", default=None)
     ap.add_argument("--prefill-batch", type=int, default=None)
     ap.add_argument("--expert-cache-bytes", type=int, default=None)
+    ap.add_argument("--exl3-expert-sidecar", default=None,
+                    help="EXL3 routed-expert sidecar directory")
     ap.add_argument("--allow-coexist", action="store_true")
     ap.add_argument("--hash-mode", choices=("none", "sample", "full"), default="none")
     ap.add_argument("--skip-compat", action="store_true")
@@ -270,6 +308,13 @@ def main(argv=None):
     def setting(name: str, fallback=None):
         value = os.environ.get(name)
         return value if value not in (None, "") else env.get(name, fallback)
+
+    # Child tools see the merged configuration environment (process env wins
+    # over config files where nonempty, matching setting()).
+    subprocess_env = dict(env)
+    for key, value in os.environ.items():
+        if value != "" or key not in subprocess_env:
+            subprocess_env[key] = value
 
     model_root = args.model_root or setting("MODEL_ROOT")
     dspark_enabled = setting("DSPARK_ENABLED", "0") == "1"
@@ -295,6 +340,11 @@ def main(argv=None):
         explicit_cache = int(raw) if raw and raw.isdigit() else None
     raw_ram = setting("CACHE_RAM_BYTES", "")
     cache_ram_bytes = int(raw_ram) if raw_ram.isdigit() else 0
+    extra_exl3 = extra_arg_value(setting("EXTRA_ARGS", ""),
+                                 "--exl3-expert-sidecar")
+    exl3_sidecar = resolve_exl3_sidecar(
+        args.exl3_expert_sidecar, extra_exl3,
+        setting("DS41_EXL3_SIDECAR", ""))
     dspark = dspark if dspark and dspark.lower() not in ("off", "none", "0") else ""
     mmproj = mmproj if mmproj and mmproj.lower() not in ("off", "none", "0") else ""
     binary = setting("SERVER_BINARY", os.path.join(PROJECT, "bin", "gufo"))
@@ -305,6 +355,7 @@ def main(argv=None):
         "dspark": dspark, "mmproj": mmproj, "lora": loras, "binary": binary,
         "cache_ram_bytes": cache_ram_bytes,
         "cache_disk": setting("CACHE_DISK", ""),
+        "exl3_sidecar": exl3_sidecar,
     }, "problems": [], "warnings": [], "notes": []}
 
     if dspark_enabled and args.dspark is None and not dspark:
@@ -416,7 +467,8 @@ def main(argv=None):
             compat_args += ["--dspark", dspark]
         if mmproj:
             compat_args += ["--mmproj", mmproj]
-        code, compat, err = run_json("model_compat_check.py", compat_args)
+        code, compat, err = run_json("model_compat_check.py", compat_args,
+                                     env=subprocess_env)
         report["compat"] = compat
         if compat is None:
             report["problems"].append(f"compatibility check failed to run: {err}")
@@ -437,13 +489,16 @@ def main(argv=None):
         budget_args += ["--lora", path]
     if explicit_cache is not None:
         budget_args += ["--expert-cache-bytes", str(explicit_cache)]
+    if exl3_sidecar:
+        budget_args += ["--exl3-expert-sidecar", exl3_sidecar]
     budget_args += ["--cache-ram-bytes", str(cache_ram_bytes)]
     if not cache_ram_bytes:
         report["warnings"].append(
             "CACHE_RAM_BYTES is empty or not a byte count: the engine will "
             "auto-size the RAM prompt cache (up to half of free RAM) and the "
             "expert-cache estimate assumes none")
-    code, budget, err = run_json("memory_budget.py", budget_args)
+    code, budget, err = run_json("memory_budget.py", budget_args,
+                                 env=subprocess_env)
     report["budget"] = budget
     if budget is None:
         report["problems"].append(f"memory budget failed to run: {err}")
@@ -547,6 +602,8 @@ def finish(report: dict, args, code: int) -> int:
     print(f"vision     : {cfg['mmproj'] or 'off'}")
     if cfg.get("lora"):
         print(f"lora       : {', '.join(cfg['lora'])}")
+    if cfg.get("exl3_sidecar"):
+        print(f"EXL3 sidecar: {cfg['exl3_sidecar']}")
     if report.get("budget"):
         cache = report["budget"]["expert_cache"]
         print(f"expert cache: {cache['gib']:.2f} GiB "

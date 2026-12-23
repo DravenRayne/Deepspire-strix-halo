@@ -498,9 +498,31 @@ fi
 
 # --- preflight (read-only, no weights) -------------------------------------
 
+# Resolve the EXL3 sidecar path once (CLI EXTRA_ARGS wins over the exported
+# DS41_EXL3_SIDECAR fallback, matching the server's option precedence) so the
+# preflight budgets the same model the server will load.
+EXL3_SIDECAR="${DS41_EXL3_SIDECAR:-}"
+if [[ -n "$EXTRA_ARGS" ]]; then
+  read -r -a _extra_tokens <<<"$EXTRA_ARGS"
+  for ((i = 0; i < ${#_extra_tokens[@]}; i++)); do
+    case "${_extra_tokens[$i]}" in
+      --exl3-expert-sidecar)
+        if (( i + 1 < ${#_extra_tokens[@]} )); then
+          EXL3_SIDECAR="${_extra_tokens[$((i + 1))]}"
+          ((i++)) || true
+        fi
+        ;;
+      --exl3-expert-sidecar=*)
+        EXL3_SIDECAR="${_extra_tokens[$i]#*=}"
+        ;;
+    esac
+  done
+fi
+
 PRE_ARGS=(--config "$CONFIG_FILE" --context "$CONTEXT" --sessions "$SESSIONS"
           --profile "$MEMORY_PROFILE" --prefill-batch "$PREFILL_BATCH")
 if [[ -n "$EXPERT_CACHE_BYTES" ]]; then PRE_ARGS+=(--expert-cache-bytes "$EXPERT_CACHE_BYTES"); fi
+if [[ -n "$EXL3_SIDECAR" ]]; then PRE_ARGS+=(--exl3-expert-sidecar "$EXL3_SIDECAR"); fi
 if [[ -n "${DS41_LORA:-}" ]]; then
   [[ -r "$DS41_LORA" ]] || fail "DS41_LORA is set but not readable: $DS41_LORA"
   PRE_ARGS+=(--lora "$DS41_LORA")

@@ -70,13 +70,22 @@ WIDE_PREFILL_SCRATCH_GIB = 9.5
 # at 9216 rows) so the cache grant stays at the ~88 GiB baseline.
 SPLIT_WIDE_PREFILL_SCRATCH_GIB = 0.5
 WIDE_PREFILL_BATCH = 16384
-# EXL3 routed-expert chunk scratch (v41_decode.cpp): F16 transformed input
-# rows a/b, F32 projection partials/outputs, and the SwiGLU/down input row.
-# 6 route slots per token row; the engine chunks prefill rows at 2048 (or the
-# configured prefill batch if smaller).
+# EXL3 routed-expert scratch and runtime headroom, mirrored from v41_decode.cpp
+# and expert_store.cpp/runner.cpp. 6 route slots per token row; the engine
+# chunks prefill rows at min(DS41_EXL3_CHUNK_ROWS, prefill_batch), with both
+# F32 partial buffers at least 20 split rows of the up projection.
 EXL3_CHUNK_ROWS = 2048
+EXL3_MIN_CHUNK_ROWS = 16
 EXL3_N_FF = 2304
-EXL3_SLOT_BYTES = 2 * N_EMBD * 2 + N_EMBD * 4 + EXL3_N_FF * 4  # xh_a/b + part_a/b
+EXL3_ROUTE_SLOTS = 6
+EXL3_MIN_UP_SPLIT_ROWS = 20
+# extra expert-cache headroom in serving (runner.cpp kExl3ExpertHeadroomBytes)
+# and non-serving FitExpertCache (expert_store.cpp kExl3Reserve); the planner
+# takes the larger applicable reserve once, not both summed.
+EXL3_RUNTIME_HEADROOM_GIB = 1.0
+# extra margin before mapping a wide prefill pass (runner.cpp
+# kExl3WidePrefillMarginBytes).
+EXL3_WIDE_PREFILL_MARGIN_GIB = 0.5
 VISION_SCRATCH_GIB = 0.5     # encoder activations up to 1024 image tokens
 DSPARK_EXTRA_GIB = 0.5       # draft head (Q2) + per-batch verification scratch
 LORA_SCRATCH_GIB = 0.008     # 8 MiB margin over 16-byte aligned factors
@@ -152,6 +161,49 @@ def shard_paths(first: str) -> list[str]:
     count = int(first.rsplit("-of-", 1)[1].split(".")[0])
     prefix = first.rsplit("-00001-of-", 1)[0]
     return [f"{prefix}-{i:05d}-of-{count:05d}.gguf" for i in range(1, count + 1)]
+
+
+
+def exl3_chunk_rows(env: dict | None = None) -> int:
+    env = os.environ if env is None else env
+    raw = env.get("DS41_EXL3_CHUNK_ROWS")
+    if raw is None or raw == "":
+        value = EXL3_CHUNK_ROWS
+    else:
+        try:
+            value = int(raw)
+        except ValueError:
+            value = 0
+    return max(EXL3_MIN_CHUNK_ROWS, min(EXL3_CHUNK_ROWS, value))
+
+
+def exl3_scratch_bytes(prefill_batch: int, env: dict | None = None) -> int:
+    """Mirror v41_decode.cpp's EXL3 scratch (F16 xh_a/b + F32 part_a/b)."""
+    pb = prefill_batch or 2048
+    cap_rows = max(16, min(exl3_chunk_rows(env), pb))
+    slots = cap_rows * EXL3_ROUTE_SLOTS
+    min_up_split = EXL3_MIN_UP_SPLIT_ROWS * EXL3_ROUTE_SLOTS * EXL3_N_FF
+    part_a = max(slots * N_EMBD, min_up_split)
+    part_b = max(slots * EXL3_N_FF, min_up_split)
+    return slots * N_EMBD * 2 * 2 + (part_a + part_b) * 4
+
+
+def exl3_sidecar_accounting(path: str) -> dict:
+    """Parse/validate the sidecar and return its active-expert byte count."""
+    from pathlib import Path
+    import verify_exl3_sidecar as verifier
+
+    info = verifier.verify_sidecar(Path(path), manifest_only=True, workers=1)
+    return {
+        "record_bytes": info["record_bytes"],
+        "records": info["records"],
+        "layers": info["layers"],
+        "experts_per_layer": info["experts_per_layer"],
+        "size_classes": info["size_classes"],
+        "sidecar_id": info["sidecar_id"],
+        "fingerprint": info["fingerprint"],
+        "bin_bytes": info["bin_bytes"],
+    }
 
 
 def model_accounting(model_root: str) -> dict:
@@ -260,6 +312,15 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
+    exl3_sidecar = args.exl3_expert_sidecar or os.environ.get("DS41_EXL3_SIDECAR", "").strip()
+    exl3_info = None
+    if exl3_sidecar:
+        try:
+            exl3_info = exl3_sidecar_accounting(exl3_sidecar)
+        except Exception as exc:  # noqa: BLE001
+            print(f"memory_budget: invalid EXL3 sidecar {exl3_sidecar}: {exc}",
+                  file=sys.stderr)
+            return 1
     acct = model_accounting(args.model_root)
     mi = meminfo()
     total = mi["MemTotal"]
@@ -299,20 +360,19 @@ def main(argv=None):
     if args.mmproj:
         vision_bytes = inspect(args.mmproj)["tensor_bytes"] + int(VISION_SCRATCH_GIB * GIB)
     adapter_bytes = adapter_factor_bytes(args.lora)
-    exl3_sidecar = args.exl3_expert_sidecar or os.environ.get("DS41_EXL3_SIDECAR", "").strip()
-    exl3_scratch_bytes = 0
-    if exl3_sidecar:
-        chunk_rows = max(16, min(EXL3_CHUNK_ROWS, pb))
-        exl3_scratch_bytes = chunk_rows * 6 * EXL3_SLOT_BYTES
+    exl3_scratch = exl3_scratch_bytes(args.prefill_batch) if exl3_sidecar else 0
+    exl3_headroom = int(EXL3_RUNTIME_HEADROOM_GIB * GIB) if exl3_sidecar else 0
+    exl3_wide_margin = (int(EXL3_WIDE_PREFILL_MARGIN_GIB * GIB)
+                        if exl3_sidecar and wide_scratch > 0 else 0)
     engram_staging = int(ENGRAM_STAGING_GIB * GIB)
     engram_row_cache = int(ENGRAM_ROW_CACHE_GIB * GIB)
     host_overhead = int(HOST_OVERHEAD_GIB * GIB)
 
     device_fixed = (acct["resident_dense_bytes"] + router_bytes + kv_bytes
-                    + scratch_bytes + wide_scratch + dspark_bytes + vision_bytes
-                    + adapter_bytes + exl3_scratch_bytes)
+                    + scratch_bytes + wide_scratch + exl3_wide_margin
+                    + dspark_bytes + vision_bytes + adapter_bytes + exl3_scratch)
     host_fixed = (device_fixed + engram_staging + engram_row_cache
-                  + args.cache_ram_bytes + host_overhead)
+                  + args.cache_ram_bytes + host_overhead + exl3_headroom)
 
     headroom_gib, cap_gib = PROFILES[args.profile]
     if args.profile == "safe":
@@ -346,8 +406,13 @@ def main(argv=None):
     else:
         max_cache = max(0, min(host_room, gtt_room))
 
-    expert_bytes = acct["routed_bytes"]
-    per_expert = expert_bytes // (N_LAYER * N_EXPERT)
+    if exl3_info is not None:
+        expert_bytes = exl3_info["record_bytes"]
+        expert_count = exl3_info["layers"] * exl3_info["experts_per_layer"]
+    else:
+        expert_bytes = acct["routed_bytes"]
+        expert_count = N_LAYER * N_EXPERT
+    per_expert = expert_bytes // expert_count if expert_count else 0
     cache_pct = 0.0 if expert_bytes == 0 else 100.0 * cache / expert_bytes
 
     if explicit is not None:
@@ -363,10 +428,12 @@ def main(argv=None):
         "model": {
             "backbone_gib": acct["backbone_bytes"] / GIB,
             "routed_experts_gib": expert_bytes / GIB,
+            "gguf_routed_experts_gib": acct["routed_bytes"] / GIB,
             "resident_dense_gib": acct["resident_dense_bytes"] / GIB,
             "token_embd_gib": acct["token_embd_bytes"] / GIB,
             "engram_on_disk_gib": acct["engram_bytes"] / GIB,
             "per_expert_bytes": per_expert,
+            "expert_lane": "exl3-sidecar" if exl3_info is not None else "gguf",
         },
         "allocations": [
             {"label": "dense weights (device)", "gib": acct["resident_dense_bytes"] / GIB,
@@ -378,13 +445,15 @@ def main(argv=None):
              "kind": "device"},
             {"label": "wide prefill scratch (16K rows, transient)", "gib": wide_scratch / GIB,
              "kind": "device"},
+            {"label": "EXL3 wide prefill margin", "gib": exl3_wide_margin / GIB,
+             "kind": "device"},
             {"label": "DSpark drafter + draft head", "gib": dspark_bytes / GIB,
              "kind": "device"},
             {"label": "vision projector + scratch", "gib": vision_bytes / GIB,
              "kind": "device"},
             {"label": f"LoRA adapter factors ({len(args.lora)} file(s))", "gib": adapter_bytes / GIB,
              "kind": "device"},
-            {"label": "EXL3 routed-expert chunk scratch", "gib": exl3_scratch_bytes / GIB,
+            {"label": "EXL3 routed-expert chunk scratch", "gib": exl3_scratch / GIB,
              "kind": "device"},
             {"label": "Engram staging (pinned)", "gib": engram_staging / GIB,
              "kind": "host"},
@@ -393,6 +462,8 @@ def main(argv=None):
             {"label": "RAM prompt cache", "gib": args.cache_ram_bytes / GIB,
              "kind": "host"},
             {"label": "process overhead", "gib": host_overhead / GIB, "kind": "host"},
+            {"label": "EXL3 runtime expert-cache headroom", "gib": exl3_headroom / GIB,
+             "kind": "reserve"},
             {"label": "host headroom", "gib": headroom / GIB, "kind": "reserve"},
             {"label": "GTT reserve", "gib": args.gtt_reserve_gib, "kind": "reserve"},
         ],
@@ -412,8 +483,16 @@ def main(argv=None):
             "dspark_gib": dspark_bytes / GIB,
             "vision_gib": vision_bytes / GIB,
             "adapter_gib": adapter_bytes / GIB,
-            "exl3_scratch_gib": exl3_scratch_bytes / GIB,
+            "exl3_scratch_gib": exl3_scratch / GIB,
+            "exl3_chunk_rows": (max(16, min(exl3_chunk_rows(), pb))
+                                if exl3_sidecar else 0),
+            "exl3_headroom_gib": exl3_headroom / GIB,
+            "exl3_wide_margin_gib": exl3_wide_margin / GIB,
             "exl3_sidecar": exl3_sidecar,
+            "exl3_record_bytes": (exl3_info["record_bytes"]
+                                  if exl3_info is not None else 0),
+            "exl3_sidecar_id": (exl3_info["sidecar_id"]
+                                if exl3_info is not None else ""),
             "engram_row_cache_gib": engram_row_cache / GIB,
             "ram_cache_gib": args.cache_ram_bytes / GIB,
         },

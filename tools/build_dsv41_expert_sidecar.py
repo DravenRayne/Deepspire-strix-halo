@@ -28,7 +28,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import numpy as np
 
 ALIGN = 256
 RECORD_ALIGN = 4096
@@ -38,6 +37,7 @@ VERSION = 3
 EXPERT_BIAS_RE = re.compile(
     r"^layers\.\d+\.ffn\.experts\.\d+\.w[123]\.bias$"
 )
+SUPPORTED_ROUTED_WIDTHS = (1, 15, 2, 25)
 
 
 def reject_expert_bias(names) -> None:
@@ -50,19 +50,17 @@ def reject_expert_bias(names) -> None:
 
 
 def file_sha256(path: Path) -> str:
+    """SHA-256 of a source file; I/O errors propagate (fail closed)."""
     if not path.is_file():
-        return "-"
-    try:
-        h = hashlib.sha256()
-        with path.open("rb") as f:
-            while True:
-                chunk = f.read(1 << 20)
-                if not chunk:
-                    break
-                h.update(chunk)
-        return h.hexdigest()
-    except OSError:
-        return "-"
+        raise FileNotFoundError(f"missing source file: {path}")
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def is_engram_sidecar(name: str) -> bool:
@@ -79,33 +77,45 @@ def is_engram_sidecar(name: str) -> bool:
 
 def checkpoint_fingerprint(root: Path) -> str:
     names = ("config.json", "quantization_config.json", "model.safetensors.index.json")
-    text = "".join(f"{name}:{file_sha256(root / name)}\n" for name in names)
     try:
-        weights = sorted(
-            p.name
-            for p in root.iterdir()
-            if not p.name.startswith(".")
-            and p.name.endswith(".safetensors")
-            and not is_engram_sidecar(p.name)
-            and p.is_file()
-        )
-    except OSError:
-        weights = []
+        text = "".join(f"{name}:{file_sha256(root / name)}\n" for name in names)
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        raise ValueError(f"cannot fingerprint source checkpoint {root}: {exc}") from exc
+    weights = [
+        p.name
+        for p in entries
+        if not p.name.startswith(".")
+        and p.name.endswith(".safetensors")
+        and not is_engram_sidecar(p.name)
+        and p.is_file()
+    ]
+    if not weights:
+        raise ValueError(f"source checkpoint {root} has no safetensors shards")
     for name in weights:
-        text += f"{name}:{file_sha256(root / name)}\n"
+        try:
+            text += f"{name}:{file_sha256(root / name)}\n"
+        except OSError as exc:
+            raise ValueError(
+                f"cannot read source shard {root / name}: {exc}"
+            ) from exc
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def width_code(words_u16: int) -> int:
+def width_code(words_u16: int, tensor_name: str = "") -> int:
+    if words_u16 == 16:
+        return 1
     if words_u16 == 24:
         return 15
+    if words_u16 == 32:
+        return 2
     if words_u16 == 40:
         return 25
-    if words_u16 == 56:
-        return 35
-    if 16 <= words_u16 <= 128 and words_u16 % 16 == 0:
-        return words_u16 // 16
-    raise ValueError(f"unsupported trellis I16 words: {words_u16}")
+    suffix = f" for {tensor_name}" if tensor_name else ""
+    raise ValueError(
+        f"unsupported routed EXL3 trellis I16 words {words_u16}{suffix}; "
+        f"supported width codes are {SUPPORTED_ROUTED_WIDTHS}"
+    )
 
 
 def open_shard(path: Path):
@@ -168,7 +178,20 @@ def align_abs(pos: int, align: int) -> int:
     return pos + ((-pos) % align)
 
 
+def validate_geometry(layers: int, experts: int, hidden: int, inter: int) -> None:
+    if layers <= 0 or experts <= 0:
+        raise ValueError(f"layers and experts must be positive: {layers}, {experts}")
+    if hidden <= 0 or inter <= 0 or hidden % 128 or inter % 128:
+        raise ValueError(
+            "hidden and inter must be positive multiples of 128: "
+            f"{hidden}, {inter}"
+        )
+
+
 def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, inter: int):
+    import numpy as np
+
+    validate_geometry(layers, experts, hidden, inter)
     index = json.loads((root / "model.safetensors.index.json").read_text())
     weight_map = index.get("weight_map")
     if not isinstance(weight_map, dict):
@@ -190,15 +213,15 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
                 pass
             tmp_paths.discard(path)
 
-    def write_text_temp(prefix, write_fn):
+    def write_bytes_temp(prefix, data: bytes):
         fd, name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=out_dir)
         path = Path(name)
         tmp_paths.add(path)
         file_obj = None
         try:
-            file_obj = os.fdopen(fd, "w")
+            file_obj = os.fdopen(fd, "wb")
             with file_obj:
-                write_fn(file_obj)
+                file_obj.write(data)
                 file_obj.flush()
                 os.fsync(file_obj.fileno())
             return path
@@ -282,7 +305,7 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
                         a_blocks, b_blocks, words = shape
                         if a_blocks != in_dim // 16 or b_blocks != out_dim // 16:
                             raise ValueError(f"bad trellis shape {tn}: {shape} for {in_dim}x{out_dim}")
-                        k = width_code(words)
+                        k = width_code(words, tn)
                         tile_bytes = a_blocks * b_blocks * words * 2
                         if end - off != tile_bytes:
                             raise ValueError(f"bad trellis byte count {tn}")
@@ -410,8 +433,8 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
                     s["out_scale_off"], s["out_scale_bytes"]]
         row.append(r["sha256"])
         tsv_lines.append("\t".join(map(str, row)))
-    tsv_text = "\n".join(tsv_lines) + "\n"
-    sidecar_id = hashlib.sha256(tsv_text.encode("utf-8")).hexdigest()
+    tsv_bytes = ("\n".join(tsv_lines) + "\n").encode("utf-8")
+    sidecar_id = hashlib.sha256(tsv_bytes).hexdigest()
 
     manifest = {
         "format": FORMAT,
@@ -431,25 +454,53 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
         "experts": records,
     }
 
+    backups: dict[Path, Path] = {}
+    placed: list[Path] = []
     try:
-        manifest_tmp = write_text_temp(
-            ".manifest.json.", lambda f: f.write(json.dumps(manifest, separators=(",", ":")))
+        manifest_tmp = write_bytes_temp(
+            ".manifest.json.",
+            json.dumps(manifest, separators=(",", ":")).encode("utf-8"),
         )
-        tsv_tmp = write_text_temp(".manifest.tsv.", lambda f: f.write(tsv_text))
-        os.replace(bin_tmp, bin_path)
-        tmp_paths.discard(bin_tmp)
-        os.replace(tsv_tmp, tsv_path)
-        tmp_paths.discard(tsv_tmp)
-        os.replace(manifest_tmp, manifest_path)
-        tmp_paths.discard(manifest_tmp)
+        tsv_tmp = write_bytes_temp(".manifest.tsv.", tsv_bytes)
+        for tmp, target in ((bin_tmp, bin_path), (tsv_tmp, tsv_path),
+                            (manifest_tmp, manifest_path)):
+            if target.exists():
+                fd, bak_name = tempfile.mkstemp(
+                    prefix=f".{target.name}.bak.", suffix=".tmp", dir=out_dir)
+                os.close(fd)
+                bak = Path(bak_name)
+                bak.unlink()
+                os.replace(target, bak)
+                backups[target] = bak
+            os.replace(tmp, target)
+            placed.append(target)
+            tmp_paths.discard(tmp)
         dir_fd = os.open(out_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
     except BaseException:
+        # Roll back every replaced output so the directory is never a mixed
+        # generation (new experts.bin with old manifest, etc.).
+        for target in reversed(placed):
+            try:
+                target.unlink()
+            except OSError:
+                pass
+        for target, bak in backups.items():
+            try:
+                os.replace(bak, target)
+            except OSError:
+                pass
         cleanup_temps()
         raise
+    else:
+        for bak in backups.values():
+            try:
+                bak.unlink()
+            except OSError:
+                pass
     print(f"done: {written} experts, {bin_bytes} bytes -> {bin_path}")
 
 

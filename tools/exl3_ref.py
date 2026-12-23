@@ -57,8 +57,8 @@ def _bitrate(bits: float) -> tuple[int, bool]:
         raise ValueError("EXL3 bitrate must be integer or half-integer")
     whole = int(bits)
     half = bits != whole
-    if not (1 <= whole <= (3 if half else 8)):
-        raise ValueError("Supported bitrates: 1..8 and 1.5, 2.5, 3.5")
+    if not (1 <= whole <= (6 if half else 8)):
+        raise ValueError("Supported bitrates: 1..8 and 1.5..6.5")
     return whole, half
 
 
@@ -82,6 +82,12 @@ def width_code_from_trellis_words(words_u16: int) -> int:
         return 25
     if words_u16 == 56:
         return 35
+    if words_u16 == 72:
+        return 45
+    if words_u16 == 88:
+        return 55
+    if words_u16 == 104:
+        return 65
     if 16 <= words_u16 <= 128 and words_u16 % 16 == 0:
         return words_u16 // 16
     return 0
@@ -814,6 +820,8 @@ def dsv41_moe_widths_detect(
         if supported:
             up_mask |= (1 << a) | (1 << c)
             down_mask |= 1 << b
+    if not supported:
+        return {"gate_up": 0, "down": 0, "up_mask": 0, "down_mask": 0}
     if uniform:
         return {
             "gate_up": first_gu,
@@ -821,8 +829,6 @@ def dsv41_moe_widths_detect(
             "up_mask": 0,
             "down_mask": 0,
         }
-    if not supported:
-        return {"gate_up": 0, "down": 0, "up_mask": 0, "down_mask": 0}
     return {
         "gate_up": first_gu,
         "down": first_dn,

@@ -642,6 +642,49 @@ def test_dspark_converter():
               "converter writes only header + payload (no offset blowup)")
 
 
+
+def test_exl3_budget_formula():
+    check(memory_budget.exl3_chunk_rows({}) == 2048,
+          "EXL3 default chunk rows 2048")
+    check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "16"}) == 16,
+          "EXL3 chunk rows env 16")
+    check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "1"}) == 16,
+          "EXL3 chunk rows lower clamp 16")
+    check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "99999"}) == 2048,
+          "EXL3 chunk rows upper clamp 2048")
+    check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "bad"}) == 16,
+          "EXL3 invalid env mirrors strtol 0 -> clamp 16")
+    # At 16 rows: slots=96; xh=1,966,080, part_a=1,966,080,
+    # part_b=max(221184,276480)*4=1,105,920 -> 5,038,080 bytes.
+    check(memory_budget.exl3_scratch_bytes(16, {}) == 5_038_080,
+          "EXL3 16-row scratch matches C++ minimum split buffers")
+    check(memory_budget.exl3_scratch_bytes(2048, {"DS41_EXL3_CHUNK_ROWS": "16"})
+          == 5_038_080, "EXL3 chunk env overrides prefill batch")
+    default_scratch = memory_budget.exl3_scratch_bytes(2048, {})
+    slots = 2048 * 6
+    want = slots * memory_budget.N_EMBD * 4 + (
+        slots * memory_budget.N_EMBD + slots * memory_budget.EXL3_N_FF) * 4
+    check(default_scratch == want,
+          "EXL3 default scratch matches C++ per-slot buffers")
+
+
+def test_preflight_exl3_resolution():
+    check(preflight.extra_arg_value(
+        '--foo bar --exl3-expert-sidecar "/a b/sidecar"',
+        "--exl3-expert-sidecar") == "/a b/sidecar",
+        "EXTRA_ARGS quoted sidecar parsed")
+    check(preflight.extra_arg_value(
+        "--exl3-expert-sidecar=/x/sidecar --other 1",
+        "--exl3-expert-sidecar") == "/x/sidecar",
+        "EXTRA_ARGS equals form parsed")
+    check(preflight.resolve_exl3_sidecar("/cli", "/extra", "/env") == "/cli",
+          "preflight CLI sidecar wins")
+    check(preflight.resolve_exl3_sidecar(None, "/extra", "/env") == "/extra",
+          "preflight EXTRA_ARGS sidecar beats env/config")
+    check(preflight.resolve_exl3_sidecar(None, None, " /env ") == "/env",
+          "preflight exported/config sidecar fallback")
+
+
 def main():
     tests = [
         test_inspector,
@@ -667,6 +710,8 @@ def main():
         test_bench_decode_requires_usage_counter,
         test_model_accounting,
         test_v05_budget_constants,
+        test_exl3_budget_formula,
+        test_preflight_exl3_resolution,
     ]
     for test in tests:
         try:

@@ -1,6 +1,6 @@
 diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41flash/extension.cmake
---- a/src/models/deepseek41flash/extension.cmake	2026-12-22 21:04:54.311534914 -0600
-+++ b/src/models/deepseek41flash/extension.cmake	2026-12-22 21:02:15.599786268 -0600
+--- a/src/models/deepseek41flash/extension.cmake	2026-12-23 11:40:35.253024942 -0600
++++ b/src/models/deepseek41flash/extension.cmake	2026-12-23 11:40:35.308860221 -0600
 @@ -183,6 +183,12 @@
    LINK_LIBRARIES gufo_deepseek41flash)
  _deepseek41flash_test(tp_dspark "cpu;tp"
@@ -15,8 +15,8 @@ diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41fl
  # The GPU tests and probes need HIP, and the ones whose fixtures use POSIX file
  # calls need Linux: extension.json declares both, so these calls build nothing
 diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41flash/extension.json
---- a/src/models/deepseek41flash/extension.json	2026-12-22 21:04:54.301512433 -0600
-+++ b/src/models/deepseek41flash/extension.json	2026-12-22 21:02:15.612786457 -0600
+--- a/src/models/deepseek41flash/extension.json	2026-12-23 11:40:35.242468079 -0600
++++ b/src/models/deepseek41flash/extension.json	2026-12-23 11:40:35.308900447 -0600
 @@ -293,6 +293,12 @@
        ],
        "role": "test"
@@ -45,8 +45,8 @@ diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41fla
    "test_labels": [
 diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepseek41flash/runtime/exl3_format.h
 --- a/src/models/deepseek41flash/runtime/exl3_format.h	1969-12-31 18:00:00.000000000 -0600
-+++ b/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-22 21:04:14.641507107 -0600
-@@ -0,0 +1,853 @@
++++ b/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-23 11:41:00.380779213 -0600
+@@ -0,0 +1,859 @@
 +// SPDX-License-Identifier: Apache-2.0
 +//
 +// DeepRiver EXL3 mul1 format, lane-window state extraction, host reference
@@ -150,6 +150,9 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepse
 +  if (words_u16 == 24) return 15;
 +  if (words_u16 == 40) return 25;
 +  if (words_u16 == 56) return 35;
++  if (words_u16 == 72) return 45;
++  if (words_u16 == 88) return 55;
++  if (words_u16 == 104) return 65;
 +  if (words_u16 >= 16 && words_u16 <= 128 && (words_u16 % 16) == 0) {
 +    return static_cast<int>(words_u16 / 16);
 +  }
@@ -386,8 +389,8 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepse
 +        dn |= uint64_t{1} << b;
 +      }
 +    }
-+    if (uniform) return Dsv41MoeWidths{first_gu, first_dn, 0, 0};
 +    if (!supported) return {};
++    if (uniform) return Dsv41MoeWidths{first_gu, first_dn, 0, 0};
 +    return Dsv41MoeWidths{first_gu, first_dn, up, dn};
 +  }
 +};
@@ -882,6 +885,9 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepse
 +    case 25: run_k.template operator()<25>(); break;
 +    case 3: run_k.template operator()<3>(); break;
 +    case 35: run_k.template operator()<35>(); break;
++    case 45: run_k.template operator()<45>(); break;
++    case 55: run_k.template operator()<55>(); break;
++    case 65: run_k.template operator()<65>(); break;
 +    case 4: run_k.template operator()<4>(); break;
 +    case 5: run_k.template operator()<5>(); break;
 +    case 6: run_k.template operator()<6>(); break;
@@ -902,8 +908,8 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepse
 +#undef DS41_EXL3_HD
 diff -ruN a/src/models/deepseek41flash/tests/exl3_format_test.cpp b/src/models/deepseek41flash/tests/exl3_format_test.cpp
 --- a/src/models/deepseek41flash/tests/exl3_format_test.cpp	1969-12-31 18:00:00.000000000 -0600
-+++ b/src/models/deepseek41flash/tests/exl3_format_test.cpp	2026-12-22 21:04:14.672507552 -0600
-@@ -0,0 +1,711 @@
++++ b/src/models/deepseek41flash/tests/exl3_format_test.cpp	2026-12-23 11:41:00.383472591 -0600
+@@ -0,0 +1,722 @@
 +// CPU-only tests for runtime/exl3_format.h (Session S1 / M0).
 +// No GPU or model is required; the real Mia layer-0 expert-0 check runs when
 +// the source shard is present (DS41_EXL3_MIA_ROOT or the local default) and
@@ -1021,9 +1027,16 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_format_test.cpp b/src/models/d
 +  }
 +  Expect(ok, "RequireMul1Marker accepts mul1");
 +
-+  Expect(WidthCodeFromTrellisWords(24) == 15, "width code from 24 words");
-+  Expect(WidthCodeFromTrellisWords(40) == 25, "width code from 40 words");
-+  Expect(WidthCodeFromTrellisWords(16) == 1, "width code from 16 words");
++  const std::pair<int, int> widths[] = {{1, 16}, {2, 32}, {3, 48}, {4, 64},
++                                        {5, 80}, {6, 96}, {7, 112}, {8, 128},
++                                        {15, 24}, {25, 40}, {35, 56}, {45, 72},
++                                        {55, 88}, {65, 104}};
++  for (const auto& [code, words] : widths) {
++    Expect(WidthCodeFromTrellisWords(words) == code,
++           "width code from " + std::to_string(words) + " words");
++    Expect(IsSupportedExl3K(code),
++           "width code " + std::to_string(code) + " supported");
++  }
 +  Expect(WidthCodeFromTrellisWords(17) == 0, "invalid trellis word count");
 +  Expect(TileDwords(1) == 8 && TileDwords(15) == 12 && TileDwords(2) == 16 &&
 +             TileDwords(25) == 20,
@@ -1246,7 +1259,7 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_format_test.cpp b/src/models/d
 +
 +void TestSyntheticMatvec() {
 +  std::mt19937 rng(41);
-+  for (int k : {1, 15, 2, 25}) {
++  for (int k : {1, 2, 3, 4, 5, 6, 7, 8, 15, 25, 35, 45, 55, 65}) {
 +    const int in_dim = 128, out_dim = 256;
 +    const int a_blocks = in_dim / 16, b_blocks = out_dim / 16;
 +    const int t_dwords = TileDwords(k);
@@ -1411,6 +1424,10 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_format_test.cpp b/src/models/d
 +  const Dsv41Exl3Widths unsupported[2] = {{15, 15, 15}, {3, 15, 3}};
 +  const Dsv41MoeWidths bad = Dsv41MoeWidths::Detect(unsupported, 2);
 +  Expect(bad.gate_up == 0 && !bad.Fast(), "unsupported width fails closed");
++  const Dsv41Exl3Widths uniform_bad[2] = {{3, 3, 3}, {3, 3, 3}};
++  const Dsv41MoeWidths ubad = Dsv41MoeWidths::Detect(uniform_bad, 2);
++  Expect(ubad.gate_up == 0 && ubad.down == 0 && !ubad.Fast(),
++         "uniform unsupported width fails closed");
 +  const Dsv41MoeWidths empty = Dsv41MoeWidths::Detect(nullptr, 0);
 +  Expect(empty.gate_up == 0 && !empty.Fast(), "empty widths fail closed");
 +  Expect(Dsv41MoeWidths::CoalescedExact(15, 6, H, I), "coalesced exact");

@@ -308,9 +308,11 @@ per-stage once S4/S5 measurements land.
     Otherwise `shared_moe()` runs normally. `routes_ready` is used for the
     side-router or recorded after routing so route reads overlap the shared
     expert.
-  - `ds41_expert_store_prepare_exl3(..., overlap = nullptr)` blocks until the
-    layer's records are ready; the returned base table plus the layer
-    descriptors drive every chunk.
+  - `ds41_expert_store_prepare_exl3()` takes an EXL3 overlap callback that
+    restores the normal next-layer router-prediction cascade from Prepare's
+    miss statistics, and forwards `ranked`/ranks to `Store::Prepare` so
+    ranked-route age/admission updates match the GGUF lane. The returned base
+    table plus the layer descriptors drive every chunk.
   - New FFN-phase scratch in `Activations`: F16 `exl3_xh_a`/`exl3_xh_b` and
     F32 `exl3_part_a`/`exl3_part_b`, sized for `min(2048, capacity)` token
     rows x 6 route slots (588 MiB at the 2048-row default). Prefill chunks rows
@@ -336,8 +338,13 @@ per-stage once S4/S5 measurements land.
     (1 GiB) covers the 588 MiB scratch plus slack; `kExl3WidePrefillMarginBytes`
     (512 MiB) remains the transient wide-pass margin.
 - `tools/memory_budget.py`: `--exl3-expert-sidecar` (or `DS41_EXL3_SIDECAR`)
-  accounts the EXL3 chunk scratch in the device budget (`EXL3_SLOT_BYTES` x 6
-  slots x chunk rows) and reports it in allocations/JSON.
+  parses and validates the sidecar manifest (fail-closed), uses its record
+  bytes for expert-share/per-expert reporting, mirrors the runtime scratch
+  formula (`min(DS41_EXL3_CHUNK_ROWS, prefill_batch)` with the 20-row minimum
+  split partial buffers), and reserves the 1 GiB EXL3 runtime headroom plus
+  the 512 MiB wide-prefill margin separately from scratch. `preflight.py` and
+  `start.sh` resolve the sidecar once from CLI/`EXTRA_ARGS`/env/config and
+  forward it to the planner.
 - `tests/exl3_moe_test.cpp`: added an in-place gate/up output-transform
   parity check (production reuses partial buffers) and an env-gated
   `DS41_EXL3_BENCH=1` microbench for the 1214 expert shapes (6 distinct expert
@@ -378,3 +385,34 @@ per-stage once S4/S5 measurements land.
   `Dsv41VerifyExpertKernel` with cap 6 verify / cap 8 multi-row), EXL3 overlap
   callback/prefetch and streaming tuning, verify width 1–16 parity and warm
   decode benchmarks.
+
+
+## 10. Post-S5 review fixes
+
+- **Base-checkpoint binding:** the store computes a deterministic content
+  identity over the loaded GGUF shards/tensors and requires it to match the
+  pinned IQ2_XXS base (`0x91066582fadef65e`); another validated same-geometry
+  base must set `DS41_EXL3_GGUF_FINGERPRINT`. The same identity keys persisted
+  routing hotness. `validate_only` performs the full EXL3 option, manifest/bin
+  and base-identity checks before returning.
+- **Validated handle revalidation:** `LoadExl3Manifest` uses Gufo's
+  cross-platform no-follow file APIs, records the validated `experts.bin`
+  identity, and `OpenValidatedExl3Bin()` rechecks device/inode/size/change
+  time on reopen.
+- **Split-wide safety:** EXL3 shared-down deferral happens only from the split
+  driver; ordinary `block()` runs the complete shared expert. Any split-layout
+  batch that `eval_rows_split()` cannot represent (LoRA, layer callbacks,
+  tracing, spec, exact prefill, or decoder rows wider than narrow capacity) is
+  rebatched into narrow chunks, so wide `sd`/`mid6` cannot overflow and LoRA
+  reads the actual SwiGLU rows.
+- **Store hardening:** managed cache chunks over-allocate and align to 4 KiB
+  while freeing the raw pointer; record stage strides round to 4 KiB for
+  padded record lengths; size-query failure rejects record layouts;
+  `ReadPool` releases streams on thread-construction failure and includes
+  parked jobs in `PrefetchIdle()`; EXL3 wrapper cleanup is RAII through the
+  store destructor.
+- **Kernels/tests:** multi-slot generic exact GEMV uses F16 row strides; the
+  group-small-rows wrapper rejects >384 slots instead of returning an empty
+  plan; width detector checks support before the uniform fast path; generic
+  half-K mappings cover 4.5/5.5/6.5; tests cover the new boundaries and fault
+  paths.
