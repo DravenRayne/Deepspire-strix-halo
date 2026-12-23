@@ -1,0 +1,1493 @@
+diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41flash/extension.cmake
+--- a/src/models/deepseek41flash/extension.cmake	2026-12-23 13:50:59.056550332 -0600
++++ b/src/models/deepseek41flash/extension.cmake	2026-12-23 13:50:59.057193336 -0600
+@@ -93,6 +93,7 @@
+     SOURCES
+       kernels/rocm/backend.hip.cpp
+       kernels/rocm/ds41_exl3_moe.hip.cpp
++      kernels/rocm/ds41_exl3_routed.hip.cpp
+       kernels/rocm/ds41_expert_gemv.hip.cpp
+       kernels/rocm/ds41_gemv.hip.cpp
+       kernels/rocm/ds41_v41.hip.cpp
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp	1969-12-31 18:00:00.000000000 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp	2026-12-23 13:50:59.065849881 -0600
+@@ -0,0 +1,446 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// DeepRiver EXL3 mul1 grouped WMMA prefill kernels and C API (Session S7).
++//
++// Ported/adapted from Crucible v0.53.0, peeled commit
++// 10260e8024e3aec8eb0b386f51f3f64fc2481694 (annotated tag object
++// 2e75d5f5456f7478cf4490b5112f0e341ae3e555):
++//   engine/model/deepseekv41/prefill_wmma.h
++//     (Dsv41GroupRoutesKernel, Dsv41PackRoutesKernel, Dsv41PackedProject,
++//      Dsv41RouteProjectKernel)
++//   engine/exl3/prefill_linear.h (PrefillWideBody/PackedIndex)
++// Crucible is Apache-2.0; see THIRD_PARTY_NOTICES.md.
++//
++// DeepRiver adaptations:
++//   * expert projection lookup is Exl3Proj(base_table, descs, e, mat) rather
++//     than resident Dsv41DeviceExpert pointers;
++//   * gate/up/down intermediates and outputs are FP32 (round_bf16 toggle
++//     rounds to BF16 bits in place), so PackRoutes reads FP32 gate/up and
++//     writes optional FP32 SwiGLU rows for LoRA/matrix consumers;
++//   * outputs stay per-slot [slot][dim] and are summed by the existing
++//     block() reduction, so Crucible's PackedReduce/PackedReduceMixedKernel
++//     are not needed (DeepRiver batches have one constant top-k per row);
++//   * only the routed width codes {1,15,2,25} are instantiated (plus the
++//     per-workgroup mixed-K dispatcher); mul24 and K=3/3.5/4 dense widths are
++//     rejected by validation.
++#include <hip/hip_fp16.h>
++#include <hip/hip_runtime.h>
++
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++
++#include "ds41_v41.h"
++#include "exl3_common.h"
++
++namespace {
++
++using namespace ds41::exl3;
++
++struct alignas(16) Dsv41Exl3WmmaBucket {
++  int32_t expert_id;
++  int32_t start;
++  int32_t count;
++  int32_t reserved;
++};
++static_assert(sizeof(Dsv41Exl3WmmaBucket) ==
++                  sizeof(ds41_v41_exl3_wmma_bucket),
++              "wmma bucket ABI");
++static_assert(offsetof(Dsv41Exl3WmmaBucket, count) ==
++                  offsetof(ds41_v41_exl3_wmma_bucket, count),
++              "wmma bucket count offset");
++
++static int LaunchOk(const char* what) {
++  const hipError_t err = hipGetLastError();
++  if (err != hipSuccess) {
++    std::fprintf(stderr, "ds41 exl3 %s: %s\n", what, hipGetErrorString(err));
++    return 1;
++  }
++  return 0;
++}
++
++static bool SupportedRoutedWidth(int k) {
++  return k == 1 || k == 15 || k == 2 || k == 25;
++}
++
++static uint32_t TileCapacity(uint32_t slots, uint32_t experts,
++                             uint32_t height) {
++  const uint32_t active = slots < experts ? slots : experts;
++  return active + (slots - active) / height;
++}
++
++__device__ __forceinline__ const Dsv41Exl3RecordDesc* RecordDescs(
++    const ds41_v41_exl3_record_desc* descs) {
++  return reinterpret_cast<const Dsv41Exl3RecordDesc*>(descs);
++}
++
++// Groups route slots by expert into tasks of up to `height` rows, and builds
++// the packed-row order permutation: order[packed_row] is the original slot id,
++// or ~slot for dropped routes placed after the valid rows.
++__global__ void __launch_bounds__(256)
++Dsv41GroupRoutesKernel(const int32_t* __restrict__ ids, int slots,
++                       int experts, int32_t* __restrict__ order,
++                       Dsv41Exl3WmmaBucket* __restrict__ tasks,
++                       int capacity, int height) {
++  __shared__ int count[kDsv41RouteExperts];
++  __shared__ int start[kDsv41RouteExperts + 1];
++  __shared__ int tile[kDsv41RouteExperts + 1];
++  const int tid = threadIdx.x;
++  for (int e = tid; e < experts; e += 256) count[e] = 0;
++  __syncthreads();
++  for (int i = tid; i < slots; i += 256) {
++    const int e = ids[i];
++    if (e >= 0 && e < experts) atomicAdd(&count[e], 1);
++  }
++  __syncthreads();
++  if (tid == 0) {
++    int offset = 0, next = 0;
++    for (int e = 0; e < experts; ++e) {
++      start[e] = offset;
++      offset += count[e];
++      tile[e] = next;
++      next += (count[e] + height - 1) / height;
++    }
++    start[experts] = offset;
++    tile[experts] = next;
++  }
++  __syncthreads();
++  for (int e = tid; e < experts; e += 256) {
++    for (int i = 0; i < count[e]; i += height) {
++      const int n = count[e] - i;
++      tasks[tile[e] + i / height] = {e, start[e] + i,
++                                     height < n ? height : n, 0};
++    }
++  }
++  for (int t = tile[experts] + tid; t < capacity; t += 256)
++    tasks[t] = {-1, 0, 0, 0};
++  __syncthreads();
++  for (int i = tid; i < slots; i += 256) {
++    const int e = ids[i];
++    const bool valid = e >= 0 && e < experts;
++    order[atomicAdd(&start[valid ? e : experts], 1)] = valid ? i : ~i;
++  }
++}
++
++// Pack gate/up input transforms in grouped order. src[token_row][in_dim] is
++// the FP32 FFN input; slot / topk selects the token row. Dropped routes zero
++// their row in drop_out (the chunk's down output plane, stride in_dim).
++__global__ void __launch_bounds__(256)
++Dsv41PackUpKernel(const int32_t* __restrict__ ids,
++                  const int32_t* __restrict__ order,
++                  const float* __restrict__ src, int slots, int topk, int dim,
++                  const void* const* base_table,
++                  const ds41_v41_exl3_record_desc* raw_descs,
++                  __half* __restrict__ xh_a, __half* __restrict__ xh_b,
++                  float* __restrict__ drop_out) {
++  const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
++  const int blocks = dim >> 7;
++  const int row = w / blocks;
++  if (row >= slots) return;
++  const int slot = __builtin_amdgcn_readfirstlane(order[row]);
++  const int col = (w - row * blocks) * 128 + (threadIdx.x & 31) * 4;
++  if (slot < 0) {
++    if (drop_out != nullptr) {
++      float* dst = drop_out + static_cast<size_t>(~slot) * dim + col;
++#pragma unroll
++      for (int i = 0; i < 4; ++i) dst[i] = 0.0f;
++    }
++    return;
++  }
++  const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
++  if (e < 0) return;
++  const Dsv41Exl3RecordDesc* descs = RecordDescs(raw_descs);
++  const Exl3ProjView l1 = Exl3Proj(base_table, descs, e, kDsv41Exl3Gate);
++  const Exl3ProjView l3 = Exl3Proj(base_table, descs, e, kDsv41Exl3Up);
++  const int src_row = slot / topk;
++  const float* sr = src + static_cast<size_t>(src_row) * dim + col;
++  float s[4] = {sr[0], sr[1], sr[2], sr[3]};
++  if (l1.width_code > 0) {
++    __half sc[4];
++    LinScaleLane(UniformPtr(l1.in_scale), col, sc);
++    float v[4];
++    LinInLane<false, true>(s, sc, v);
++    __half* dst = xh_a + PackedIndex(row, col, slots);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i] * kHadNorm);
++  }
++  if (l3.width_code > 0) {
++    __half sc[4];
++    LinScaleLane(UniformPtr(l3.in_scale), col, sc);
++    float v[4];
++    LinInLane<false, true>(s, sc, v);
++    __half* dst = xh_b + PackedIndex(row, col, slots);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) dst[i] = __float2half(v[i] * kHadNorm);
++  }
++}
++
++// Fused clamped SwiGLU and down input transform from per-slot FP32 gate/up
++// rows into packed xh_down. mid_out, when non-null, receives the unrounded
++// FP32 SwiGLU rows at the original slot index (dropped slots zero); this is
++// the same contract as Dsv41VerifySwiGluKernel.
++__global__ void __launch_bounds__(256)
++Dsv41PackDownKernel(const int32_t* __restrict__ ids,
++                    const int32_t* __restrict__ order,
++                    const float* __restrict__ gate,
++                    const float* __restrict__ up,
++                    const float* __restrict__ route_w, int slots, int dim,
++                    float limit, int round_bf16,
++                    const void* const* base_table,
++                    const ds41_v41_exl3_record_desc* raw_descs,
++                    __half* __restrict__ xh_down,
++                    float* __restrict__ mid_out) {
++  const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
++  const int blocks = dim >> 7;
++  const int row = w / blocks;
++  if (row >= slots) return;
++  const int slot = __builtin_amdgcn_readfirstlane(order[row]);
++  const int col = (w - row * blocks) * 128 + (threadIdx.x & 31) * 4;
++  if (slot < 0) {
++    if (mid_out != nullptr) {
++      float* m = mid_out + static_cast<size_t>(~slot) * dim + col;
++#pragma unroll
++      for (int i = 0; i < 4; ++i) m[i] = 0.0f;
++    }
++    return;
++  }
++  const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
++  if (e < 0) return;
++  const Dsv41Exl3RecordDesc* descs = RecordDescs(raw_descs);
++  const Exl3ProjView lin = Exl3Proj(base_table, descs, e, kDsv41Exl3Down);
++  if (__builtin_amdgcn_readfirstlane(lin.width_code) <= 0) return;
++  const size_t idx = static_cast<size_t>(slot) * dim + col;
++  const float rw = (route_w != nullptr) ? route_w[slot] : 1.0f;
++  float s[4];
++#pragma unroll
++  for (int i = 0; i < 4; ++i) {
++    float gv = gate[idx + i];
++    float uv = up[idx + i];
++    if (limit > 0.0f) {
++      uv = fminf(fmaxf(uv, -limit), limit);
++      gv = fminf(gv, limit);
++    }
++    const float silu = gv / (1.0f + expf(-gv));
++    const float h = silu * uv;
++    const float v = (route_w != nullptr) ? rw * h : h;
++    if (mid_out != nullptr) mid_out[idx + i] = v;
++    s[i] = round_bf16 ? RoundBf16Bits(v) : v;
++  }
++  __half sc[4];
++  LinScaleLane(UniformPtr(lin.in_scale), col, sc);
++  float vout[4];
++  LinInLane<false, true>(s, sc, vout);
++  __half* dst = xh_down + PackedIndex(row, col, slots);
++#pragma unroll
++  for (int i = 0; i < 4; ++i) dst[i] = __float2half(vout[i] * kHadNorm);
++}
++
++// One task's WMMA projection plus the fused row exchange and output WHT128.
++// The GEMM row range is the task's packed-row span [first, end); results are
++// written to the original slot index order[packed_row]. Uses the unstriped
++// sidecar layout: column block b lives at b * A tiles.
++template <int K, int RM>
++__device__ __forceinline__ void Dsv41PackedProject(
++    const Exl3ProjView& lin, const uint16_t* x, int in_dim, int out_dim,
++    int rows, int first, int end, const int* order, int round_bf16,
++    float* out, float* stage) {
++  const int b0 = blockIdx.x * 8;
++  const Exl3GemmJob job{UniformPtr(lin.tiles),
++                        reinterpret_cast<const __half*>(x),
++                        nullptr,
++                        nullptr,
++                        in_dim,
++                        out_dim,
++                        end,
++                        1,
++                        K,
++                        rows,
++                        0};
++  const Exl3GemmItem item{0, 0, first, b0};
++  GemmF8 accum[2 * RM];
++  PrefillWideBody<K, RM, 2, true, true, true>(
++      job, item, reinterpret_cast<uint32_t*>(stage), accum);
++  const int wave = threadIdx.x >> 5;
++  const int lane = threadIdx.x & 31;
++  const int col = b0 * 16 + lane * 4;
++  __half sc[4];
++  LinScaleLane(UniformPtr(lin.out_scale), col, sc);
++#pragma unroll
++  for (int r = 0; r < RM; ++r) {
++    const int r0 = first + r * 16;
++    if (r0 >= end) break;
++    GemmGroupSync();
++#pragma unroll
++    for (int n = 0; n < 2; ++n) {
++#pragma unroll
++      for (int z = 0; z < 8; ++z)
++        stage[(2 * z + (lane >> 4)) * kFusedPad + (wave * 2 + n) * 16 +
++              (lane & 15)] = accum[n * RM + r][z];
++    }
++    GemmGroupSync();
++#pragma unroll
++    for (int j = 0; j < 4; ++j) {
++      const int lr = wave * 4 + j;
++      if (r0 + lr >= end) break;
++      const int row = order[r0 + lr];
++      if (row < 0) continue;
++      float v[4];
++      LinOutLane<true>(stage + lr * kFusedPad + lane * 4, sc, v);
++      const size_t base = static_cast<size_t>(row) * out_dim + col;
++#pragma unroll
++      for (int i = 0; i < 4; ++i)
++        out[base + i] = round_bf16 ? RoundBf16Bits(v[i]) : v[i];
++    }
++  }
++}
++
++// Grouped WMMA projection over expert tasks. Height is the tile height the
++// tasks were built with (32 or 128): the 128-row instantiation handles
++// buckets with 33..128 rows, and the 32-row instantiation handles 1..32.
++template <int K, int Height>
++__global__ void __launch_bounds__(128)
++Dsv41RouteProjectKernel(const void* const* base_table,
++                        const ds41_v41_exl3_record_desc* raw_descs,
++                        const Dsv41Exl3WmmaBucket* __restrict__ tasks,
++                        const int32_t* __restrict__ order,
++                        const uint16_t* __restrict__ x, int slots, int kind,
++                        int in_dim, int out_dim, int round_bf16,
++                        float* __restrict__ out) {
++  const Dsv41Exl3WmmaBucket tile = tasks[blockIdx.y];
++  constexpr int kMinRows =
++      Height == kDsv41RouteRowsSmall ? 0 : kDsv41RouteRowsSmall;
++  if (tile.count <= kMinRows || tile.count > Height) return;
++  const int e = tile.expert_id;
++  if (e < 0) return;
++  const Dsv41Exl3RecordDesc* descs = RecordDescs(raw_descs);
++  const Exl3ProjView lin = Exl3Proj(base_table, descs, e, kind);
++  const int width_code = __builtin_amdgcn_readfirstlane(lin.width_code);
++  if (width_code <= 0) return;
++  alignas(16) __shared__ float stage[16 * kFusedPad];
++  auto project = [&]<int Width>() {
++    Dsv41PackedProject<Width, Height / 16>(
++        lin, x, in_dim, out_dim, slots, tile.start, tile.start + tile.count,
++        order, round_bf16, out, stage);
++  };
++  if constexpr (K != 0) {
++    if (width_code != K) return;
++    project.template operator()<K>();
++  } else {
++    // Each grouped tile contains one expert. Dispatch once per workgroup
++    // rather than launching a full grid per width for mixed-K layers.
++    switch (width_code) {
++      case 1: project.template operator()<1>(); break;
++      case 15: project.template operator()<15>(); break;
++      case 2: project.template operator()<2>(); break;
++      case 25: project.template operator()<25>(); break;
++      default: break;
++    }
++  }
++}
++
++}  // namespace
++
++extern "C" int ds41_v41_exl3_moe_group_routes(
++    const int32_t* ids, uint32_t total_slots, uint32_t n_experts,
++    ds41_v41_exl3_wmma_bucket* tasks, int32_t* order, uint32_t capacity,
++    uint32_t height) {
++  if (!ids || !tasks || !order || total_slots == 0 || n_experts == 0 ||
++      n_experts > static_cast<uint32_t>(kDsv41RouteExperts) ||
++      (height != static_cast<uint32_t>(kDsv41RouteRowsSmall) &&
++       height != static_cast<uint32_t>(kDsv41RouteRowsWide))) {
++    return 1;
++  }
++  if (capacity < TileCapacity(total_slots, n_experts, height)) return 1;
++  hipLaunchKernelGGL(Dsv41GroupRoutesKernel, dim3(1), dim3(256), 0, nullptr,
++                     ids, static_cast<int>(total_slots),
++                     static_cast<int>(n_experts), order,
++                     reinterpret_cast<Dsv41Exl3WmmaBucket*>(tasks),
++                     static_cast<int>(capacity), static_cast<int>(height));
++  return LaunchOk("group_routes");
++}
++
++extern "C" int ds41_v41_exl3_moe_pack_up(
++    const int32_t* ids, const int32_t* order, const float* src,
++    uint32_t total_slots, uint32_t topk, uint32_t in_dim,
++    const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
++    uint16_t* xh_a, uint16_t* xh_b, float* drop_out) {
++  if (!ids || !order || !src || !base_table || !descs || !xh_a || !xh_b ||
++      total_slots == 0 || topk == 0 || in_dim == 0 || (in_dim & 127) != 0) {
++    return 1;
++  }
++  const uint64_t total =
++      static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(in_dim >> 7);
++  hipLaunchKernelGGL(Dsv41PackUpKernel,
++                     dim3(static_cast<unsigned>((total + 7) / 8)), dim3(256),
++                     0, nullptr, ids, order, src, static_cast<int>(total_slots),
++                     static_cast<int>(topk), static_cast<int>(in_dim),
++                     base_table, descs, reinterpret_cast<__half*>(xh_a),
++                     reinterpret_cast<__half*>(xh_b), drop_out);
++  return LaunchOk("pack_up");
++}
++
++extern "C" int ds41_v41_exl3_moe_pack_down(
++    const int32_t* ids, const int32_t* order, const float* gate,
++    const float* up, const float* route_w, uint32_t total_slots,
++    uint32_t inter_dim, float limit, int round_bf16,
++    const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
++    uint16_t* xh_down, float* mid_out) {
++  if (!ids || !order || !gate || !up || !base_table || !descs || !xh_down ||
++      total_slots == 0 || inter_dim == 0 || (inter_dim & 127) != 0) {
++    return 1;
++  }
++  const uint64_t total =
++      static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(inter_dim >> 7);
++  hipLaunchKernelGGL(Dsv41PackDownKernel,
++                     dim3(static_cast<unsigned>((total + 7) / 8)), dim3(256),
++                     0, nullptr, ids, order, gate, up, route_w,
++                     static_cast<int>(total_slots),
++                     static_cast<int>(inter_dim), limit, round_bf16 ? 1 : 0,
++                     base_table, descs, reinterpret_cast<__half*>(xh_down),
++                     mid_out);
++  return LaunchOk("pack_down");
++}
++
++extern "C" int ds41_v41_exl3_moe_grouped_project(
++    int uniform_width, uint32_t height, int kind, int round_bf16,
++    const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
++    const ds41_v41_exl3_wmma_bucket* tasks, const int32_t* order,
++    const uint16_t* xh, uint32_t total_slots, uint32_t in_dim,
++    uint32_t out_dim, uint32_t capacity, float* out) {
++  if (!base_table || !descs || !tasks || !order || !xh || !out ||
++      total_slots == 0 || in_dim == 0 || out_dim == 0 || (in_dim & 127) != 0 ||
++      (out_dim & 127) != 0 || capacity == 0 || kind < 0 || kind > 2 ||
++      (height != static_cast<uint32_t>(kDsv41RouteRowsSmall) &&
++       height != static_cast<uint32_t>(kDsv41RouteRowsWide))) {
++    return 1;
++  }
++  if (uniform_width != 0 && !SupportedRoutedWidth(uniform_width)) return 1;
++  const dim3 grid(static_cast<unsigned>(out_dim >> 7),
++                  static_cast<unsigned>(capacity));
++  const Dsv41Exl3WmmaBucket* tb =
++      reinterpret_cast<const Dsv41Exl3WmmaBucket*>(tasks);
++  auto launch = [&]<int K>() -> bool {
++    if (height == static_cast<uint32_t>(kDsv41RouteRowsWide)) {
++      hipLaunchKernelGGL((Dsv41RouteProjectKernel<K, kDsv41RouteRowsWide>),
++                         grid, dim3(128), 0, nullptr, base_table, descs, tb,
++                         order, xh, static_cast<int>(total_slots), kind,
++                         static_cast<int>(in_dim), static_cast<int>(out_dim),
++                         round_bf16 ? 1 : 0, out);
++    }
++    hipLaunchKernelGGL((Dsv41RouteProjectKernel<K, kDsv41RouteRowsSmall>),
++                       grid, dim3(128), 0, nullptr, base_table, descs, tb,
++                       order, xh, static_cast<int>(total_slots), kind,
++                       static_cast<int>(in_dim), static_cast<int>(out_dim),
++                       round_bf16 ? 1 : 0, out);
++    return true;
++  };
++  switch (uniform_width) {
++    case 0: (void)launch.template operator()<0>(); break;
++    case 1: (void)launch.template operator()<1>(); break;
++    case 15: (void)launch.template operator()<15>(); break;
++    case 2: (void)launch.template operator()<2>(); break;
++    case 25: (void)launch.template operator()<25>(); break;
++    default: return 1;
++  }
++  return LaunchOk("grouped_project");
++}
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h	2026-12-23 13:50:59.059465286 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h	2026-12-23 13:50:59.060100606 -0600
+@@ -188,6 +188,14 @@
+   int32_t slots[8];
+   int32_t reserved[2];
+ } ds41_v41_exl3_small_bucket;
++/* One grouped-prefill expert task (S7): expert_id, first packed row in the
++ * grouped order (row positions, not route slot ids), and row count. */
++typedef struct ds41_v41_exl3_wmma_bucket {
++  int32_t expert_id;
++  int32_t start;
++  int32_t count;
++  int32_t reserved;
++} ds41_v41_exl3_wmma_bucket;
+ 
+ /* Per-slot input transform. is_down == 0 transforms src[slot / topk] with
+  * gate in_scale into xh_a[slot] and up in_scale into xh_b[slot]; is_down == 1
+@@ -277,6 +285,51 @@
+                        const uint16_t* xh, uint32_t in_dim, uint32_t out_dim,
+                        uint32_t rows, float* partial);
+ 
++/* Grouped WMMA EXL3 prefill (S7; ported from Crucible v0.53.0
++ * prefill_wmma.h). The pipeline matches the opt-in FP32 lane:
++ *   group_routes -> pack_up -> grouped_project gate,up ->
++ *   pack_down (SwiGLU + down input transform) -> grouped_project down.
++ * Buffers are per route slot [slot][dim] FP32; packed inputs are column-block
++ * major [dim/16][slots][16] F16. Dropped route slots (ids < 0) get zero down
++ * output rows from pack_up and zero SwiGLU mid rows from pack_down. */
++/* Build expert tasks and the packed-row order permutation. ids[0..slots) are
++ * route expert ids (negative = dropped); tasks must hold at least
++ * Dsv41RouteTileCapacity(slots, experts, height) entries and order `slots`
++ * ints. height is 32 or 128 (Crucible wide-MoE tile height). */
++int ds41_v41_exl3_moe_group_routes(
++    const int32_t* ids, uint32_t total_slots, uint32_t n_experts,
++    ds41_v41_exl3_wmma_bucket* tasks, int32_t* order, uint32_t capacity,
++    uint32_t height);
++/* Pack gate/up input transforms in grouped order into xh_a/xh_b. drop_out
++ * (F32, stride in_dim) is the chunk's down output buffer: dropped slots are
++ * written as zeros there, matching Crucible's PackRoutes<false>. */
++int ds41_v41_exl3_moe_pack_up(
++    const int32_t* ids, const int32_t* order, const float* src,
++    uint32_t total_slots, uint32_t topk, uint32_t in_dim,
++    const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
++    uint16_t* xh_a, uint16_t* xh_b, float* drop_out);
++/* Fused clamped SwiGLU + down input transform from per-slot FP32 gate/up
++ * rows into packed xh_down. When mid_out is non-null also writes the
++ * unrounded FP32 SwiGLU rows at the original slot index (dropped slots zero). */
++int ds41_v41_exl3_moe_pack_down(
++    const int32_t* ids, const int32_t* order, const float* gate,
++    const float* up, const float* route_w, uint32_t total_slots,
++    uint32_t inter_dim, float limit, int round_bf16,
++    const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
++    uint16_t* xh_down, float* mid_out);
++/* Grouped WMMA projection for kind 0 gate/w1, 1 up/w3, 2 down/w2. Writes F32
++ * (or BF16-rounded F32 when round_bf16) per-slot outputs out[slot][out_dim].
++ * uniform_width 0 selects per-task width-code dispatch (mixed-K layers); a
++ * width code in {1,15,2,25} instantiates that width only. height 128 launches
++ * the wide 128-row tile and the 32-row tile (short buckets); height 32 runs
++ * only the 32-row tile. */
++int ds41_v41_exl3_moe_grouped_project(
++    int uniform_width, uint32_t height, int kind, int round_bf16,
++    const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
++    const ds41_v41_exl3_wmma_bucket* tasks, const int32_t* order,
++    const uint16_t* xh, uint32_t total_slots, uint32_t in_dim,
++    uint32_t out_dim, uint32_t capacity, float* out);
++
+ /* Batched dense projections (Q5_K, Q6_K, Q8_0, MXFP8) on the FP16 matrix cores: for
+  * each group z < groups, out[t, z m + r] = W_z[r] . x[t, z k : z k + k] over n
+  * tokens, W_z the z-th [m][k] matrix stored back to back; x rows hold groups *
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/exl3_common.h b/src/models/deepseek41flash/kernels/rocm/exl3_common.h
+--- a/src/models/deepseek41flash/kernels/rocm/exl3_common.h	2026-12-23 13:50:59.062450743 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/exl3_common.h	2026-12-23 13:50:59.063123343 -0600
+@@ -645,4 +645,141 @@
+   else if (j.K == 6) Exl3GemmBody<6, RM, LDS, STAGE_X, PF, REGISTER_A, PACKED_X, SKIP_PAD_RM, STRICT_A_ORDER>(j, it, ws);
+ }
+ 
++// ---------------------------------------------------------------------------
++// Grouped prefill WMMA body (S7; Crucible v0.53.0 engine/exl3/prefill_linear.h)
++// ---------------------------------------------------------------------------
++
++// Packed GEMM input [I/16][R][16]: one k block of all rows is contiguous, so
++// a wave's A fragment is one 512-byte read instead of 16 row-strided reads.
++__device__ __forceinline__ size_t PackedIndex(int r, int c, int R) {
++  return ((size_t)(c >> 4) * R + r) * 16 + (c & 15);
++}
++
++// Fused output rows per 128-column block and the padded row pitch of the LDS
++// exchange after the GEMM: 16 row groups x 8 column tiles + 4 floats pad.
++constexpr int kFusedWaves = 8;
++constexpr int kFusedPad = 16 * kFusedWaves + 4;
++
++// Packed GEMM body: NB column tiles per wave, so each A fragment feeds NB
++// WMMAs and the A loads of a k step are issued before its trellis decode,
++// which then hides their latency. Every output tile sees the same WMMA
++// sequence as Exl3GemmBody. PACKED_X input is [I/16][Xrows][16]; row tiles
++// past M are skipped through the raw-buffer OOB offset. With keep, the
++// accumulators go to keep[n * RM + r] instead of partial. This is the
++// unstriped sidecar column layout (tile b is at b * A); FRONT ordering,
++// HALF_OUT and striped column packets are not needed for the routed sidecar.
++template <int K, int RM, int NB, bool EARLY_A = true, bool SKIP = true,
++          bool ORDER = SKIP>
++__device__ __forceinline__ void PrefillWideBody(
++    const Exl3GemmJob& j, const Exl3GemmItem& it, uint32_t* ws,
++    GemmF8* keep = nullptr) {
++  constexpr int T = TileDwords(K);
++  const int lane = threadIdx.x & 31;
++  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
++  const int b = it.b0 + wave * NB;
++  if (b * 16 >= j.O) return;
++  const int A = j.I / 16;
++  const LaneWindow<K> win(lane);
++  __amdgpu_buffer_rsrc_t rs[NB];
++#pragma unroll
++  for (int n = 0; n < NB; ++n)
++    rs[n] = StreamRsrc(j.tiles + (size_t)(b + n) * A * T, A * T * 4);
++  GemmF8 acc[NB][RM] = {};
++  const uint32_t xbytes = (uint32_t)j.Xrows * j.I * 2;
++  const auto xrs = StreamRsrc(reinterpret_cast<const uint32_t*>(j.x), xbytes);
++  const int astep = j.Xrows * 32;
++  uint32_t xo[RM];
++#pragma unroll
++  for (int r = 0; r < RM; ++r) {
++    const int row = it.m0 + r * 16 + (lane & 15);
++    xo[r] = row < j.M ? (uint32_t)row * 32 : xbytes;
++  }
++  uint32_t* w = ws + wave * kGemmWaveWords;
++  const int o0 = win.d0 * 4, o1 = ((win.d0 + 1) % T) * 4,
++            o2 = ((win.d0 + 2) % T) * 4;
++  uint32_t raw[NB][3];
++#pragma unroll
++  for (int n = 0; n < NB; ++n) {
++    raw[n][0] = __builtin_amdgcn_raw_buffer_load_b32(rs[n], o0, 0, 0);
++    raw[n][1] = __builtin_amdgcn_raw_buffer_load_b32(rs[n], o1, 0, 0);
++    raw[n][2] =
++        K >= 5 ? __builtin_amdgcn_raw_buffer_load_b32(rs[n], o2, 0, 0) : 0u;
++  }
++  for (int a = 0; a < A; ++a) {
++    GemmH16 afr[RM];
++    auto load_a = [&] {
++#pragma unroll
++      for (int r = 0; r < RM; ++r) {
++        if (SKIP && it.m0 + r * 16 >= j.M) break;
++        afr[r] = GemmAFragment<false>(xrs, xo[r], a, nullptr, 0, astep);
++      }
++      // Keeps the A loads ahead of the weight refills (and, with EARLY_A,
++      // the decode).
++      if constexpr (ORDER) asm volatile("" ::: "memory");
++    };
++    if constexpr (EARLY_A) load_a();
++    const int next = (a + 1) * T * 4;
++    GemmH16 bfs[EARLY_A ? 1 : NB];
++    if constexpr (!EARLY_A) {
++      // Exl3GemmBody's order: decode and exchange first, then A, then refill.
++      uint32_t wv[NB][3];
++#pragma unroll
++      for (int n = 0; n < NB; ++n) {
++        wv[n][0] = raw[n][0];
++        wv[n][1] = raw[n][1];
++        wv[n][2] = raw[n][2];
++        __half2 p[4];
++        DecodeLane<K, kMulTrue16>(wv[n][0], wv[n][1], wv[n][2], win.shift, p);
++        bfs[n] = GemmBFragment<true>(p, w, lane);
++      }
++      load_a();
++    }
++#pragma unroll
++    for (int n = 0; n < NB; ++n) {
++      const uint32_t w0 = raw[n][0], w1 = raw[n][1], w2 = raw[n][2];
++      raw[n][0] = __builtin_amdgcn_raw_buffer_load_b32(rs[n], o0 + next, 0, 0);
++      raw[n][1] = __builtin_amdgcn_raw_buffer_load_b32(rs[n], o1 + next, 0, 0);
++      if constexpr (K >= 5)
++        raw[n][2] = __builtin_amdgcn_raw_buffer_load_b32(rs[n], o2 + next, 0, 0);
++      GemmH16 bf;
++      if constexpr (EARLY_A) {
++        __half2 p[4];
++        DecodeLane<K, kMulTrue16>(w0, w1, w2, win.shift, p);
++        bf = GemmBFragment<true>(p, w, lane);
++      } else {
++        bf = bfs[n];
++      }
++#pragma unroll
++      for (int r = 0; r < RM; ++r) {
++        if (SKIP && it.m0 + r * 16 >= j.M) break;
++        acc[n][r] =
++            __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(afr[r], bf, acc[n][r]);
++      }
++    }
++  }
++  if (keep) {
++#pragma unroll
++    for (int n = 0; n < NB; ++n)
++#pragma unroll
++      for (int r = 0; r < RM; ++r) keep[n * RM + r] = acc[n][r];
++    return;
++  }
++  const auto ps = StreamRsrc(reinterpret_cast<const uint32_t*>(j.partial),
++                             (uint32_t)j.M * j.O * 4);
++#pragma unroll
++  for (int n = 0; n < NB; ++n) {
++    const uint32_t po =
++        ((uint32_t)(it.m0 + lane / 16) * j.O + (b + n) * 16 + (lane & 15)) * 4;
++#pragma unroll
++    for (int r = 0; r < RM; ++r) {
++      if (SKIP && it.m0 + r * 16 >= j.M) break;
++#pragma unroll
++      for (int z = 0; z < 8; ++z)
++        __builtin_amdgcn_raw_buffer_store_b32(
++            __float_as_uint(acc[n][r][z]), ps,
++            po + (uint32_t)(r * 16 + 2 * z) * j.O * 4, 0, 0);
++    }
++  }
++}
++
+ }  // namespace ds41::exl3
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepseek41flash/runtime/exl3_format.h
+--- a/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-23 13:50:59.067844397 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-23 13:50:59.068298885 -0600
+@@ -43,7 +43,7 @@
+ #endif
+ 
+ #if defined(__HIPCC__) || defined(__HIP__)
+-#define DS41_EXL3_HD __host__ __device__ __attribute__((always_inline))
++#define DS41_EXL3_HD inline __host__ __device__ __attribute__((always_inline))
+ #else
+ #define DS41_EXL3_HD inline __attribute__((always_inline))
+ #endif
+diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deepseek41flash/runtime/v41_decode.cpp
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 13:50:59.070378692 -0600
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 13:50:59.070912360 -0600
+@@ -459,6 +459,10 @@
+      multi-row GEMV dispatch (S6). */
+   ds41_v41_exl3_small_bucket* exl3_buckets = nullptr;
+   int32_t* exl3_n_unique = nullptr;
++  /* Grouped WMMA prefill tasks and packed-row order permutation (S7), sized
++   * for exl3_chunk_rows * 6 route slots; task capacity is <= slots. */
++  ds41_v41_exl3_wmma_bucket* exl3_group_tasks = nullptr;
++  int32_t* exl3_group_order = nullptr;
+   float *sg = nullptr, *su = nullptr, *sm = nullptr, *sd = nullptr;
+   float *engram_in = nullptr, *engram_kv = nullptr, *logits = nullptr;
+   /* Pinned staging for the Engram rows of a batch (capacity rows), per
+@@ -2526,9 +2530,9 @@
+  * the projection offsets and width codes. FP32 intermediates stay in
+  * d->mid6 (narrow/non-split) or the chunk scratch (split wide passes) and
+  * d->down6; the output epilogues default to FP32 and can be switched to BF16
+- * rounding with DS41_EXL3_ROUND_BF16=1 for A/B parity. S5 first pass uses a
+- * blocking prepare (no overlap callback) and exact per-slot GEMV for multi-row
+- * batches; S6 adds multi-row/verify kernels and overlap. */
++ * rounding with DS41_EXL3_ROUND_BF16=1 for A/B parity. n=2..16 use the S6
++ * verify/multi-row paths; n>16 uses the S7 grouped WMMA prefill pipeline
++ * (DS41_EXL3_GROUPED=0 selects the exact-GEMV fallback for A/B parity). */
+ bool exl3_moe(ds41_decoder* d, uint32_t il, uint32_t n, int used, bool small,
+               bool side_router, const uint16_t* shared_x16,
+               const int32_t* ranked, uint32_t ranks, bool split_wide) {
+@@ -2536,6 +2540,10 @@
+     const char* e = std::getenv("DS41_EXL3_ROUND_BF16");
+     return e && e[0] == '1';
+   }();
++  static const bool grouped_enabled = [] {
++    const char* e = std::getenv("DS41_EXL3_GROUPED");
++    return e == nullptr || e[0] != '0';
++  }();
+   ds41_expert_store* store = d->engine->expert_store;
+   const ds41_layer_weights* l = &d->engine->weights->layer[il];
+   const uint32_t ff = (uint32_t)l->ffn_gate_exps->dim[1];
+@@ -2548,6 +2556,7 @@
+   if (!widths || !descs || widths->gate_up == 0 || widths->down == 0 ||
+       ff != DS41_N_FF_EXP || dim_out != kDim || !d->exl3_xh_a ||
+       !d->exl3_xh_b || !d->exl3_part_a || !d->exl3_part_b ||
++      !d->exl3_group_tasks || !d->exl3_group_order ||
+       d->exl3_chunk_rows == 0)
+     return false;
+   /* The shared expert runs on the null stream while Prepare waits for the
+@@ -2600,6 +2609,15 @@
+       (uint64_t)n * (uint64_t)used * (uint64_t)ff <= d->exl3_part_cap;
+   const bool use_multi = multi_path && verify_eligible;
+   const bool use_verify = verify_eligible && !use_multi;
++  /* Rows 17+ (prefill / short-batch) use grouped WMMA tiles of expert buckets
++   * (S7). Rows 9..16 keep the S6 verify path; rows 17..63 fit one chunk here
++   * and use the 32-row tile height (Crucible's wide-MoE range). Ineligible
++   * layers (including DS41_EXL3_GROUPED=0) keep the chunked exact fallback. */
++  const uint32_t n_experts = n_expert(d);
++  const bool grouped_layer =
++      grouped_enabled && n > kExl3VerifyMaxRows && widths->Fast() &&
++      (ff & 127) == 0 && (dim_out & 127) == 0 &&
++      n_experts <= (uint32_t)ds41::exl3::kDsv41RouteExperts;
+   for (uint32_t r0 = 0; r0 < n;) {
+     const uint32_t rc = std::min<uint32_t>(chunk_cap, n - r0);
+     const uint32_t slots = rc * (uint32_t)used;
+@@ -2610,6 +2628,53 @@
+         d->down6 + (uint64_t)r0 * used * dim_out;
+     float* mid_dst = use_mid6 ? d->mid6 + (uint64_t)r0 * used * ff
+                               : d->exl3_part_a;
++    if (grouped_layer && rc > kExl3VerifyMaxRows) {
++      const int height = widths->Fast()
++                             ? ds41::exl3::Dsv41RouteHeightFor(
++                                   true, (int)slots, (int)n_experts)
++                             : ds41::exl3::kDsv41RouteRowsSmall;
++      const uint32_t capacity = (uint32_t)ds41::exl3::Dsv41RouteTileCapacity(
++          (int)slots, (int)n_experts, height);
++      const uint32_t max_slots = chunk_cap * (uint32_t)used;
++      if (capacity > max_slots || slots > max_slots) return false;
++      auto* tasks = reinterpret_cast<ds41_v41_exl3_wmma_bucket*>(
++          d->exl3_group_tasks);
++      int32_t* order = d->exl3_group_order;
++      if (ds41_v41_exl3_moe_group_routes(
++              ids, slots, n_experts, tasks, order, capacity,
++              (uint32_t)height) != 0)
++        return false;
++      if (ds41_v41_exl3_moe_pack_up(
++              ids, order, src, slots, (uint32_t)used, kDim, table, descs,
++              d->exl3_xh_a, d->exl3_xh_b, down_dst) != 0)
++        return false;
++      const int up_width = widths->up_mask ? 0 : widths->gate_up;
++      if (ds41_v41_exl3_moe_grouped_project(
++              up_width, (uint32_t)height, /*kind=*/0, round_bf16 ? 1 : 0,
++              table, descs, tasks, order, d->exl3_xh_a, slots, kDim, ff,
++              capacity, d->exl3_part_a) != 0)
++        return false;
++      if (ds41_v41_exl3_moe_grouped_project(
++              up_width, (uint32_t)height, /*kind=*/1, round_bf16 ? 1 : 0,
++              table, descs, tasks, order, d->exl3_xh_b, slots, kDim, ff,
++              capacity, d->exl3_part_b) != 0)
++        return false;
++      float* mid_out =
++          use_mid6 ? (d->mid6 + (uint64_t)r0 * used * ff) : nullptr;
++      if (ds41_v41_exl3_moe_pack_down(
++              ids, order, d->exl3_part_a, d->exl3_part_b, weights, slots, ff,
++              kSwigluLimit, round_bf16 ? 1 : 0, table, descs, d->exl3_xh_a,
++              mid_out) != 0)
++        return false;
++      const int down_width = widths->down_mask ? 0 : widths->down;
++      if (ds41_v41_exl3_moe_grouped_project(
++              down_width, (uint32_t)height, /*kind=*/2, round_bf16 ? 1 : 0,
++              table, descs, tasks, order, d->exl3_xh_a, slots, ff, dim_out,
++              capacity, down_dst) != 0)
++        return false;
++      r0 += rc;
++      continue;
++    }
+     if (use_verify) {
+       if (ds41_v41_exl3_moe_group_small_rows(
+               ids, slots, d->exl3_buckets, d->exl3_n_unique,
+@@ -4024,12 +4089,15 @@
+     const uint64_t min_up_split =
+         20ull * DS41_N_EXPERT_USED * DS41_N_FF_EXP;
+     fixed += slots * kDim * sizeof(uint16_t) * 2 +
+-             (std::max(slots * kDim, min_up_split) +
++             (std::max(slots * kDim,
++                       std::max(slots * DS41_N_FF_EXP, min_up_split)) +
+               std::max(slots * DS41_N_FF_EXP, min_up_split)) *
+                  sizeof(float) +
+              static_cast<uint64_t>(ds41::exl3::kDsv41GroupSlots) *
+                  sizeof(ds41_v41_exl3_small_bucket) +
+-             sizeof(int32_t);
++             sizeof(int32_t) +
++             slots * sizeof(ds41_v41_exl3_wmma_bucket) +
++             slots * sizeof(int32_t);
+   }
+   size_t free_bytes = 0, total_bytes = 0;
+   bool ok = hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
+@@ -4055,7 +4123,9 @@
+         static_cast<uint64_t>(a.exl3_chunk_rows) * DS41_N_EXPERT_USED;
+     const uint64_t min_up_split =
+         20ull * DS41_N_EXPERT_USED * DS41_N_FF_EXP;
+-    const uint64_t part_a_count = std::max(slots * kDim, min_up_split);
++    const uint64_t part_a_count =
++        std::max(slots * kDim,
++                 std::max(slots * DS41_N_FF_EXP, min_up_split));
+     const uint64_t part_b_count =
+         std::max(slots * DS41_N_FF_EXP, min_up_split);
+     a.exl3_xh_a = alloc<uint16_t>(sh->device, slots * kDim);
+@@ -4068,8 +4138,11 @@
+                        static_cast<uint64_t>(ds41::exl3::kDsv41GroupSlots) *
+                            sizeof(ds41_v41_exl3_small_bucket)));
+     a.exl3_n_unique = alloc<int32_t>(sh->device, 1);
++    a.exl3_group_tasks = alloc<ds41_v41_exl3_wmma_bucket>(sh->device, slots);
++    a.exl3_group_order = alloc<int32_t>(sh->device, slots);
+     ok = ok && a.exl3_xh_a && a.exl3_xh_b && a.exl3_part_a &&
+-         a.exl3_part_b && a.exl3_buckets && a.exl3_n_unique;
++         a.exl3_part_b && a.exl3_buckets && a.exl3_n_unique &&
++         a.exl3_group_tasks && a.exl3_group_order;
+   }
+   /* An engine at its full default batch can run a long prompt in wider
+    * passes (DS41_WIDE_PREFILL_BATCH rows when streamed, kMaxBatch otherwise)
+diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deepseek41flash/tests/exl3_moe_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-23 13:50:59.072924319 -0600
++++ b/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-23 13:50:59.073494355 -0600
+@@ -1715,6 +1715,390 @@
+ }
+ 
+ // ---------------------------------------------------------------------------
++// Grouped WMMA prefill (S7): synthetic parity, rows 17..63, mixed/uniform K,
++// tile heights 32/128, dropped routes, FP32/BF16 epilogues.
++// ---------------------------------------------------------------------------
++
++bool FloatIsBf16Representable(float v) {
++  uint32_t bits = 0;
++  std::memcpy(&bits, &v, sizeof(bits));
++  if ((bits & 0x7f800000u) == 0x7f800000u && (bits & 0x007fffffu) != 0)
++    return true;  // NaN payloads are not compared
++  return (bits & 0x0000ffffu) == 0;
++}
++
++bool RunGroupedPrefillParity(int hidden, int inter, std::mt19937& rng) {
++  const int widths[4] = {1, 15, 2, 25};
++  auto run_case = [&](const std::vector<SynthExpert>& experts,
++                      const std::vector<int32_t>& ids, int topk,
++                      int uniform_width, bool round_bf16,
++                      int height_override, bool check_mid,
++                      const std::string& tag) -> bool {
++    const int slots = static_cast<int>(ids.size());
++    if (slots == 0 || slots % topk != 0) {
++      Check(false, tag + ": invalid slots");
++      return false;
++    }
++    const int rows = slots / topk;
++    const int n_experts = static_cast<int>(experts.size());
++    const int height =
++        height_override > 0
++            ? height_override
++            : Dsv41RouteHeightFor(true, slots, n_experts);
++    const uint32_t capacity = static_cast<uint32_t>(
++        Dsv41RouteTileCapacity(slots, n_experts, height));
++    DeviceLayer layer;
++    std::vector<std::vector<uint8_t>> bytes;
++    std::vector<Dsv41Exl3RecordDesc> descs;
++    for (const auto& ex : experts) {
++      bytes.push_back(ex.record);
++      descs.push_back(ex.desc);
++    }
++    if (!layer.Init(bytes, descs)) {
++      Check(false, tag + ": layer upload");
++      return false;
++    }
++    std::normal_distribution<float> normal(0.0f, 1.0f);
++    std::vector<float> x(static_cast<size_t>(rows) * hidden);
++    for (auto& v : x) v = normal(rng);
++    std::vector<float> route_w(static_cast<size_t>(slots));
++    for (auto& v : route_w) v = 0.25f + 0.75f * (rng() % 1000) / 1000.0f;
++
++    int32_t* d_ids = nullptr;
++    ds41_v41_exl3_wmma_bucket* d_tasks = nullptr;
++    int32_t* d_order = nullptr;
++    float* d_x = nullptr;
++    float* d_w = nullptr;
++    uint16_t* d_xh_a = nullptr;
++    uint16_t* d_xh_b = nullptr;
++    float* d_part_a = nullptr;
++    float* d_part_b = nullptr;
++    float* d_down = nullptr;
++    float* d_mid = nullptr;
++    bool alloc_ok = Upload(ids, &d_ids) && Upload(route_w, &d_w) &&
++                    Upload(x, &d_x);
++    alloc_ok = alloc_ok &&
++               hipMalloc(&d_tasks, static_cast<size_t>(capacity) *
++                                       sizeof(ds41_v41_exl3_wmma_bucket)) ==
++                   hipSuccess &&
++               hipMalloc(&d_order, static_cast<size_t>(slots) * sizeof(int32_t)) ==
++                   hipSuccess &&
++               hipMalloc(&d_xh_a, static_cast<size_t>(slots) * hidden * 2) ==
++                   hipSuccess &&
++               hipMalloc(&d_xh_b, static_cast<size_t>(slots) * hidden * 2) ==
++                   hipSuccess &&
++               hipMalloc(&d_part_a, static_cast<size_t>(slots) * inter * 4) ==
++                   hipSuccess &&
++               hipMalloc(&d_part_b, static_cast<size_t>(slots) * inter * 4) ==
++                   hipSuccess &&
++               hipMalloc(&d_down, static_cast<size_t>(slots) * hidden * 4) ==
++                   hipSuccess;
++    if (check_mid)
++      alloc_ok =
++          alloc_ok &&
++          hipMalloc(&d_mid, static_cast<size_t>(slots) * inter * 4) ==
++              hipSuccess;
++    if (!alloc_ok) {
++      Check(false, tag + ": alloc");
++      return false;
++    }
++    // Sentinels catch missing dropped-route zeroing.
++    {
++      std::vector<float> ones(static_cast<size_t>(slots) * hidden, 1.0f);
++      (void)hipMemcpy(d_down, ones.data(), ones.size() * 4,
++                      hipMemcpyHostToDevice);
++      if (check_mid) {
++        std::vector<float> mids(static_cast<size_t>(slots) * inter, 1.0f);
++        (void)hipMemcpy(d_mid, mids.data(), mids.size() * 4,
++                        hipMemcpyHostToDevice);
++      }
++    }
++    int rc = ds41_v41_exl3_moe_group_routes(
++        d_ids, static_cast<uint32_t>(slots),
++        static_cast<uint32_t>(n_experts), d_tasks, d_order, capacity,
++        static_cast<uint32_t>(height));
++    Check(rc == 0, tag + ": group_routes launch");
++    rc = ds41_v41_exl3_moe_pack_up(
++        d_ids, d_order, d_x, static_cast<uint32_t>(slots),
++        static_cast<uint32_t>(topk), static_cast<uint32_t>(hidden),
++        layer.table(), layer.descs(), d_xh_a, d_xh_b, d_down);
++    Check(rc == 0, tag + ": pack_up launch");
++    rc = ds41_v41_exl3_moe_grouped_project(
++        uniform_width, static_cast<uint32_t>(height), 0, round_bf16 ? 1 : 0,
++        layer.table(), layer.descs(), d_tasks, d_order, d_xh_a,
++        static_cast<uint32_t>(slots), static_cast<uint32_t>(hidden),
++        static_cast<uint32_t>(inter), capacity, d_part_a);
++    Check(rc == 0, tag + ": project gate launch");
++    rc = ds41_v41_exl3_moe_grouped_project(
++        uniform_width, static_cast<uint32_t>(height), 1, round_bf16 ? 1 : 0,
++        layer.table(), layer.descs(), d_tasks, d_order, d_xh_b,
++        static_cast<uint32_t>(slots), static_cast<uint32_t>(hidden),
++        static_cast<uint32_t>(inter), capacity, d_part_b);
++    Check(rc == 0, tag + ": project up launch");
++    rc = ds41_v41_exl3_moe_pack_down(
++        d_ids, d_order, d_part_a, d_part_b, d_w,
++        static_cast<uint32_t>(slots), static_cast<uint32_t>(inter), 10.0f,
++        round_bf16 ? 1 : 0, layer.table(), layer.descs(), d_xh_a, d_mid);
++    Check(rc == 0, tag + ": pack_down launch");
++    rc = ds41_v41_exl3_moe_grouped_project(
++        uniform_width, static_cast<uint32_t>(height), 2, round_bf16 ? 1 : 0,
++        layer.table(), layer.descs(), d_tasks, d_order, d_xh_a,
++        static_cast<uint32_t>(slots), static_cast<uint32_t>(inter),
++        static_cast<uint32_t>(hidden), capacity, d_down);
++    Check(rc == 0, tag + ": project down launch");
++
++    std::vector<float> got_gate, got_up, got_down, got_mid;
++    (void)Download(d_part_a, static_cast<size_t>(slots) * inter, &got_gate);
++    (void)Download(d_part_b, static_cast<size_t>(slots) * inter, &got_up);
++    (void)Download(d_down, static_cast<size_t>(slots) * hidden, &got_down);
++    if (check_mid)
++      (void)Download(d_mid, static_cast<size_t>(slots) * inter, &got_mid);
++
++    for (void* p : {static_cast<void*>(d_ids), static_cast<void*>(d_tasks),
++                    static_cast<void*>(d_order), static_cast<void*>(d_x),
++                    static_cast<void*>(d_w), static_cast<void*>(d_xh_a),
++                    static_cast<void*>(d_xh_b), static_cast<void*>(d_part_a),
++                    static_cast<void*>(d_part_b), static_cast<void*>(d_down),
++                    static_cast<void*>(d_mid)}) {
++      if (p) (void)hipFree(p);
++    }
++
++    bool ok = true;
++    auto check_vec = [&](const std::vector<float>& got,
++                         const std::vector<float>& ref,
++                         const std::string& label) {
++      if (!round_bf16) return WithinGpuTol(got, ref, label);
++      // BF16 epilogue: a 1-ULP difference in gate/up can cross a rounding
++      // boundary, and WHT spreads it over the row; use the documented BF16
++      // path tolerance (0.5% relative L2, 1.5% max) instead of the FP32 1e-3.
++      const DiffStats s = CompareF32(got, ref);
++      const double abs_tol = 1.5e-2 * std::max(1.0, s.ref_max);
++      if (s.max_abs > abs_tol || s.rel_l2 > 5e-3) {
++        std::fprintf(stderr,
++                     "FAIL: %s: max_abs=%.6g (tol %.6g) rel_l2=%.6g "
++                     "ref_max=%.6g\n",
++                     label.c_str(), s.max_abs, abs_tol, s.rel_l2,
++                     s.ref_max);
++        ++failures;
++        return false;
++      }
++      return true;
++    };
++    for (int s = 0; s < slots; ++s) {
++      const int e = ids[s];
++      if (e < 0) {
++        bool down_zero = true, mid_zero = true;
++        for (int i = 0; i < hidden; ++i)
++          if (got_down[static_cast<size_t>(s) * hidden + i] != 0.0f)
++            down_zero = false;
++        if (check_mid)
++          for (int i = 0; i < inter; ++i)
++            if (got_mid[static_cast<size_t>(s) * inter + i] != 0.0f)
++              mid_zero = false;
++        Check(down_zero && mid_zero,
++              tag + ": dropped route zero slot " + std::to_string(s));
++        ok = ok && down_zero && mid_zero;
++        continue;
++      }
++      const SynthExpert& ex = experts[e];
++      const int row = s / topk;
++      const float* xr = x.data() + static_cast<size_t>(row) * hidden;
++      const HostProj& pg = ex.p[kDsv41Exl3Gate];
++      const HostProj& pu = ex.p[kDsv41Exl3Up];
++      const HostProj& pd = ex.p[kDsv41Exl3Down];
++      std::vector<float> ref_g(inter), ref_u(inter);
++      HostMul1MatVec(pg.tiles.data(), pg.suh.data(), pg.svh.data(), nullptr, xr,
++                     hidden, inter, pg.width, ref_g.data(), true, round_bf16);
++      HostMul1MatVec(pu.tiles.data(), pu.suh.data(), pu.svh.data(), nullptr, xr,
++                     hidden, inter, pu.width, ref_u.data(), true, round_bf16);
++      std::vector<float> ref_mid(inter);
++      for (int i = 0; i < inter; ++i)
++        ref_mid[i] = HostSwiGluValue(ref_g[i], ref_u[i], route_w[s], 10.0f,
++                                     false);
++      std::vector<float> s_in(inter);
++      for (int i = 0; i < inter; ++i)
++        s_in[i] = round_bf16 ? RoundBf16(ref_mid[i]) : ref_mid[i];
++      std::vector<float> ref_down(hidden);
++      HostMul1MatVec(pd.tiles.data(), pd.suh.data(), pd.svh.data(), nullptr,
++                     s_in.data(), inter, hidden, pd.width, ref_down.data(), true,
++                     round_bf16);
++      auto slice = [](const std::vector<float>& v, int s, int dim) {
++        return std::vector<float>(v.begin() + static_cast<size_t>(s) * dim,
++                                  v.begin() + static_cast<size_t>(s + 1) * dim);
++      };
++      ok &= check_vec(slice(got_gate, s, inter), ref_g,
++                      tag + ": gate slot " + std::to_string(s));
++      ok &= check_vec(slice(got_up, s, inter), ref_u,
++                      tag + ": up slot " + std::to_string(s));
++      if (check_mid) {
++        ok &= check_vec(slice(got_mid, s, inter), ref_mid,
++                        tag + ": mid slot " + std::to_string(s));
++      }
++      ok &= check_vec(slice(got_down, s, hidden), ref_down,
++                      tag + ": down slot " + std::to_string(s));
++      if (round_bf16) {
++        bool repr = true;
++        for (int i = 0; i < inter; ++i) {
++          repr &= FloatIsBf16Representable(got_gate[static_cast<size_t>(s) * inter + i]);
++          repr &= FloatIsBf16Representable(got_up[static_cast<size_t>(s) * inter + i]);
++        }
++        for (int i = 0; i < hidden; ++i)
++          repr &= FloatIsBf16Representable(
++              got_down[static_cast<size_t>(s) * hidden + i]);
++        Check(repr, tag + ": BF16 epilogue rounding slot " + std::to_string(s));
++        ok = ok && repr;
++      }
++    }
++    return ok;
++  };
++
++  // Mixed-width layer (gate, up and down widths rotate across experts).
++  std::vector<SynthExpert> mixed;
++  for (int i = 0; i < 8; ++i) {
++    const int kg = widths[i % 4];
++    const int ku = widths[(i + 1) % 4];
++    const int kd = widths[(i + 2) % 4];
++    mixed.push_back(MakeSynthExpert(hidden, inter, kg, ku, kd, rng));
++  }
++  // Rows 17: height 32 with 8 synthetic experts (32 * 8 = 256 > 102 slots).
++  {
++    const int rows = 17, topk = 6, slots = rows * topk;
++    std::vector<int32_t> ids(static_cast<size_t>(slots));
++    for (int s = 0; s < slots; ++s)
++      ids[s] = (s % 13 == 5) ? -1 : ((s * 5 + (s / topk) * 3) % 8);
++    // Guarantee a repeated expert bucket and a dropped route.
++    ids[0] = 0;
++    ids[1] = 0;
++    ids[slots - 1] = -1;
++    run_case(mixed, ids, topk, 0, false, 0, true, "grouped mixed rows17 fp32");
++    run_case(mixed, ids, topk, 0, true, 0, true, "grouped mixed rows17 bf16");
++    run_case(mixed, ids, topk, 0, false, 0, false,
++             "grouped mixed rows17 no-mid");
++  }
++  // Rows 33: height 32, >32 routes to one expert splits into two tasks.
++  {
++    const int rows = 33, topk = 6, slots = rows * topk;
++    std::vector<int32_t> ids(static_cast<size_t>(slots));
++    for (int r = 0; r < rows; ++r) {
++      const int base = r * topk;
++      ids[base + 0] = 0;
++      ids[base + 1] = 0;
++      ids[base + 2] = 0;
++      ids[base + 3] = 1 + (r % 7);
++      ids[base + 4] = 1 + ((r + 3) % 7);
++      ids[base + 5] = (r % 11 == 4) ? -1 : (1 + ((r + 5) % 7));
++    }
++    run_case(mixed, ids, topk, 0, false, 0, true, "grouped mixed rows33 fp32");
++    run_case(mixed, ids, topk, 0, true, 0, true, "grouped mixed rows33 bf16");
++  }
++  // Rows 63: with 8 experts height 128 (63 * 6 = 378 >= 32 * 8); two
++  // heavy experts exceed 128 routes and split into 128 + remainder tasks.
++  {
++    const int rows = 63, topk = 6, slots = rows * topk;
++    std::vector<int32_t> ids(static_cast<size_t>(slots));
++    for (int r = 0; r < rows; ++r) {
++      const int base = r * topk;
++      ids[base + 0] = 0;
++      ids[base + 1] = 0;
++      ids[base + 2] = (r % 19 == 7) ? -1 : 0;
++      ids[base + 3] = 1;
++      ids[base + 4] = 1;
++      ids[base + 5] = (r % 17 == 3) ? -1 : 1;
++    }
++    run_case(mixed, ids, topk, 0, false, 0, true, "grouped mixed rows63 fp32");
++    run_case(mixed, ids, topk, 0, true, 0, true, "grouped mixed rows63 bf16");
++    // Explicit height 32 on a 17-row batch to exercise the split path there.
++    const int small_rows = 17, small_slots = small_rows * topk;
++    std::vector<int32_t> small(static_cast<size_t>(small_slots));
++    for (int r = 0; r < small_rows; ++r) {
++      for (int k = 0; k < topk; ++k) {
++        const int s = r * topk + k;
++        small[s] = (s % 17 == 9) ? -1 : ((k == 0 || k == 1) ? 3
++                                                        : (s * 3 + r) % 8);
++      }
++    }
++    run_case(mixed, small, topk, 0, false, 32, true,
++             "grouped mixed height32 split");
++  }
++  // Uniform width per layer, height 128 with 2 experts (32 * 2 = 64 <= 102):
++  // one 81-row bucket uses the 128-row tile, one 20-row bucket the 32-row tile.
++  for (int w : widths) {
++    std::vector<SynthExpert> uni;
++    uni.push_back(MakeSynthExpert(hidden, inter, w, w, w, rng));
++    uni.push_back(MakeSynthExpert(hidden, inter, w, w, w, rng));
++    const int rows = 17, topk = 6, slots = rows * topk;
++    std::vector<int32_t> ids(static_cast<size_t>(slots), 0);
++    for (int s = 0; s < 20; ++s) ids[s] = 1;
++    ids[slots - 1] = -1;
++    const bool bf16 = (w == 15);
++    run_case(uni, ids, topk, w, bf16, 0, true,
++             "grouped uniform K" + std::to_string(w) + " dp32/wide128");
++  }
++  // API validation fails closed.
++  {
++    std::vector<SynthExpert> uni;
++    uni.push_back(MakeSynthExpert(hidden, inter, 15, 15, 15, rng));
++    DeviceLayer layer;
++    if (layer.Init({uni[0].record}, {uni[0].desc})) {
++      int32_t *d_ids = nullptr, *d_order = nullptr;
++      ds41_v41_exl3_wmma_bucket* d_tasks = nullptr;
++      uint16_t* d_xh = nullptr;
++      float* d_out = nullptr;
++      const int slots = 6;
++      std::vector<int32_t> ids(slots, 0);
++      if (Upload(ids, &d_ids) &&
++          hipMalloc(&d_order, slots * sizeof(int32_t)) == hipSuccess &&
++          hipMalloc(&d_tasks, 8 * sizeof(ds41_v41_exl3_wmma_bucket)) ==
++              hipSuccess &&
++          hipMalloc(&d_xh, static_cast<size_t>(slots) * inter * 2) ==
++              hipSuccess &&
++          hipMalloc(&d_out, static_cast<size_t>(slots) * hidden * 4) ==
++              hipSuccess) {
++        Check(ds41_v41_exl3_moe_group_routes(
++                  d_ids, slots, 1, d_tasks, d_order, 8, 64) != 0,
++              "grouped rejects invalid height");
++        Check(ds41_v41_exl3_moe_group_routes(
++                  d_ids, slots, 1, d_tasks, d_order, 0, 32) != 0,
++              "grouped rejects small capacity");
++        Check(ds41_v41_exl3_moe_group_routes(
++                  d_ids, 0, 1, d_tasks, d_order, 8, 32) != 0,
++              "grouped rejects zero slots");
++        Check(ds41_v41_exl3_moe_pack_up(
++                  d_ids, d_order, d_out, slots, 0, hidden, layer.table(),
++                  layer.descs(), d_xh, d_xh, nullptr) != 0,
++              "grouped rejects zero topk");
++        Check(ds41_v41_exl3_moe_grouped_project(
++                  3, 32, 0, 0, layer.table(), layer.descs(), d_tasks, d_order,
++                  d_xh, slots, hidden, inter, 6, d_out) != 0,
++              "grouped rejects unsupported width");
++        Check(ds41_v41_exl3_moe_grouped_project(
++                  0, 32, 3, 0, layer.table(), layer.descs(), d_tasks, d_order,
++                  d_xh, slots, hidden, inter, 6, d_out) != 0,
++              "grouped rejects invalid kind");
++        Check(ds41_v41_exl3_moe_grouped_project(
++                  0, 64, 0, 0, layer.table(), layer.descs(), d_tasks, d_order,
++                  d_xh, slots, hidden, inter, 6, d_out) != 0,
++              "grouped project rejects invalid height");
++        // Mixed-K dispatcher works for a single uniform-width layer (K=15).
++        Check(ds41_v41_exl3_moe_group_routes(
++                  d_ids, slots, 1, d_tasks, d_order, 8, 32) == 0,
++              "grouped validation tasks launch");
++        Check(ds41_v41_exl3_moe_grouped_project(
++                  0, 32, 0, 0, layer.table(), layer.descs(), d_tasks, d_order,
++                  d_xh, slots, hidden, inter, 1, d_out) == 0,
++              "grouped mixed dispatcher handles single width");
++      }
++      for (void* p : {static_cast<void*>(d_ids), static_cast<void*>(d_order),
++                      static_cast<void*>(d_tasks), static_cast<void*>(d_xh),
++                      static_cast<void*>(d_out)}) {
++        if (p) (void)hipFree(p);
++      }
++    }
++  }
++  return true;
++}
++
++// ---------------------------------------------------------------------------
+ // Real Mia layer-0 sidecar parity
+ // ---------------------------------------------------------------------------
+ 
+@@ -2120,6 +2504,244 @@
+     }
+   }
+ 
++  // Real grouped WMMA prefill parity: 17 rows x 6 routes on layer 0, mixed
++  // widths and dropped routes, compared against the exact fallback pipeline
++  // (all slots) and the host oracle (representative slots).
++  {
++    const int rows = 17, topk = 6;
++    const int slots = rows * topk;
++    const std::vector<int> pool = experts;
++    std::vector<int32_t> g_ids(static_cast<size_t>(slots), -1);
++    for (int r = 0; r < rows; ++r) {
++      for (int k = 0; k < topk; ++k) {
++        const int s = r * topk + k;
++        if ((s * 7 + r) % 23 == 4)
++          g_ids[s] = -1;
++        else
++          g_ids[s] = pool[(r * 3 + k * 2 + (r / 2)) % pool.size()];
++      }
++    }
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::vector<float> gx(static_cast<size_t>(rows) * hidden);
++    for (auto& v : gx) v = nd(rng);
++    std::vector<float> gw(static_cast<size_t>(slots));
++    for (auto& v : gw) v = 0.25f + 0.75f * (rng() % 1000) / 1000.0f;
++    const int n_experts = manifest.experts_per_layer;
++    const int height = Dsv41RouteHeightFor(true, slots, n_experts);
++    Check(height == kDsv41RouteRowsSmall, "real grouped height 32");
++    const uint32_t capacity = static_cast<uint32_t>(
++        Dsv41RouteTileCapacity(slots, n_experts, height));
++    int32_t *d_gids = nullptr, *d_gorder = nullptr;
++    ds41_v41_exl3_wmma_bucket* d_gtasks = nullptr;
++    float *d_gx = nullptr, *d_gw = nullptr, *d_gpa = nullptr,
++          *d_gpb = nullptr, *d_gdown = nullptr, *d_gmid = nullptr,
++          *d_exact_down = nullptr;
++    uint16_t *d_ga = nullptr, *d_gb = nullptr;
++    bool ok = Upload(g_ids, &d_gids) && Upload(gw, &d_gw) &&
++              Upload(gx, &d_gx) &&
++              hipMalloc(&d_gorder, slots * sizeof(int32_t)) == hipSuccess &&
++              hipMalloc(&d_gtasks, capacity *
++                                       sizeof(ds41_v41_exl3_wmma_bucket)) ==
++                  hipSuccess &&
++              hipMalloc(&d_ga, static_cast<size_t>(slots) * hidden * 2) ==
++                  hipSuccess &&
++              hipMalloc(&d_gb, static_cast<size_t>(slots) * hidden * 2) ==
++                  hipSuccess &&
++              hipMalloc(&d_gpa, static_cast<size_t>(slots) * inter * 4) ==
++                  hipSuccess &&
++              hipMalloc(&d_gpb, static_cast<size_t>(slots) * inter * 4) ==
++                  hipSuccess &&
++              hipMalloc(&d_gdown, static_cast<size_t>(slots) * hidden * 4) ==
++                  hipSuccess &&
++              hipMalloc(&d_gmid, static_cast<size_t>(slots) * inter * 4) ==
++                  hipSuccess &&
++              hipMalloc(&d_exact_down,
++                        static_cast<size_t>(slots) * hidden * 4) ==
++                  hipSuccess;
++    Check(ok, "real grouped alloc");
++    if (ok) {
++      auto run_grouped = [&](bool bf16, float* mid_out) {
++        int rc2 = ds41_v41_exl3_moe_group_routes(
++            d_gids, slots, n_experts, d_gtasks, d_gorder, capacity, height);
++        Check(rc2 == 0, "real grouped routes launch");
++        rc2 = ds41_v41_exl3_moe_pack_up(
++            d_gids, d_gorder, d_gx, slots, topk, hidden, layer.table(),
++            layer.descs(), d_ga, d_gb, d_gdown);
++        Check(rc2 == 0, "real grouped pack_up launch");
++        rc2 = ds41_v41_exl3_moe_grouped_project(
++            0, height, 0, bf16 ? 1 : 0, layer.table(), layer.descs(),
++            d_gtasks, d_gorder, d_ga, slots, hidden, inter, capacity, d_gpa);
++        Check(rc2 == 0, "real grouped gate launch");
++        rc2 = ds41_v41_exl3_moe_grouped_project(
++            0, height, 1, bf16 ? 1 : 0, layer.table(), layer.descs(),
++            d_gtasks, d_gorder, d_gb, slots, hidden, inter, capacity, d_gpb);
++        Check(rc2 == 0, "real grouped up launch");
++        rc2 = ds41_v41_exl3_moe_pack_down(
++            d_gids, d_gorder, d_gpa, d_gpb, d_gw, slots, inter, 10.0f,
++            bf16 ? 1 : 0, layer.table(), layer.descs(), d_ga, mid_out);
++        Check(rc2 == 0, "real grouped pack_down launch");
++        rc2 = ds41_v41_exl3_moe_grouped_project(
++            0, height, 2, bf16 ? 1 : 0, layer.table(), layer.descs(),
++            d_gtasks, d_gorder, d_ga, slots, inter, hidden, capacity,
++            d_gdown);
++        Check(rc2 == 0, "real grouped down launch");
++      };
++      run_grouped(false, d_gmid);
++      std::vector<float> got_down, got_gate, got_up, got_mid;
++      (void)Download(d_gdown, static_cast<size_t>(slots) * hidden, &got_down);
++      (void)Download(d_gpa, static_cast<size_t>(slots) * inter, &got_gate);
++      (void)Download(d_gpb, static_cast<size_t>(slots) * inter, &got_up);
++      (void)Download(d_gmid, static_cast<size_t>(slots) * inter, &got_mid);
++
++      // Exact fallback pipeline for every slot (device-vs-device parity).
++      float* d_xe = nullptr;
++      if (Upload(gx, &d_xe)) {
++        uint16_t *eax = nullptr, *ebx = nullptr, *edx = nullptr;
++        float *epax = nullptr, *epbx = nullptr, *emid = nullptr,
++              *ednx = nullptr;
++        bool eok = hipMalloc(&eax, static_cast<size_t>(slots) * hidden * 2) ==
++                       hipSuccess &&
++                   hipMalloc(&ebx, static_cast<size_t>(slots) * hidden * 2) ==
++                       hipSuccess &&
++                   hipMalloc(&edx, static_cast<size_t>(slots) * inter * 2) ==
++                       hipSuccess &&
++                   hipMalloc(&epax,
++                             static_cast<size_t>(slots) * inter * 4) ==
++                       hipSuccess &&
++                   hipMalloc(&epbx,
++                             static_cast<size_t>(slots) * inter * 4) ==
++                       hipSuccess &&
++                   hipMalloc(&emid,
++                             static_cast<size_t>(slots) * inter * 4) ==
++                       hipSuccess &&
++                   hipMalloc(&ednx,
++                             static_cast<size_t>(slots) * hidden * 4) ==
++                       hipSuccess;
++        Check(eok, "real exact fallback alloc");
++        if (eok) {
++          int rc2 = ds41_v41_exl3_moe_in_transform(
++              d_xe, layer.table(), layer.descs(), d_gids, slots, topk, hidden,
++              0, eax, ebx);
++          Check(rc2 == 0, "real exact in_transform up");
++          for (int w : {1, 15, 2, 25}) {
++            rc2 = ds41_v41_exl3_moe_exact_gemv(
++                w, layer.table(), layer.descs(), d_gids, slots, eax, ebx,
++                hidden, inter, 0, epax, epbx);
++            Check(rc2 == 0, "real exact up launch");
++          }
++          rc2 = ds41_v41_exl3_moe_out_transform(
++              epax, epbx, layer.table(), layer.descs(), d_gids, slots, inter,
++              1, 0, 0, epax, epbx);
++          Check(rc2 == 0, "real exact out_transform up");
++          rc2 = ds41_v41_swiglu(epax, epbx, d_gw, emid, slots, inter, 10.0f);
++          Check(rc2 == 0, "real exact swiglu");
++          rc2 = ds41_v41_exl3_moe_in_transform(
++              emid, layer.table(), layer.descs(), d_gids, slots, topk, inter,
++              1, edx, nullptr);
++          Check(rc2 == 0, "real exact in_transform down");
++          for (int w : {1, 15, 2, 25}) {
++            rc2 = ds41_v41_exl3_moe_exact_gemv(
++                w, layer.table(), layer.descs(), d_gids, slots, edx, nullptr,
++                inter, hidden, 1, ednx, nullptr);
++            Check(rc2 == 0, "real exact down launch");
++          }
++          rc2 = ds41_v41_exl3_moe_out_transform(
++              ednx, nullptr, layer.table(), layer.descs(), d_gids, slots,
++              hidden, 1, 1, 0, d_exact_down, nullptr);
++          Check(rc2 == 0, "real exact out_transform down");
++          std::vector<float> got_exact;
++          (void)Download(d_exact_down, static_cast<size_t>(slots) * hidden,
++                         &got_exact);
++          DiffStats ds = CompareF32(got_down, got_exact);
++          const double abs_tol = 5e-4 * std::max(1.0, ds.ref_max);
++          std::printf("real grouped down vs exact: rel_l2=%.3g max_abs=%.3g\n",
++                      ds.rel_l2, ds.max_abs);
++          Check(ds.rel_l2 <= 5e-4 && ds.max_abs <= abs_tol,
++                "real grouped down vs exact fallback (rel_l2=" +
++                    std::to_string(ds.rel_l2) + ")");
++          worst_rel_l2 = std::max(worst_rel_l2, ds.rel_l2);
++        }
++        for (void* p : {static_cast<void*>(d_xe),
++                        static_cast<void*>(eax),
++                        static_cast<void*>(ebx),
++                        static_cast<void*>(edx),
++                        static_cast<void*>(epax),
++                        static_cast<void*>(epbx),
++                        static_cast<void*>(emid),
++                        static_cast<void*>(ednx)}) {
++          if (p) (void)hipFree(p);
++        }
++      }
++
++      // Host oracle on the first occurrence of each chosen expert (FP32).
++      std::set<int> checked_experts;
++      for (int s = 0; s < slots; ++s) {
++        const int e = g_ids[s];
++        if (e < 0 || checked_experts.count(e)) continue;
++        checked_experts.insert(e);
++        const int row = s / topk;
++        const float* xr = gx.data() + static_cast<size_t>(row) * hidden;
++        std::vector<float> ref_g(inter), ref_u(inter), ref_mid(inter),
++            ref_dn(hidden);
++        const auto& ed = manifest.Descriptor(0, e);
++        const uint8_t* eb = record_bytes[e].data();
++        for (int m = 0; m < 2; ++m) {
++          HostMul1MatVec(
++              reinterpret_cast<const uint32_t*>(eb + ed.p[m].tiles_off),
++              reinterpret_cast<const uint16_t*>(eb + ed.p[m].in_scale_off),
++              reinterpret_cast<const uint16_t*>(eb + ed.p[m].out_scale_off),
++              nullptr, xr, hidden, inter, ed.p[m].width_code,
++              (m == 0 ? ref_g : ref_u).data(), true, false);
++        }
++        for (int i = 0; i < inter; ++i)
++          ref_mid[i] =
++              HostSwiGluValue(ref_g[i], ref_u[i], gw[s], 10.0f, false);
++        HostMul1MatVec(
++            reinterpret_cast<const uint32_t*>(eb + ed.p[2].tiles_off),
++            reinterpret_cast<const uint16_t*>(eb + ed.p[2].in_scale_off),
++            reinterpret_cast<const uint16_t*>(eb + ed.p[2].out_scale_off),
++            nullptr, ref_mid.data(), inter, hidden, ed.p[2].width_code,
++            ref_dn.data(), true, false);
++        auto slice = [](const std::vector<float>& v, int s, int dim) {
++          return std::vector<float>(
++              v.begin() + static_cast<size_t>(s) * dim,
++              v.begin() + static_cast<size_t>(s + 1) * dim);
++        };
++        WithinGpuTol(slice(got_gate, s, inter), ref_g,
++                     "real grouped gate host expert " + std::to_string(e));
++        WithinGpuTol(slice(got_up, s, inter), ref_u,
++                     "real grouped up host expert " + std::to_string(e));
++        WithinGpuTol(slice(got_mid, s, inter), ref_mid,
++                     "real grouped mid host expert " + std::to_string(e));
++        WithinGpuTol(slice(got_down, s, hidden), ref_dn,
++                     "real grouped down host expert " + std::to_string(e));
++      }
++
++      // BF16 grouped pass: outputs are BF16-representable and remain close.
++      run_grouped(true, d_gmid);
++      std::vector<float> got_down_bf;
++      (void)Download(d_gdown, static_cast<size_t>(slots) * hidden,
++                     &got_down_bf);
++      bool repr = true;
++      for (float v : got_down_bf) repr &= FloatIsBf16Representable(v);
++      Check(repr, "real grouped BF16 epilogue representable");
++      DiffStats dbf = CompareF32(got_down_bf, got_down);
++      Check(dbf.rel_l2 <= 1e-2,
++            "real grouped BF16 vs FP32 down sanity (rel_l2=" +
++                std::to_string(dbf.rel_l2) + ")");
++    }
++    for (void* p : {static_cast<void*>(d_gids),
++                    static_cast<void*>(d_gorder),
++                    static_cast<void*>(d_gtasks), static_cast<void*>(d_gx),
++                    static_cast<void*>(d_gw), static_cast<void*>(d_ga),
++                    static_cast<void*>(d_gb), static_cast<void*>(d_gpa),
++                    static_cast<void*>(d_gpb), static_cast<void*>(d_gdown),
++                    static_cast<void*>(d_gmid),
++                    static_cast<void*>(d_exact_down)}) {
++      if (p) (void)hipFree(p);
++    }
++  }
++
+   for (void* p : {static_cast<void*>(d_ids), static_cast<void*>(d_x),
+                   static_cast<void*>(d_xd), static_cast<void*>(d_xh_a),
+                   static_cast<void*>(d_xh_b), static_cast<void*>(d_part_a),
+@@ -2258,6 +2880,7 @@
+   RunSyntheticMixedBatch(hidden, inter, rng);
+   RunMultiRowParity(hidden, inter, rng);
+   RunVerifyParity(hidden, inter, rng);
++  RunGroupedPrefillParity(hidden, inter, rng);
+   RunRealMiaLayer0();
+   if (const char* bench = std::getenv("DS41_EXL3_BENCH");
+       bench && bench[0] == '1')

@@ -1,12 +1,13 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d)
-Status: S1–S6 complete — host oracle, sidecar builder/verifier, manifest
+Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d; Session 7 M3a)
+Status: S1–S7 complete — host oracle, sidecar builder/verifier, manifest
 loader, variable-record Gufo store, EXL3 option/load plumbing, device
-helpers/decode kernels, wired `exl3_moe()` path, and the S6 multi-row
-verify/multi-row GEMV paths, tuned 1-row decode splits and warm decode
-benchmarks. The default GGUF lane is unchanged; EXL3 prefill WMMA grouped
-kernels and prefill/streaming tuning are S7–S8.
+helpers/decode kernels, wired `exl3_moe()` path, the S6 multi-row
+verify/multi-row GEMV paths with tuned 1-row decode splits and warm decode
+benchmarks, and the S7 grouped WMMA prefill kernels/pipeline with cold/warm
+4K/16K prefill measurements. The default GGUF lane is unchanged; prefill/
+streaming tuning, memory-budget docs and end-to-end evaluation remain S8–S10.
 
 ## 1. Scope and provenance
 
@@ -468,11 +469,10 @@ per-stage once S4/S5 measurements land.
 
 ## 10. Follow-ups
 
-- S7 (M3a): EXL3 prefill WMMA grouped MoE (`Dsv41GroupRoutesKernel` /
-  `PackRoutes` / `RouteProject` / `PackedProject` / `PackedReduce` /
-  `PackedReduceMixedKernel`, `PrefillWideBody` dependency, FP32 variants,
-  chunked wiring, rows 17–63 check) and cold/warm prefill benchmarks.
-- S8 (M3b): prefill/streaming tuning and memory-budget docs.
+- S8 (M3b): prefill/streaming tuning and memory-budget docs, long-context/
+  wide-prefill checks, and 4K/16K/32K prefill matrix.
+- S9 (M4a): end-to-end evaluation and quality panel; S10 opt-in launcher
+  profile and release.
 
 
 ## 11. Post-S5 review fixes
@@ -504,3 +504,97 @@ per-stage once S4/S5 measurements land.
   plan; width detector checks support before the uniform fast path; generic
   half-K mappings cover 4.5/5.5/6.5; tests cover the new boundaries and fault
   paths.
+
+## 12. Grouped WMMA prefill (S7 / M3a)
+
+- `kernels/rocm/exl3_common.h`: ported Crucible
+  `engine/exl3/prefill_linear.h`'s `PackedIndex`, `kFusedWaves`/`kFusedPad`
+  and `PrefillWideBody<K, RM, NB, EARLY_A, SKIP, ORDER>` for the unstriped
+  sidecar column layout (`[B][A][TileDwords]`), including the half-K-safe
+  `DecodeLane` path and `K >= 5` third-dword load matching Crucible. No
+  `FRONT`/`HALF_OUT`/packet-order variants are needed for the routed lane.
+- New `kernels/rocm/ds41_exl3_routed.hip.cpp` (patch 21):
+  - `Dsv41GroupRoutesKernel` (Crucible `prefill_wmma.h`): per-layer expert
+    task buckets of up to `height` rows (32/128) and packed-row order with
+    dropped routes complemented at the end.
+  - `Dsv41PackUpKernel`: gate/up input transforms into column-block-major
+    packed F16 `[I/16][slots][16]`, reading FP32 FFN input rows; dropped
+    slots zero their `down6` row (Crucible `PackRoutes<false>` behavior).
+  - `Dsv41PackDownKernel`: fused clamped SwiGLU (route weight, optional BF16
+    rounding) + down input transform reading FP32 gate/up rows; optionally
+    writes unrounded FP32 SwiGLU rows at the original slot index for LoRA
+    (`mid_out`), with dropped rows zeroed.
+  - `Dsv41RouteProjectKernel<K, Height>` + `Dsv41PackedProject<K, RM>`:
+    grouped WMMA `PrefillWideBody` projection with fused output WHT128/`svh`
+    epilogue, writing F32 (or BF16-rounded F32) per-slot rows back at
+    `order[packed_row]`. `Height=32` processes 1..32-row buckets; `Height=128`
+    processes 33..128-row buckets and is launched beside the 32-row tile when
+    the slot count crosses `32 * experts` (Crucible `Dsv41RouteHeightFor`).
+    Uniform-width kernels are instantiated for `{1,15,2,25}` and `K=0`
+    switches per workgroup on the task expert's width code for mixed-K
+    layers.
+  - C API in `ds41_v41.h`: `ds41_v41_exl3_moe_group_routes`,
+    `ds41_v41_exl3_moe_pack_up`, `ds41_v41_exl3_moe_pack_down`,
+    `ds41_v41_exl3_moe_grouped_project`, plus the 16-byte
+    `ds41_v41_exl3_wmma_bucket` task ABI.
+  - Kernel metadata (device ELF): 12 kernels, 0 scratch, 0 VGPR/SGPR spills;
+    group routes 20 VGPR, pack up 38 VGPR, pack down 32 VGPR, route project
+    71–75 VGPR (Height 32) and 221–225 VGPR (Height 128), 8448 B LDS for the
+    project kernels.
+- `runtime/v41_decode.cpp`: `Activations` gains `exl3_group_tasks` and
+  `exl3_group_order`, sized for the chunk's `slots = exl3_chunk_rows * 6`
+  (<= slots because `Dsv41RouteTileCapacity <= slots`); `part_a` also covers
+  `slots * inter` for general shapes. `exl3_moe()` dispatches chunks with
+  `rc > 16` (`n > 16` layers) to the grouped pipeline when the layer widths
+  are supported and shapes are 128-aligned (`DS41_EXL3_GROUPED=0` forces the
+  exact-GEMV fallback for A/B). Rows 17–63 take the 32-row tile height (or
+  128 with small synthetic expert counts), rows 9–16 keep the S6 fused verify
+  path, and n=1 keeps fast R1. Dropped routes are zeroed by `pack_up`;
+  per-slot down outputs feed the existing `block()` / LoRA / split-wide
+  reductions unchanged, so Crucible's `PackedReduce`/`PackedReduceMixedKernel`
+  are not needed (Deepspire uses a constant top-k per batch; no per-row mixed
+  top-k model).
+- `runtime/exl3_format.h`: `DS41_EXL3_HD` now includes `inline` so multiple
+  HIP translation units can include `AlignBit`/helpers without duplicate host
+  symbols.
+- `tools/memory_budget.py` / `docs/MEMORY-BUDGET.md`: mirror the extra
+  `slots * (16 + 4)` grouped task/order scratch and `max(slots*hidden,
+  slots*inter, min_up_split)` part-A sizing (tests updated).
+- `tests/exl3_moe_test.cpp`: added `RunGroupedPrefillParity` covering all
+  widths, mixed/uniform dispatch, tile heights 32/128, rows 17/33/63, bucket
+  splitting above the tile height, repeated experts, dropped routes and
+  mid_out zeroing, FP32/BF16 epilogues (BF16 representability + 1.5% max /
+  0.5% rel-L2 path tolerance for rounding-boundary differences), no-mid split
+  wide variant, and API validation failures. Real Mia layer-0: 17 rows x 6
+  routes through the mixed-K grouped pipeline vs the exact fallback pipeline
+  (rel_l2 2.24e-4, within the 5e-4 device-vs-device contract), host oracle on
+  each chosen expert, and BF16 representability. Worst synthetic grouped
+  errors: 4.5e-4 max-abs ratio / 4.13e-4 relative L2 (documented 1e-3).
+- Validation on this host (full Mia sidecar + GGUF IQ2_XXS dense, rebuilt
+  shipped gfx1151 binary):
+  - `BUILD_TESTS=1 scripts/build.sh`; 24/24 ctest targets pass
+    (`deepseek41flash.exl3_moe` included, 1.7 s; `expert_stream_test` pass).
+  - 17-token prompt (`The capital of France is Paris...`) batch eval:
+    grouped vs exact fallback per-slot layer-0 parity is within tolerance;
+    end-to-end 17-row logits differ (ppl 12.906 vs 12.115, argmax 15/16)
+    because WMMA vs GEMV summation order is a ~2e-4 per-layer perturbation and
+    MoE routing is near-tie sensitive over 40 layers; repeated grouped runs
+    are bit-identical. This is the same arithmetic path-dependence documented
+    for S6 batch-vs-single-token routing (host parity is checked per layer).
+  - Server smoke with full sidecar (greedy chat "The capital of France is" ->
+    "The capital of France is **Paris**.").
+  - Fresh prefill benchmark, server with full 98.72 GiB sidecar, 87.54 GiB
+    expert cache, DSpark/vision enabled, `cache_prompt` miss (0 cached
+    tokens), unique UUID prompts (`benchmarks/campaign.py --phase prefill
+    --prompt-tokens 4096,16384`):
+    - Cold first campaign (first requests after `/ready`): 4K 4,101 prompt
+      tokens 838.2 tok/s TTFT 4.893 s; 16K 16,313 tokens **1,224.2 tok/s**
+      TTFT 13.326 s.
+    - Warm campaign (same server after cache settling): 4K 1,067.8 tok/s
+      TTFT 3.841 s; 16K **1,235.7 tok/s** TTFT 13.200 s.
+    - Both 16K numbers clear the provisional 500 tok/s prefill kill line.
+      Records stored as `benchmarks/data/20261223-134958-s7-exl3-prefill-cold.json`
+      and `...-135021-s7-exl3-prefill-warm.json` (indexed in `index.csv`).
+- Deferred to S8: chunk-size/height tuning (`DS41_EXL3_CHUNK_ROWS`,
+  wide-prefill interaction, 32K/long-context), streaming overlap tuning and
+  final docs/budget polish.

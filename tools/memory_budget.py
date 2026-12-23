@@ -83,6 +83,10 @@ EXL3_MIN_UP_SPLIT_ROWS = 20
 EXL3_GROUP_SLOTS = 384
 EXL3_BUCKET_BYTES = 48
 EXL3_BUCKET_SCRATCH_BYTES = EXL3_GROUP_SLOTS * EXL3_BUCKET_BYTES + 4
+# S7 grouped WMMA prefill task buckets (16 B) and packed-row order (4 B),
+# sized for the chunk's slots just like the xh/part buffers.
+EXL3_WMMA_BUCKET_BYTES = 16
+EXL3_GROUP_ORDER_BYTES = 4
 # extra expert-cache headroom in serving (runner.cpp kExl3ExpertHeadroomBytes)
 # and non-serving FitExpertCache (expert_store.cpp kExl3Reserve); the planner
 # takes the larger applicable reserve once, not both summed.
@@ -182,15 +186,17 @@ def exl3_chunk_rows(env: dict | None = None) -> int:
 
 
 def exl3_scratch_bytes(prefill_batch: int, env: dict | None = None) -> int:
-    """Mirror v41_decode.cpp's EXL3 scratch (F16 xh_a/b + F32 part_a/b)."""
+    """Mirror v41_decode.cpp's EXL3 scratch (F16 xh_a/b + F32 part_a/b,
+    verify buckets and S7 grouped tasks/order)."""
     pb = prefill_batch or 2048
     cap_rows = max(16, min(exl3_chunk_rows(env), pb))
     slots = cap_rows * EXL3_ROUTE_SLOTS
     min_up_split = EXL3_MIN_UP_SPLIT_ROWS * EXL3_ROUTE_SLOTS * EXL3_N_FF
-    part_a = max(slots * N_EMBD, min_up_split)
+    part_a = max(slots * N_EMBD, slots * EXL3_N_FF, min_up_split)
     part_b = max(slots * EXL3_N_FF, min_up_split)
     return (slots * N_EMBD * 2 * 2 + (part_a + part_b) * 4 +
-            EXL3_BUCKET_SCRATCH_BYTES)
+            EXL3_BUCKET_SCRATCH_BYTES +
+            slots * (EXL3_WMMA_BUCKET_BYTES + EXL3_GROUP_ORDER_BYTES))
 
 
 def exl3_sidecar_accounting(path: str) -> dict:

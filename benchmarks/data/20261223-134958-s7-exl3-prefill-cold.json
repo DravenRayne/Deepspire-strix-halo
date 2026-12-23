@@ -1,0 +1,63 @@
+{
+  "provenance": {
+    "tag": "s7-exl3-prefill-cold",
+    "timestamp": "2026-12-23T13:49:59-0600",
+    "git_commit": "e34ba821094dfbcfacc28624c7583623ff5f1a7b",
+    "git_describe": "v0.6.2-9-ge34ba82-dirty",
+    "engine_version": [],
+    "engine_binary_sha256": "126a84c22f1901bf1093eda785dd9a6397d1dd3de9c35613d29640a091d6cc01",
+    "model_manifest_sha256": "43aea569de615e7eba3504c0da8a257a177a982e3851488714c7d21f6d8e4138",
+    "server_cmdline": "/home/<user>/deepriver/bin/gufo serve llm --model /opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --served-model-name ds-v4.1-flash-1214 --host 127.0.0.1 --port 13305 --context 1048576 --sessions 1 --log-level info --stream-experts --expert-cache-bytes 93994658731 --cache-disk /home/<user>/deepriver/cache --cache-disk-bytes 34359738368 --cache-ram-bytes 1073741824 --think auto --reasoning-effort auto --speculative dspark --dspark-model /opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf --mmproj /opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+    "hostname": "<host>",
+    "sanitized": "absolute user paths and hostname rewritten",
+    "kernel": "7.3.10-5-omarchy",
+    "distribution": "",
+    "machine": "x86_64",
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "hip_version": ""
+  },
+  "measurement": {
+    "phase": "prefill",
+    "decode_tokens": 128,
+    "repeats": 6,
+    "warmup": 2,
+    "agent_turns": 4,
+    "sampling": {
+      "temperature": 0.0,
+      "top_p": 1.0
+    },
+    "thinking": "disabled",
+    "cache_busting": "unique UUID prefix per prefill request"
+  },
+  "records": [
+    {
+      "workload": "prefill",
+      "name": "fresh-4096",
+      "requested_tokens": 4096,
+      "prompt_tokens": 4101,
+      "ttft_s": 4.89282111900684,
+      "total_s": 4.894802861002972,
+      "prefill_tok_s": 838.1667549768167,
+      "cached_tokens": 0
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-16384",
+      "requested_tokens": 16384,
+      "prompt_tokens": 16313,
+      "ttft_s": 13.3257591730071,
+      "total_s": 13.328371786003117,
+      "prefill_tok_s": 1224.1704047183975,
+      "cached_tokens": 0
+    }
+  ],
+  "summary": {
+    "prefill": {
+      "values": [
+        838.1667549768167,
+        1224.1704047183975
+      ],
+      "median_tok_s": 1031.1685798476071
+    }
+  }
+}
