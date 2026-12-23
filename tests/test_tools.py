@@ -644,14 +644,14 @@ def test_dspark_converter():
 
 
 def test_exl3_budget_formula():
-    check(memory_budget.exl3_chunk_rows({}) == 2048,
-          "EXL3 default chunk rows 2048")
+    check(memory_budget.exl3_chunk_rows({}) == 9216,
+          "EXL3 default chunk rows 9216")
     check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "16"}) == 16,
           "EXL3 chunk rows env 16")
     check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "1"}) == 16,
           "EXL3 chunk rows lower clamp 16")
-    check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "99999"}) == 2048,
-          "EXL3 chunk rows upper clamp 2048")
+    check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "99999"}) == 9216,
+          "EXL3 chunk rows upper clamp 9216")
     check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "bad"}) == 16,
           "EXL3 invalid env mirrors strtol 0 -> clamp 16")
     # At 16 rows: slots=96; xh=1,966,080, part_a=1,966,080,
@@ -663,6 +663,18 @@ def test_exl3_budget_formula():
     check(memory_budget.exl3_scratch_bytes(2048, {"DS41_EXL3_CHUNK_ROWS": "16"})
           == 5_058_436, "EXL3 chunk env overrides prefill batch")
     default_scratch = memory_budget.exl3_scratch_bytes(2048, {})
+    check(memory_budget.exl3_scratch_row_limit(2048, {}) == 2048,
+          "EXL3 non-wide scratch bounded by prefill batch")
+    check(memory_budget.exl3_scratch_row_limit(
+        2048, {"DS41_WIDE_SPLIT": "1", "DS41_WIDE_PREFILL_ROWS": "9216"})
+          == 9216, "EXL3 split-wide default chunk rows 9216")
+    check(memory_budget.exl3_scratch_row_limit(
+        2048, {"DS41_WIDE_SPLIT": "1", "DS41_WIDE_PREFILL_ROWS": "4096"})
+          == 4096, "EXL3 split-wide scratch bounded by wide cap")
+    check(memory_budget.exl3_scratch_row_limit(
+        2048, {"DS41_WIDE_SPLIT": "1", "DS41_WIDE_PREFILL_ROWS": "9216",
+               "DS41_EXL3_CHUNK_ROWS": "2048"})
+          == 2048, "EXL3 chunk env lowers split-wide scratch")
     slots = 2048 * 6
     want = (slots * memory_budget.N_EMBD * 4 + (
         slots * memory_budget.N_EMBD + slots * memory_budget.EXL3_N_FF) * 4 +
@@ -670,7 +682,17 @@ def test_exl3_budget_formula():
         slots * (memory_budget.EXL3_WMMA_BUCKET_BYTES +
                  memory_budget.EXL3_GROUP_ORDER_BYTES))
     check(default_scratch == want,
-          "EXL3 default scratch matches C++ per-slot buffers")
+          "EXL3 2048-row scratch matches C++ per-slot buffers")
+    wide_scratch = memory_budget.exl3_scratch_bytes(
+        2048, {"DS41_WIDE_SPLIT": "1", "DS41_WIDE_PREFILL_ROWS": "9216"})
+    slots = 9216 * 6
+    want = (slots * memory_budget.N_EMBD * 4 + (
+        slots * memory_budget.N_EMBD + slots * memory_budget.EXL3_N_FF) * 4 +
+        memory_budget.EXL3_BUCKET_SCRATCH_BYTES +
+        slots * (memory_budget.EXL3_WMMA_BUCKET_BYTES +
+                 memory_budget.EXL3_GROUP_ORDER_BYTES))
+    check(wide_scratch == want,
+          "EXL3 9216-row split-wide scratch matches C++ per-slot buffers")
 
 
 def test_preflight_exl3_resolution():

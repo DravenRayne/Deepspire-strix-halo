@@ -1,13 +1,15 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d; Session 7 M3a)
-Status: S1–S7 complete — host oracle, sidecar builder/verifier, manifest
+Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d; Session 7 M3a; Session 8 M3b)
+Status: S1–S8 complete — host oracle, sidecar builder/verifier, manifest
 loader, variable-record Gufo store, EXL3 option/load plumbing, device
 helpers/decode kernels, wired `exl3_moe()` path, the S6 multi-row
 verify/multi-row GEMV paths with tuned 1-row decode splits and warm decode
-benchmarks, and the S7 grouped WMMA prefill kernels/pipeline with cold/warm
-4K/16K prefill measurements. The default GGUF lane is unchanged; prefill/
-streaming tuning, memory-budget docs and end-to-end evaluation remain S8–S10.
+benchmarks, the S7 grouped WMMA prefill kernels/pipeline with cold/warm
+4K/16K prefill measurements, and the S8 chunk-row/route-height/wide-prefill
+tuning with updated memory budget, runtime headroom and 4K/16K/32K prefill
+matrix. The default GGUF lane is unchanged; end-to-end evaluation and the
+opt-in launcher profile remain S9–S10.
 
 ## 1. Scope and provenance
 
@@ -469,10 +471,9 @@ per-stage once S4/S5 measurements land.
 
 ## 10. Follow-ups
 
-- S8 (M3b): prefill/streaming tuning and memory-budget docs, long-context/
-  wide-prefill checks, and 4K/16K/32K prefill matrix.
-- S9 (M4a): end-to-end evaluation and quality panel; S10 opt-in launcher
-  profile and release.
+- S9 (M4a): end-to-end evaluation and quality panel (predeclared protocol,
+  teacher-forced NLL/PPL + KL/top-1 vs IQ2_XXS, BF16-toggle A/B).
+- S10 (M4b): opt-in launcher profile, final patch/docs/release.
 
 
 ## 11. Post-S5 review fixes
@@ -598,3 +599,95 @@ per-stage once S4/S5 measurements land.
 - Deferred to S8: chunk-size/height tuning (`DS41_EXL3_CHUNK_ROWS`,
   wide-prefill interaction, 32K/long-context), streaming overlap tuning and
   final docs/budget polish.
+
+## 13. Prefill/streaming tuning and memory budget (S8 / M3b)
+
+### 13.1 Tuning results
+
+All numbers are fresh-prefill tok/s (`campaign.py --phase prefill`,
+`cache_prompt=false`, unique UUID prompts) on the full Mia sidecar + GGUF
+IQ2_XXS dense base, DSpark/vision enabled, `DS41_WIDE_SPLIT=1`,
+`DS41_WIDE_PREFILL_ROWS=9216`, 1M context, 1 session, `maximum` profile.
+
+| Config | 4K | 16K | 32K | Expert cache |
+| --- | ---: | ---: | ---: | ---: |
+| 2048 chunk, height 128 (S7 default) | 861 | 1203 | 1285 | 88.39 GiB |
+| 1024 chunk (height 32) | 857 | 1094 | 1116 | ~88.39 GiB |
+| 2048 chunk, `DS41_EXL3_TILE_HEIGHT=32` | 835 | 1122 | 1150 | 88.39 GiB |
+| 4096 chunk | 888 | 1257 | 1321 | ~87.8 GiB |
+| 8192 chunk | 974 | 1313 | 1349 | 87.22 GiB |
+| **9216 chunk (chosen)** | **994** | **1339** | **1387** | **86.36 GiB** |
+| 16384 chunk + `DS41_WIDE_PREFILL_ROWS=16384` | 963 | 1350 | 1406 | 84.72 GiB |
+
+- **Chunk rows:** `DS41_EXL3_CHUNK_ROWS` default is now **9216** (clamped
+  16..9216). In split-wide mode the scratch rows are
+  `min(chunk_rows, max(prefill_batch, wide_cap))`; in non-split mode they are
+  bounded by `prefill_batch` as before. Matching one chunk to the 9216-row
+  wide pass roughly halves expert weight reads compared with the S7 2048-row
+  default, at a scratch cost of 2.585 GiB instead of 0.574 GiB. The
+  16384/16384 variant gained only ~1% more while losing another ~1.6 GiB of
+  cache; it was rejected. `DS41_EXL3_CHUNK_ROWS` still lowers the chunk size
+  for cache-constrained runs.
+- **Route tile height:** the Crucible 32/128 policy is kept (128 when slots
+  >= 32 * experts). Forcing height 32 at 2048 rows cost 7–11% across the
+  matrix; `DS41_EXL3_TILE_HEIGHT=32|128` is left as an A/B tuning override.
+- **Wide prefill / streaming:** the 9216-row wide cap is kept. Every 4K/16K/32K
+  request mapped `wide_prefill_acquire mapped=1` with `released_bytes=0`
+  (map 0.09–0.25 s), so no cache release/restore was triggered; warm route
+  hits were 99.9–100%, host wait 0.65–0.69 ms/token, and prefetch contributed
+  60–69% of reads. Cache release/restore remains covered by the S3
+  `exl3_store` seed/release/restore test and the wide-acquire no-release
+  path above. Decode K-split policy is unchanged from S6 (gate/up S=5,
+  down S=2; S1 oracle still 20/2).
+
+### 13.2 Memory budget and headroom
+
+- `runtime/expert_store.cpp`: `kExl3Reserve` raised 1 GiB -> **3 GiB** for the
+  non-serving `FitExpertCache` path, which sizes the cache before the decoder
+  allocates the chunk scratch: up to 2.585 GiB scratch plus the ~130 MiB
+  record-stage delta (EXL3 demand+prefetch stages are 1.65 GiB vs 1.52 GiB
+  for GGUF: 10.59 MiB max record x (64 + 96) rows).
+- `runner.cpp`: serving `kExl3ExpertHeadroomBytes` stays 1 GiB (stage delta +
+  record tables/transient slack; the scratch is already allocated with the
+  sessions before the grant and is budgeted separately) and
+  `kExl3WidePrefillMarginBytes` stays 512 MiB with the measured margin check.
+- `tools/memory_budget.py`: mirrors the new chunk clamp and split-wide scratch
+  row limit (`wide_cap` from `DS41_WIDE_PREFILL_ROWS`), reports default chunk
+  rows 9216 in split-wide mode, and adds tests for the new clamps and
+  split-wide scratch sizing. `docs/MEMORY-BUDGET.md` §1, §2.2 and §3 now
+  document the 10 record size classes, 1.65 GiB stage strides, 2.585 GiB
+  split-wide scratch, 0.574 GiB non-split scratch, and the 3 GiB non-serving
+  reserve.
+
+### 13.3 Validation (full sidecar + GGUF dense, rebuilt gfx1151 binary)
+
+- `BUILD_TESTS=1 scripts/build.sh`: 24/24 ctest targets pass
+  (`deepseek41flash.exl3_moe`, `exl3_store`, `exl3_format`, `exl3_manifest`,
+  `expert_store`, `expert_stream_test`); `scripts/check-static.sh` and
+  `scripts/check-publication.sh` pass.
+- Load/seed: sidecar 15,360 records / 98.72 GiB validated; seed cached 11,151
+  of 13,065 ranked experts from 73.35 GiB in 13.45 s (map 2.56 s, read
+  10.89 s); load completed in 15.6 s; expert cache 86.22 GiB (requested
+  from the updated planner).
+- Cold/warm prefill records with the chosen default (server same as §13.1):
+  - Cold first campaign: 4K 4,103 tokens **948.5 tok/s** TTFT 4.326 s;
+    16K 16,315 tokens **1,328.0 tok/s** TTFT 12.285 s; 32K 32,594 tokens
+    **1,384.1 tok/s** TTFT 23.548 s.
+  - Warm campaign: 4K **1,124.9 tok/s** TTFT 3.648 s; 16K **1,360.8 tok/s**
+    TTFT 11.988 s; 32K **1,392.6 tok/s** TTFT 23.406 s.
+  - Both 16K/32K clear the 500 tok/s prefill gate by >2.6x. Records stored as
+    `benchmarks/data/20261223-143329-s8-exl3-prefill-cold.json` and
+    `...-143408-s8-exl3-prefill-warm.json` (indexed in `index.csv`).
+- Rows 17–63: prompts of 34/40/52/65 tokens returned coherent HTTP 200
+  completions through the grouped path; synthetic/real `RunGroupedPrefillParity`
+  (rows 17/33/63, heights 32/128, bucket splitting, dropped routes,
+  FP32/BF16) passes in `deepseek41flash.exl3_moe`.
+- End-to-end smoke: greedy "The capital of France is" -> "**Paris**".
+- Diagnostic decode check (64 tokens, DSpark, 1 warmup + 2 measured):
+  code 52.5, prose 28.4, reasoning 45.9 tok/s with ~92%/63%/78% draft
+  acceptance, 99.9% total session route hits, 0.42 MiB read/token, 0.84 ms
+  host wait/token; consistent with the S6 128-token warm run within run-length
+  noise.
+- Default GGUF lane with the sidecar unset: server loads the IQ2_XXS lane
+  normally (no EXL3 log lines, 90.91 GiB cache, 4K fresh prefill 1,285 tok/s),
+  confirming the sidecar changes are opt-in and the GGUF lane is unchanged.

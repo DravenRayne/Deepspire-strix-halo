@@ -1,0 +1,142 @@
+diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/runner.cpp
+--- a/src/models/deepseek41flash/runner.cpp	2026-12-23 14:37:12.302540104 -0600
++++ b/src/models/deepseek41flash/runner.cpp	2026-12-23 14:37:12.303178511 -0600
+@@ -68,14 +68,20 @@
+ // 2 and 4 sessions), transient prefill peaks (~0.3-0.6 GiB) and margin
+ // against swap.
+ constexpr std::size_t kExpertHeadroomBytes = std::size_t{2} << 30;
+-// Extra headroom for an EXL3 routed-expert sidecar: larger variable-record
+-// stage strides plus the EXL3 transform/partial scratch added in M2c.
++// Extra headroom for an EXL3 routed-expert sidecar when serving sizes the
++// cache after the sessions: the variable-record demand/prefetch stage strides
++// are 1.65 GiB vs 1.52 GiB for GGUF (+130 MiB) and the 4 KiB-aligned record
++// tables/read buffers add little more. The EXL3 chunk scratch (up to 2.59 GiB
++// at 9216 rows) is allocated with the sessions before this grant and is
++// budgeted separately by tools/memory_budget.py; the non-serving fit path
++// reserves it in expert_store.cpp kExl3Reserve.
+ constexpr std::size_t kExl3ExpertHeadroomBytes = std::size_t{1} << 30;
+ // Free memory a wide prefill keeps beside its rows and the expert store's
+ // floor: the routed kernels' per-pass temporaries, which double with the
+ // batch, and the dense kernels' scratch growing to the wide batch.
+ constexpr std::uint64_t kWidePrefillMarginBytes = std::uint64_t{512} << 20;
+-// EXL3 adds transform/partial buffers to a wide prefill pass.
++// EXL3 adds transform/partial buffers to a wide prefill pass; the measured
++// 16K/32K wide acquire still fits without releasing the cache at this margin.
+ constexpr std::uint64_t kExl3WidePrefillMarginBytes = std::uint64_t{512} << 20;
+ // Prompt-cache transfer streams besides each session's own: one capture or
+ // restore batch leases at most this many. Gufo's default of 64 holds about
+diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/deepseek41flash/runtime/expert_store.cpp
+--- a/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-23 14:37:12.305688046 -0600
++++ b/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-23 14:37:12.306310892 -0600
+@@ -54,10 +54,14 @@
+ constexpr uint64_t kReserveBatch = 2048;
+ constexpr uint64_t kReservePerToken = 320 << 10;
+ /* Variable-record EXL3 stores keep larger demand/prefetch stage strides
+- * (largest record vs average GGUF expert) and will add transform/partial
+- * scratch in M2c; hold an explicit extra headroom so cache sizing does not
+- * consume it. */
+-constexpr uint64_t kExl3Reserve = 1 * kGiB;
++ * (largest 4 KiB-aligned record 10.59 MiB: 64-row demand stage 678 MiB plus
++ * 96-row prefetch stage 1017 MiB = 1.65 GiB, vs 1.52 GiB for the GGUF lane)
++ * and the decoder allocates the EXL3 chunk scratch afterwards in this
++ * non-serving fit path (max 9216 rows x 6 slots = 2.59 GiB at the default
++ * split-wide cap). Hold an explicit extra headroom so cache sizing does not
++ * consume either. Serving sizes the cache after the sessions exist instead
++ * (runner.cpp kExl3ExpertHeadroomBytes covers the stage delta there). */
++constexpr uint64_t kExl3Reserve = 3 * kGiB;
+ /* Content identity of the one GGUF dense/base checkpoint this EXL3 hybrid is
+  * validated against (AtomicChat DeepSeek-V4.1-Flash-1214-GSQ-RCO IQ2_XXS).
+  * A different same-geometry GGUF must supply its own explicit
+diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deepseek41flash/runtime/v41_decode.cpp
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 14:37:12.308201659 -0600
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 14:37:12.308716662 -0600
+@@ -117,7 +117,14 @@
+ /* EXL3 routed-expert chunks: transform/partial scratch stays bounded for long
+  * prompts (~0.29 MiB per row of chunk). Wide prompts run one chunk at a time;
+  * decode and verify batches are smaller than one chunk. */
+-constexpr uint32_t kExl3ChunkRows = 2048;
++/* Tuned for the grouped WMMA prefill (S8): one full 9216-row wide pass per
++ * chunk halves the expert weight reads compared with 2048-row chunks and
++ * aligns the chunk with DS41_WIDE_PREFILL_ROWS=9216 (994/1339/1387 tok/s at
++ * 4K/16K/32K vs 861/1203/1285 at 2048). Smaller values lower the EXL3
++ * scratch (~0.29 MiB per chunk row) and leave room for a larger expert
++ * cache; DS41_EXL3_CHUNK_ROWS clamps to 16..kExl3ChunkRows and the scratch
++ * rows are further bounded by the narrow batch or wide-prefill cap. */
++constexpr uint32_t kExl3ChunkRows = 9216;
+ /* S6 multi-row verify path: DSpark verify (up to DS41_DECODER_MAX_SPECULATIVE)
+  * and prompt-lookup/joint batches (up to DS41_DECODER_MAX_JOINT) are at most
+  * 16 rows; prefill batches above this keep the chunked exact fallback until
+@@ -158,6 +165,18 @@
+   }();
+   return rows;
+ }
++/* Grouped route tile height override (32/128) for A/B tuning; 0 keeps the
++ * host policy (Dsv41RouteHeightFor: 128 once a chunk averages 32 rows per
++ * active expert). */
++int exl3_tile_height_override() {
++  static const int height = [] {
++    const char* e = std::getenv("DS41_EXL3_TILE_HEIGHT");
++    if (!e) return 0;
++    const long v = std::strtol(e, nullptr, 10);
++    return v == 32 || v == 128 ? static_cast<int>(v) : 0;
++  }();
++  return height;
++}
+ /* Prompt batches need no single-token arithmetic: from 7 rows the batched
+  * paths are faster (7 rows 108 -> 99 ms, 8 rows 122 -> 99 ms). */
+ constexpr uint32_t kPromptDecodeRows = 6;
+@@ -2629,10 +2648,13 @@
+     float* mid_dst = use_mid6 ? d->mid6 + (uint64_t)r0 * used * ff
+                               : d->exl3_part_a;
+     if (grouped_layer && rc > kExl3VerifyMaxRows) {
+-      const int height = widths->Fast()
+-                             ? ds41::exl3::Dsv41RouteHeightFor(
+-                                   true, (int)slots, (int)n_experts)
+-                             : ds41::exl3::kDsv41RouteRowsSmall;
++      const int forced_height = exl3_tile_height_override();
++      const int height =
++          forced_height ? forced_height
++                        : (widths->Fast()
++                               ? ds41::exl3::Dsv41RouteHeightFor(
++                                     true, (int)slots, (int)n_experts)
++                               : ds41::exl3::kDsv41RouteRowsSmall);
+       const uint32_t capacity = (uint32_t)ds41::exl3::Dsv41RouteTileCapacity(
+           (int)slots, (int)n_experts, height);
+       const uint32_t max_slots = chunk_cap * (uint32_t)used;
+@@ -4076,15 +4098,18 @@
+   uint64_t fixed = float_count(0, rows) * sizeof(float) +
+                    rows * DS41_CANDIDATE_TOPK_BLOCKS * sizeof(uint32_t);
+   /* EXL3 routed-expert scratch, held for the engine's lifetime and sized for
+-   * at most kExl3ChunkRows token rows (the actual chunk rows follow the
+-   * batch capacity below). */
++   * min(DS41_EXL3_CHUNK_ROWS, max(prefill batch, split-wide cap)) token rows
++   * (default 9216 in split-wide mode, 2048 otherwise). */
+   if (engine->expert_store &&
+       ds41_expert_store_is_exl3(engine->expert_store)) {
+     const uint64_t pb =
+         engine->prefill_batch ? engine->prefill_batch
+                               : DS41_DEFAULT_PREFILL_BATCH;
+-    const uint64_t cap_rows =
+-        std::max<uint64_t>(16, std::min<uint64_t>(exl3_chunk_rows(), pb));
++    const uint64_t wide_rows =
++        wide_split_enabled() ? wide_prefill_cap_rows() : 0;
++    const uint64_t cap_rows = std::max<uint64_t>(
++        16, std::min<uint64_t>(exl3_chunk_rows(),
++                               std::max<uint64_t>(pb, wide_rows)));
+     const uint64_t slots = cap_rows * DS41_N_EXPERT_USED;
+     const uint64_t min_up_split =
+         20ull * DS41_N_EXPERT_USED * DS41_N_FF_EXP;
+@@ -4117,8 +4142,12 @@
+   const uint64_t cap = a.capacity;
+   if (ok && engine->expert_store &&
+       ds41_expert_store_is_exl3(engine->expert_store)) {
++    const uint64_t wide_rows =
++        wide_split_enabled() ? wide_prefill_cap_rows() : 0;
+     a.exl3_chunk_rows = std::max<uint32_t>(
+-        1u, std::min<uint32_t>(exl3_chunk_rows(), a.capacity));
++        1u, std::min<uint32_t>(exl3_chunk_rows(),
++                               static_cast<uint32_t>(
++                                   std::max<uint64_t>(a.capacity, wide_rows))));
+     const uint64_t slots =
+         static_cast<uint64_t>(a.exl3_chunk_rows) * DS41_N_EXPERT_USED;
+     const uint64_t min_up_split =

@@ -102,9 +102,19 @@ mismatched sidecars are rejected). Reporting uses the sidecar's record bytes
 `share_of_experts_pct`, `per_expert_bytes`, and `experts_equivalent`, instead
 of the unused GGUF routed tensors.
 
+The Mia 1.55 bpw sidecar is 98.72 GiB in 15,360 records with 10 4 KiB-aligned
+size classes from 4,468,736 to 11,104,256 bytes (4.26–10.59 MiB; average
+6.58 MiB). The record store therefore has larger fixed stage strides than the
+GGUF lane: a 64-row demand stage of `11,104,256 * 64 = 678 MiB` and a 96-row
+prefetch stage of `11,104,256 * 96 = 1,017 MiB` (1.65 GiB together), versus
+`9.76 MiB * (64 + 96) = 1.52 GiB` for the three GGUF expert pieces (9.76 MiB
+sum of per-piece maxima). The difference is about 130 MiB.
+
 ```
-exl3_chunk_rows = clamp(DS41_EXL3_CHUNK_ROWS or 2048, 16, 2048)
-cap_rows        = max(16, min(exl3_chunk_rows, prefill_batch))
+wide_cap        = clamp(DS41_WIDE_PREFILL_ROWS or 16384, 2048, 16384) // /16*16
+exl3_chunk_rows = clamp(DS41_EXL3_CHUNK_ROWS or 9216, 16, 9216)
+wide_rows       = wide_cap if DS41_WIDE_SPLIT == "1" else 0
+cap_rows        = max(16, min(exl3_chunk_rows, max(prefill_batch, wide_rows)))
 slots           = cap_rows * 6
 min_up_split    = 20 * 6 * 2304                     # float elements
 exl3_scratch    = slots*5120*2*2                    # F16 xh_a + xh_b bytes
@@ -112,18 +122,27 @@ exl3_scratch    = slots*5120*2*2                    # F16 xh_a + xh_b bytes
                    + max(slots*2304, min_up_split)) * 4
                 + 384*48 + 4                       # bucket table + unique count
                 + slots*16 + slots*4               # S7 grouped tasks + order
-exl3_headroom   = 1 GiB                             # runtime expert-cache headroom
+exl3_headroom   = 1 GiB                             # serving headroom
 exl3_wide_margin= 0.5 GiB                           # only when wide prefill > 0
 device_fixed   += exl3_scratch + exl3_wide_margin
 host_fixed     += exl3_headroom
 ```
 
-The scratch allocation (`exl3_scratch_gib`, ~588 MiB at the default 2048-row
-chunk; 5,058,436 B at 16 rows) is kept separate from the 1 GiB
-`kExl3Reserve`/`kExl3ExpertHeadroomBytes` runtime headroom and the 512 MiB
-`kExl3WidePrefillMarginBytes` `WidePrefill::Acquire` margin, so they are not
-double counted. `DS41_EXL3_CHUNK_ROWS` is honored by the planner exactly as
-by `v41_decode.cpp`.
+The S8-tuned default chunk is 9216 rows: it makes one chunk per 9216-row wide
+pass (measured 4K/16K/32K cold 948/1328/1384 tok/s vs 861/1203/1285 at 2048)
+at a scratch cost of **2.585 GiB** when `DS41_WIDE_SPLIT=1` and the wide cap
+is at least 9216. Without split-wide mode the chunk is bounded by
+`prefill_batch`, so the default 2048-row batch keeps **0.574 GiB**
+(5,058,436 B at 16 rows). The serving headroom
+(`kExl3ExpertHeadroomBytes`, 1 GiB) is separate from the scratch because
+serving sizes the cache after the sessions allocate it; the 1 GiB covers the
+130 MiB stage-stride delta, record tables and transient slack, and the 512 MiB
+`kExl3WidePrefillMarginBytes` margin is checked at `WidePrefill::Acquire`.
+The non-serving `FitExpertCache` path sizes the cache before decoder creation,
+so `expert_store.cpp` reserves 3 GiB (`kExl3Reserve`) for the up-to-2.585 GiB
+scratch plus the stage delta; the planner counts the exact scratch separately
+and uses the serving 1 GiB reserve. `DS41_EXL3_CHUNK_ROWS` is honored by the
+planner exactly as by `v41_decode.cpp`.
 
 ---
 
@@ -152,6 +171,14 @@ launcher prints them before launch:
 KV is 1,162 B/token thanks to FP4 compression: 38 MB at 32K, 151 MB at 128K,
 1.14 GiB at the native 1M. Long context is cheap in memory here; it is not
 cheap in prefill time.
+
+With the EXL3 sidecar lane the routed-expert line becomes 98.72 GiB of
+records, the EXL3 chunk scratch adds 2.59 GiB at the split-wide 9216-row
+default (0.57 GiB at 2048), the EXL3 wide-prefill margin adds 0.5 GiB and the
+serving EXL3 headroom adds 1 GiB reserve. On the measured host that resolves
+to an 86.22 GiB expert cache (99.9% warm prefill route hits, 99.9% total
+session route hits) and still clears the cold-16K prefill gate by more than
+2.6x.
 
 ---
 

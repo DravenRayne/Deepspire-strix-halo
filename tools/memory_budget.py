@@ -72,9 +72,10 @@ SPLIT_WIDE_PREFILL_SCRATCH_GIB = 0.5
 WIDE_PREFILL_BATCH = 16384
 # EXL3 routed-expert scratch and runtime headroom, mirrored from v41_decode.cpp
 # and expert_store.cpp/runner.cpp. 6 route slots per token row; the engine
-# chunks prefill rows at min(DS41_EXL3_CHUNK_ROWS, prefill_batch), with both
-# F32 partial buffers at least 20 split rows of the up projection.
-EXL3_CHUNK_ROWS = 2048
+# chunks prefill rows at min(DS41_EXL3_CHUNK_ROWS,
+# max(prefill_batch, wide_prefill_cap when DS41_WIDE_SPLIT=1)), with both F32
+# partial buffers at least 20 split rows of the up projection.
+EXL3_CHUNK_ROWS = 9216
 EXL3_MIN_CHUNK_ROWS = 16
 EXL3_N_FF = 2304
 EXL3_ROUTE_SLOTS = 6
@@ -87,9 +88,10 @@ EXL3_BUCKET_SCRATCH_BYTES = EXL3_GROUP_SLOTS * EXL3_BUCKET_BYTES + 4
 # sized for the chunk's slots just like the xh/part buffers.
 EXL3_WMMA_BUCKET_BYTES = 16
 EXL3_GROUP_ORDER_BYTES = 4
-# extra expert-cache headroom in serving (runner.cpp kExl3ExpertHeadroomBytes)
-# and non-serving FitExpertCache (expert_store.cpp kExl3Reserve); the planner
-# takes the larger applicable reserve once, not both summed.
+# serving expert-cache headroom (runner.cpp kExl3ExpertHeadroomBytes); the
+# non-serving FitExpertCache path reserves 3 GiB (expert_store.cpp
+# kExl3Reserve) because it sizes the cache before the decoder allocates the
+# EXL3 scratch, which this planner counts separately for the serving lane.
 EXL3_RUNTIME_HEADROOM_GIB = 1.0
 # extra margin before mapping a wide prefill pass (runner.cpp
 # kExl3WidePrefillMarginBytes).
@@ -185,11 +187,28 @@ def exl3_chunk_rows(env: dict | None = None) -> int:
     return max(EXL3_MIN_CHUNK_ROWS, min(EXL3_CHUNK_ROWS, value))
 
 
+def exl3_wide_cap_rows(env: dict | None = None) -> int:
+    env = os.environ if env is None else env
+    raw = (env.get("DS41_WIDE_PREFILL_ROWS") or "").strip()
+    try:
+        value = int(raw) if raw else WIDE_PREFILL_BATCH
+    except ValueError:
+        value = WIDE_PREFILL_BATCH
+    return max(2048, min(WIDE_PREFILL_BATCH, value // 16 * 16))
+
+
+def exl3_scratch_row_limit(prefill_batch: int, env: dict | None = None) -> int:
+    env = os.environ if env is None else env
+    pb = prefill_batch or 2048
+    wide_rows = (exl3_wide_cap_rows(env)
+                 if env.get("DS41_WIDE_SPLIT", "").strip() == "1" else 0)
+    return max(16, min(exl3_chunk_rows(env), max(pb, wide_rows)))
+
+
 def exl3_scratch_bytes(prefill_batch: int, env: dict | None = None) -> int:
     """Mirror v41_decode.cpp's EXL3 scratch (F16 xh_a/b + F32 part_a/b,
     verify buckets and S7 grouped tasks/order)."""
-    pb = prefill_batch or 2048
-    cap_rows = max(16, min(exl3_chunk_rows(env), pb))
+    cap_rows = exl3_scratch_row_limit(prefill_batch, env)
     slots = cap_rows * EXL3_ROUTE_SLOTS
     min_up_split = EXL3_MIN_UP_SPLIT_ROWS * EXL3_ROUTE_SLOTS * EXL3_N_FF
     part_a = max(slots * N_EMBD, slots * EXL3_N_FF, min_up_split)
@@ -495,7 +514,7 @@ def main(argv=None):
             "vision_gib": vision_bytes / GIB,
             "adapter_gib": adapter_bytes / GIB,
             "exl3_scratch_gib": exl3_scratch / GIB,
-            "exl3_chunk_rows": (max(16, min(exl3_chunk_rows(), pb))
+            "exl3_chunk_rows": (exl3_scratch_row_limit(pb)
                                 if exl3_sidecar else 0),
             "exl3_headroom_gib": exl3_headroom / GIB,
             "exl3_wide_margin_gib": exl3_wide_margin / GIB,
