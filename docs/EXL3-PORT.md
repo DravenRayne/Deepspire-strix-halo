@@ -1,10 +1,11 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-22 (Session 1, M0; Session 2, M1; Session 3, M2a)
-Status: S1 (M0), S2 (M1) and S3 (M2a) complete — host oracle, sidecar
-builder/verifier, manifest loader, variable-record Gufo store and EXL3
-option/load plumbing. No EXL3 kernels yet: inference with an EXL3 sidecar
-fails closed until S5; the default GGUF lane is unchanged.
+Date: 2026-12-22 (Session 1, M0; Session 2, M1; Session 3, M2a; Session 4, M2b)
+Status: S1 (M0), S2 (M1), S3 (M2a) and S4 (M2b) complete — host oracle,
+sidecar builder/verifier, manifest loader, variable-record Gufo store, EXL3
+option/load plumbing, and EXL3 device helpers/decode kernels with GPU parity
+tests. Inference with an EXL3 sidecar still fails closed until S5 wires
+`exl3_moe()`; the default GGUF lane is unchanged.
 
 ## 1. Scope and provenance
 
@@ -231,9 +232,64 @@ per-stage once S4/S5 measurements land.
   - `--decode` with the sidecar fails closed with the explicit "EXL3
     routed-expert inference is not wired yet" error.
 
-## 7. Follow-ups
+## 7. EXL3 device helpers and decode kernels (S4 / M2b)
 
-- S4 (M2b): device helpers, decode kernels, GPU parity test using the
-  tolerances above and this host oracle.
+- `kernels/rocm/exl3_common.h` (patch series) — adapted Crucible v0.53.0
+  device helpers for gfx1151: raw-buffer cache hints/loads (`StreamRsrc`,
+  `LoadB128`, `kStreamOnceAux`), `Dot2`/`DualDot2`, `Wht128`/`Wht128Dpp`/
+  `Wht128Lane`, `RoundH`/`RoundBf16Bits`, `LinScaleLane`/`LinInLane`/
+  `LinOutLane`, mul1 `Mul1Product`/`Mul1Pair`/`DecodeLane`, `Dsv41ExpertColumn`
+  (unstriped `striped=0` path), descriptor lookup helpers (`Exl3Proj`),
+  `Exl3GemmJob`/`Item`/`Exl3GemmBody`/`Exl3GemmKernel`, and `NeedsThirdWord`.
+  Crucible's `GemmPairBody` is intentionally excluded (its `T = 8*K` two-column
+  decode is wrong for half-K codes 15/25; routed widths never use the paired
+  dense path). `DecodeLane`, `Exl3GemmBody` and the GEMVs also avoid reading a
+  third dword for half-K widths.
+- `kernels/rocm/ds41_exl3_moe.hip.cpp` (patch series) — `Dsv41MoeExl3InTransformKernel`
+  (gate/up and down), `Dsv41MoeExl3OutTransformKernel` (split reduction + WHT128
+  + `svh`, explicit FP32 or BF16 rounding epilogue), `Dsv41MoeFastGemvR1Kernel`
+  for width codes `{1, 15, 2, 25}` (staggered K-split decode and `Ascending`
+  exact order), `Dsv41MoeExactGemvKernel` fallback, `Dsv41MoeGroupSmallRowsKernel`
+  with the 48-byte `Dsv41MoeSmallBucket` (cap 6 verify / cap 8 multi-row), and a
+  single-projection `Exl3GemmBody` WMMA kernel. Expert lookup is
+  `base_table[e] + descs[e].p[mat]` (record-relative offsets plus width code),
+  mapping descriptor `p[Gate]`/`p[Up]`/`p[Down]` to manifest `w1`/`w3`/`w2`;
+  no per-prepare descriptor updates. Dropped routes (`ids[slot] < 0`) are
+  skipped by GEMVs/transforms and zeroed by the output transform.
+- Host dispatch in `ds41_v41.h` / `ds41_exl3_moe.hip.cpp`: C API
+  `ds41_v41_exl3_moe_in_transform`, `..._out_transform`, `..._fast_gemv_r1`,
+  `..._exact_gemv` (Crucible `CoalescedExact` dispatch to ascending R1, else
+  generic exact), `..._exact_gemv_generic`, `..._group_small_rows`, and
+  `ds41_v41_exl3_gemm`. Split-K policy and scratch sizing use the S1
+  `Exl3DecodeSplits`/`Exl3SplitElements`/`Exl3SplitBytes` rules: real 1214
+  shapes select 20 splits for gate/up and 2 for down; synthetic 512->256 /
+  256->512 check 4 / 2.
+- `tests/exl3_moe_test.cpp` (patch series, `deepseek41flash_exl3_moe_test`,
+  ctest `deepseek41flash.exl3_moe`, labels `hip;gpu;rdna35;exl3;linux`):
+  - synthetic parity for all width codes `{1,15,2,25}` and both projection
+    shapes: input transform vs `HostActivationTransform` (≤1 half ULP), split
+    GEMV + output transform vs `HostMul1MatVec` (relative L2 ≤1e-3, max abs
+    ≤1e-3·max(1,|ref|)), FP32 and BF16 epilogues, exact dispatch and generic
+    fallback cross-check, and `Exl3GemmBody` WMMA rows=17 padding vs host and
+    vs exact GEMV (relative L2 ≤5e-4);
+  - mixed-width batch across projections with `topk=2` input sharing, a
+    dropped route, mixed-K host dispatch loops, and route bucket cap 6/8 checks;
+  - real Mia layer-0 sidecar experts covering every projection/width present
+    (gate/up `{1,2,15}`, down `{1,2,15,25}`; representative experts 0,1,2,3,6)
+    with splits 20/2, dropped route, real expert-0 WMMA vs host, and real
+    expert-0 exact dispatch (mixed K=15/25 gate/up/down) vs host.
+  - Measured worst errors: max abs ratio 2.14e-5 of `max(1,|ref|)`, relative
+    L2 2.04e-5 (well inside the documented tolerance).
+- Metadata/register check (`kernel_regs.py check-spills` on the built
+  `ds41_exl3_moe.hip.cpp.o`): 19 kernels, 0 scratch bytes, 0 VGPR/SGPR spills
+  (Fast R1 38–43 VGPR, exact GEMV 28 VGPR, transforms 35–36 VGPR, WMMA 47 VGPR;
+  static LDS 0–20228 bytes).
+- Validation on this host: `scripts/build.sh` with `BUILD_TESTS=1` passes;
+  `deepseek41flash.exl3_moe` passes; existing `exl3_format`, `exl3_manifest`,
+  `exl3_store` and `expert_store` tests pass unchanged. No `moe()` wiring yet
+  (S5); GGUF lane untouched.
+
+## 8. Follow-ups
+
 - S5 (M2c): `exl3_moe()` wiring (decode/verify/prefill fallback), FFN scratch,
   runtime headroom re-check, and coherent smoke/parity/microbench.
