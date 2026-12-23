@@ -1,9 +1,10 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-22 (Session 1, M0; Session 2, M1)
-Status: S1 (M0) and S2 (M1) complete — host oracle, sidecar builder/verifier,
-manifest loader and CPU tests only; no GPU engine changes and no change to the
-default GGUF lane.
+Date: 2026-12-22 (Session 1, M0; Session 2, M1; Session 3, M2a)
+Status: S1 (M0), S2 (M1) and S3 (M2a) complete — host oracle, sidecar
+builder/verifier, manifest loader, variable-record Gufo store and EXL3
+option/load plumbing. No EXL3 kernels yet: inference with an EXL3 sidecar
+fails closed until S5; the default GGUF lane is unchanged.
 
 ## 1. Scope and provenance
 
@@ -180,9 +181,59 @@ per-stage once S4/S5 measurements land.
     codes/section sizes/bounds/overlap/alignment/record spans/truncated
     files/pins, plus real layer-0 manifest validation and descriptor fields.
 
-## 6. Follow-ups
+## 6. Variable-record store and load plumbing (S3 / M2a)
 
-- S3 (M2a): variable-record Gufo Store, descriptor table upload and option/load
-  plumbing.
+- `gufo::expert_stream::Store` (`vendor/gufo/src/runtime/hip/expert_stream/
+  store.{hpp,cpp}`, patch series) gains an explicit `Layout::record_mode`
+  discriminator and per-layer/per-expert `Layout::records` table (absolute
+  file offsets, 4 KiB aligned, nonzero lengths, span/overlap/bounds
+  validation). `pieces` must be 1 and `Piece.offset` must be 0; the file
+  handle still comes from `Piece`.
+- Record mode reads each record at its absolute offset without adjacent-expert
+  coalescing, sizes cache slots from record size classes (4 KiB rounded, with
+  slot-base alignment checks on both device-page and managed allocations),
+  looks size classes up per `(layer, expert)` everywhere (`acquire`, victims,
+  seeding, shrink/release/restore), sets the demand/prefetch row stride eagerly
+  to the maximum record size, and keeps one base-pointer table (`table[0]`).
+  Fixed-piece mode is unchanged. Tails attachment and routing traces are
+  rejected early in record mode.
+- `runtime/expert_store.{h,cpp}` creates the EXL3 store from the validated
+  manifest (`LoadExl3Manifest` with the pinned Mia fingerprint and optional
+  `DS41_EXL3_SIDECAR_ID` pin), uploads the constant
+  `Dsv41Exl3RecordDesc[40][384]` table once, exposes
+  `ds41_expert_store_is_exl3`,
+  `ds41_expert_store_exl3_descriptors` and
+  `ds41_expert_store_prepare_exl3` (per-layer base table; descriptor mapping
+  `w1`→Gate, `w3`→Up, `w2`→Down), and rejects tails. Extra EXL3 runtime
+  headroom (+1 GiB probe reserve, +1 GiB serving headroom, +512 MiB wide
+  prefill margin) accounts for larger record strides and upcoming transform
+  scratch.
+- Option/load plumbing: `--exl3-expert-sidecar PATH` in `extension.json` /
+  `provider_options.hpp` / `ModelOptions` / `ds41_engine_options`, optional
+  `DS41_EXL3_SIDECAR` env fallback, `--exl3-expert-sidecar` in `load_probe`.
+  The option implies streaming, is rejected with TP2, and fails closed at
+  startup on `DS41_EXPERT_TRACE` or a present GGUF `.expert-tails` file.
+  GGUF `ds41_expert_store_prepare` refuses an EXL3 store with a clear message
+  until S5 wires `exl3_moe()`.
+- Validation on this host:
+  - new GPU test `tests/exl3_store_test.cpp` (`deepseek41flash.exl3_store`):
+    malformed record tables/overlap/alignment/bounds/truncation, multi-size
+    classes within a layer, same-layer eviction/victim scoring, >64 demand
+    misses before Fit, prefetch before Fit and wrap/adoption/parity-half reuse,
+    seed/release/restore with record classes, and slot alignment on managed
+    and device-page paths;
+  - existing `expert_stream_test` and `deepseek41flash.expert_store` pass
+    unchanged;
+  - `ds41_load_probe --upload --stream-experts --exl3-expert-sidecar <full
+    sidecar>` validates the Mia sidecar, uploads descriptors and seeds the
+    cache (4,629 experts / 32.36 GiB read in 12.95 s with the available
+    47.3 GiB grant; cache-rate target measured in later sessions);
+  - `--decode` with the sidecar fails closed with the explicit "EXL3
+    routed-expert inference is not wired yet" error.
+
+## 7. Follow-ups
+
 - S4 (M2b): device helpers, decode kernels, GPU parity test using the
   tolerances above and this host oracle.
+- S5 (M2c): `exl3_moe()` wiring (decode/verify/prefill fallback), FFN scratch,
+  runtime headroom re-check, and coherent smoke/parity/microbench.

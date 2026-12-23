@@ -1,0 +1,1870 @@
+diff -ruN a/src/models/deepseek41flash/engine.cpp b/src/models/deepseek41flash/engine.cpp
+--- a/src/models/deepseek41flash/engine.cpp	2026-12-22 21:52:57.302035419 -0600
++++ b/src/models/deepseek41flash/engine.cpp	2026-12-22 21:56:57.041537502 -0600
+@@ -83,6 +83,9 @@
+   engine_options.prefill_batch = options.prefill_batch;
+   engine_options.stream_experts = options.stream_experts;
+   engine_options.expert_cache_bytes = options.expert_cache_bytes;
++  engine_options.exl3_expert_sidecar =
++      options.exl3_expert_sidecar.empty() ? nullptr
++                                          : options.exl3_expert_sidecar.c_str();
+   engine_options.tp = options.tp;
+   engine_options.dspark_model_path = options.dspark_model_path.empty()
+                                          ? nullptr
+@@ -327,6 +330,10 @@
+   return ds41_engine_expert_store(engine_) != nullptr;
+ }
+ 
++bool Model::UsesExl3Experts() const noexcept {
++  return ds41_engine_expert_store_is_exl3(engine_);
++}
++
+ void Model::ReleaseWideScratch() const {
+   ds41_engine_release_wide(engine_);
+ }
+diff -ruN a/src/models/deepseek41flash/engine.hpp b/src/models/deepseek41flash/engine.hpp
+--- a/src/models/deepseek41flash/engine.hpp	2026-12-17 20:47:19.668537594 -0600
++++ b/src/models/deepseek41flash/engine.hpp	2026-12-22 21:56:57.041537502 -0600
+@@ -33,6 +33,10 @@
+   /// Streamed expert cache bytes (0 sizes it from available memory); nonzero
+   /// implies stream_experts.
+   std::uint64_t expert_cache_bytes = 0;
++  /// Optional EXL3 routed-expert sidecar directory. When nonempty, routed
++  /// experts stream from the sidecar's variable-length records; implies
++  /// stream_experts and is rejected with TP2 in the first pass.
++  std::string exl3_expert_sidecar;
+ 
+   /// Optional DSpark support model. Empty leaves speculative decoding off.
+   std::string dspark_model_path;
+@@ -114,6 +118,8 @@
+   [[nodiscard]] std::uint32_t PrefillBatch() const noexcept;
+   /// Routed experts stream from the SSD through a bounded cache.
+   [[nodiscard]] bool StreamsExperts() const noexcept;
++  /// The streamed expert store reads an EXL3 sidecar.
++  [[nodiscard]] bool UsesExl3Experts() const noexcept;
+   /// The streamed expert store serving sizes once the sessions exist; null
+   /// for a resident model.
+   [[nodiscard]] gufo::expert_stream::Store* ExpertStore() const noexcept;
+diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41flash/extension.cmake
+--- a/src/models/deepseek41flash/extension.cmake	2026-12-22 21:52:57.318878202 -0600
++++ b/src/models/deepseek41flash/extension.cmake	2026-12-22 21:58:58.172138399 -0600
+@@ -219,6 +219,8 @@
+   _deepseek41flash_test(${name} "hip;gpu;rdna35;quality"
+     LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
+ endforeach()
++_deepseek41flash_test(exl3_store "hip;gpu;rdna35;exl3;linux"
++  LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
+ # Needs a model: GUFO_DS41_MODEL, or the first argument.
+ _deepseek41flash_test(text_lora "hip;gpu;rdna35;external-model"
+   LINK_LIBRARIES gufo_deepseek41flash_hip gufo_deepseek41flash gufo_ext_hip)
+diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41flash/extension.json
+--- a/src/models/deepseek41flash/extension.json	2026-12-22 21:52:57.318910012 -0600
++++ b/src/models/deepseek41flash/extension.json	2026-12-22 21:58:58.189138624 -0600
+@@ -253,6 +253,19 @@
+         "deepseek41"
+       ],
+       "help": "Streamed expert cache bytes; implies --stream-experts (default: what the sessions leave)"
++    },
++    {
++      "name": "--exl3-expert-sidecar",
++      "type": "path",
++      "commands": [
++        "serve",
++        "bench",
++        "prompt"
++      ],
++      "providers": [
++        "deepseek41"
++      ],
++      "help": "EXL3 routed-expert sidecar directory; streams variable-length EXL3 expert records instead of the GGUF routed tensors (implies --stream-experts; rejected with TP2)"
+     }
+   ],
+   "targets": {
+@@ -305,6 +318,14 @@
+       ],
+       "role": "test"
+     },
++    "deepseek41flash_exl3_store_test": {
++      "requires": [
++        "testing",
++        "hip",
++        "linux"
++      ],
++      "role": "test"
++    },
+     "deepseek41flash_vision_prompt_test": {
+       "requires": [
+         "testing",
+@@ -520,6 +541,12 @@
+       "ctest": "deepseek41flash\\.exl3_manifest",
+       "check_pr": true,
+       "windows_build": true
++    },
++    {
++      "target": "deepseek41flash_exl3_store_test",
++      "ctest": "deepseek41flash\\.exl3_store",
++      "check_pr": true,
++      "windows_build": false
+     }
+   ],
+   "test_labels": [
+diff -ruN a/src/models/deepseek41flash/provider_options.hpp b/src/models/deepseek41flash/provider_options.hpp
+--- a/src/models/deepseek41flash/provider_options.hpp	2026-12-15 10:41:03.591523754 -0600
++++ b/src/models/deepseek41flash/provider_options.hpp	2026-12-22 21:56:57.008537066 -0600
+@@ -26,6 +26,13 @@
+     }
+     options.expert_cache_bytes = static_cast<std::uint64_t>(*bytes);
+   }
++  if (const auto* sidecar =
++          FindOption<std::string>(given, "--exl3-expert-sidecar")) {
++    if (sidecar->empty()) {
++      throw std::invalid_argument("--exl3-expert-sidecar must not be empty");
++    }
++    options.exl3_expert_sidecar = *sidecar;
++  }
+ }
+ 
+ }  // namespace gufo::models::deepseek_v41_flash
+diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/runner.cpp
+--- a/src/models/deepseek41flash/runner.cpp	2026-12-22 21:52:57.317170196 -0600
++++ b/src/models/deepseek41flash/runner.cpp	2026-12-22 21:57:37.060066291 -0600
+@@ -68,10 +68,15 @@
+ // 2 and 4 sessions), transient prefill peaks (~0.3-0.6 GiB) and margin
+ // against swap.
+ constexpr std::size_t kExpertHeadroomBytes = std::size_t{2} << 30;
++// Extra headroom for an EXL3 routed-expert sidecar: larger variable-record
++// stage strides plus the EXL3 transform/partial scratch added in M2c.
++constexpr std::size_t kExl3ExpertHeadroomBytes = std::size_t{1} << 30;
+ // Free memory a wide prefill keeps beside its rows and the expert store's
+ // floor: the routed kernels' per-pass temporaries, which double with the
+ // batch, and the dense kernels' scratch growing to the wide batch.
+ constexpr std::uint64_t kWidePrefillMarginBytes = std::uint64_t{512} << 20;
++// EXL3 adds transform/partial buffers to a wide prefill pass.
++constexpr std::uint64_t kExl3WidePrefillMarginBytes = std::uint64_t{512} << 20;
+ // Prompt-cache transfer streams besides each session's own: one capture or
+ // restore batch leases at most this many. Gufo's default of 64 holds about
+ // 0.4 GiB more GPU memory, which streamed builds lose from the expert cache.
+@@ -232,7 +237,8 @@
+       return;
+     const auto start = std::chrono::steady_clock::now();
+     const std::uint64_t need =
+-        bytes + (store ? store->FloorBytes() : 0) + kWidePrefillMarginBytes;
++        bytes + (store ? store->FloorBytes() : 0) + kWidePrefillMarginBytes +
++        (model_->UsesExl3Experts() ? kExl3WidePrefillMarginBytes : 0);
+     const std::uint64_t available = ext::HostAvailableBytes();
+     /* BlackRiver: always take the wide pass for a prompt that wants one.
+      * Upstream's Worthwhile gate stayed on narrow passes for models whose
+@@ -650,7 +656,9 @@
+     TextRunnerExpertCacheClaim experts{};
+     if (auto* store = model_->ExpertStore()) {
+       experts.store = store;
+-      experts.headroom_bytes = kExpertHeadroomBytes;
++      experts.headroom_bytes =
++          kExpertHeadroomBytes +
++          (model_->UsesExl3Experts() ? kExl3ExpertHeadroomBytes : 0);
+       experts.prompt_cache_share_per_session_bytes = ram_share_bytes_;
+     }
+     return {
+diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/deepseek41flash/runtime/expert_store.cpp
+--- a/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-22 21:52:57.317230831 -0600
++++ b/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-22 22:02:32.091967603 -0600
+@@ -13,6 +13,7 @@
+ #include <filesystem>
+ #include <fstream>
+ #include <gufo/ext/host_budget.hpp>
++#include <gufo/ext/platform/mapped_file.hpp>
+ #include <memory>
+ #include <sstream>
+ #include <string>
+@@ -22,6 +23,7 @@
+ 
+ #include "model.h"
+ #include "model_data_internal.h"
++#include "runtime/exl3_manifest.h"
+ 
+ namespace {
+ 
+@@ -50,6 +52,11 @@
+  * (E113). */
+ constexpr uint64_t kReserveBatch = 2048;
+ constexpr uint64_t kReservePerToken = 320 << 10;
++/* Variable-record EXL3 stores keep larger demand/prefetch stage strides
++ * (largest record vs average GGUF expert) and will add transform/partial
++ * scratch in M2c; hold an explicit extra headroom so cache sizing does not
++ * consume it. */
++constexpr uint64_t kExl3Reserve = 1 * kGiB;
+ 
+ constexpr std::array<uint16_t, DS41_N_LAYER * DS41_MAX_EXPERT>
+     kDefaultExpertRank = {
+@@ -73,6 +80,14 @@
+   uint32_t n_expert = DS41_MAX_EXPERT;  // routed experts per layer in the GGUF
+   /* Free memory ds41_expert_store_fit_available leaves for the sessions. */
+   uint64_t headroom = 0;
++  /* EXL3 sidecar state: the retained experts.bin handle (the store reopens
++   * its own read handles from it), the constant device descriptor table and
++   * validated geometry/pins. */
++  bool is_exl3 = false;
++  gufo::platform::PlatformFile exl3_bin = gufo::platform::kInvalidFile;
++  ds41::exl3::Dsv41Exl3RecordDesc* descriptors = nullptr;
++  std::string exl3_sidecar_id;
++  std::string exl3_fingerprint;
+ };
+ 
+ namespace {
+@@ -263,49 +278,147 @@
+                                             uint32_t prefill_batch,
+                                             const char* histogram_path,
+                                             const char* hotness_path,
+-                                            const char* engram_path) {
++                                            const char* engram_path,
++                                            const char* exl3_sidecar) {
++  static_assert(DS41_N_LAYER == ds41::exl3::kDsv41Layers,
++                "EXL3 sidecar geometry mismatch");
++  static_assert(DS41_MAX_EXPERT == ds41::exl3::kDsv41Experts,
++                "EXL3 sidecar expert count mismatch");
++  static_assert(DS41_N_EMBD == ds41::exl3::kDsv41Hidden,
++                "EXL3 sidecar hidden size mismatch");
++  static_assert(DS41_N_FF_EXP == ds41::exl3::kDsv41Inter,
++                "EXL3 sidecar intermediate size mismatch");
+   if (!model || !weights || model->n_shards > DS41_MAX_SHARDS ||
+       weights->n_expert < DS41_N_EXPERT_USED ||
+       weights->n_expert > DS41_MAX_EXPERT)
+     return nullptr;
++  const bool use_exl3 = exl3_sidecar && *exl3_sidecar;
++  if (use_exl3) {
++    if (weights->n_expert != DS41_MAX_EXPERT) {
++      fprintf(stderr,
++              "ds41: an EXL3 routed-expert sidecar requires the full %u-expert "
++              "GGUF model\n",
++              DS41_MAX_EXPERT);
++      return nullptr;
++    }
++    if (const char* trace = std::getenv("DS41_EXPERT_TRACE");
++        trace && *trace) {
++      fprintf(stderr,
++              "ds41: DS41_EXPERT_TRACE is not supported with an EXL3 "
++              "routed-expert sidecar\n");
++      return nullptr;
++    }
++  }
+   auto owner = std::make_unique<ds41_expert_store>();
+   owner->n_expert = weights->n_expert;
+-  /* Each layer's gate, up and down expert tensors, found in the shard that
+-   * holds them. */
+   gufo::expert_stream::Layout layout;
+   layout.experts = owner->n_expert;
+   layout.top_k = DS41_N_EXPERT_USED;
+-  layout.pieces = 3;
+   layout.max_batch_tokens = wide_prefill_cap_rows();
+   layout.table_experts = DS41_MAX_EXPERT;  // kernels index a fixed-width table
+-  layout.layers.resize(DS41_N_LAYER);
+-  for (uint32_t layer = 0; layer < DS41_N_LAYER; ++layer) {
+-    const auto& w = weights->layer[layer];
+-    const ds41_tensor* tensors[] = {w.ffn_gate_exps, w.ffn_up_exps,
+-                                    w.ffn_down_exps};
+-    for (const ds41_tensor* t : tensors) {
+-      if (!t || !t->bytes || t->bytes % owner->n_expert)
+-        return nullptr;
++  if (use_exl3) {
++    ds41::exl3::Exl3ManifestOptions manifest_options;
++    manifest_options.sidecar_dir = exl3_sidecar;
++    manifest_options.layers = DS41_N_LAYER;
++    manifest_options.experts_per_layer = weights->n_expert;
++    manifest_options.hidden = DS41_N_EMBD;
++    manifest_options.inter = DS41_N_FF_EXP;
++    if (const char* pin = std::getenv("DS41_EXL3_SIDECAR_ID"); pin && *pin)
++      manifest_options.expected_sidecar_id = pin;
++    ds41::exl3::Exl3Manifest manifest;
++    try {
++      manifest = ds41::exl3::LoadExl3Manifest(manifest_options);
++    } catch (const std::exception& error) {
++      fprintf(stderr, "ds41: EXL3 sidecar %s: %s\n", exl3_sidecar,
++              error.what());
++      return nullptr;
++    }
++    std::string base = exl3_sidecar;
++    while (base.size() > 1 && base.back() == '/')
++      base.pop_back();
++    std::string error;
++    const gufo::platform::PlatformFile bin =
++        gufo::platform::OpenReadFile(base + "/experts.bin", &error);
++    if (!gufo::platform::FileValid(bin)) {
++      fprintf(stderr, "ds41: cannot open EXL3 sidecar experts.bin: %s\n",
++              error.c_str());
++      return nullptr;
++    }
++    owner->exl3_bin = bin;
++    const size_t n_desc = static_cast<size_t>(manifest.layers) *
++                          static_cast<size_t>(manifest.experts_per_layer);
++    void* descriptors = nullptr;
++    if (hipMalloc(&descriptors, n_desc * sizeof(ds41::exl3::Dsv41Exl3RecordDesc)) !=
++            hipSuccess ||
++        hipMemcpy(descriptors, manifest.descriptors.data(),
++                  n_desc * sizeof(ds41::exl3::Dsv41Exl3RecordDesc),
++                  hipMemcpyHostToDevice) != hipSuccess) {
++      (void)hipGetLastError();
++      if (descriptors)
++        (void)hipFree(descriptors);
++      gufo::platform::CloseFile(bin);
++      fprintf(stderr, "ds41: failed to upload the EXL3 record descriptors\n");
++      return nullptr;
++    }
++    owner->is_exl3 = true;
++    owner->descriptors =
++        static_cast<ds41::exl3::Dsv41Exl3RecordDesc*>(descriptors);
++    owner->exl3_sidecar_id = manifest.sidecar_id;
++    owner->exl3_fingerprint = manifest.checkpoint_fingerprint;
++    fprintf(stderr,
++            "ds41: EXL3 expert sidecar %s: %d layers x %d experts, %.2f GiB "
++            "records, sidecar_id=%s\n",
++            exl3_sidecar, manifest.layers, manifest.experts_per_layer,
++            static_cast<double>(manifest.bin_bytes) / (1ull << 30),
++            manifest.sidecar_id.c_str());
++    layout.pieces = 1;
++    layout.record_mode = true;
++    layout.layers.resize(DS41_N_LAYER);
++    layout.records.resize(DS41_N_LAYER);
++    for (uint32_t layer = 0; layer < DS41_N_LAYER; ++layer) {
+       gufo::expert_stream::Piece piece;
+-      piece.bytes = t->bytes / owner->n_expert;
+-      for (uint32_t s = 0; s < model->n_shards; ++s) {
+-        const uint64_t start = model->shard_offset[s];
+-        if (t->abs_offset >= start &&
+-            t->abs_offset - start <= model->shard_size[s] &&
+-            t->bytes <= model->shard_size[s] - (t->abs_offset - start)) {
+-          piece.file = model->shard_fd[s];
+-          piece.offset = t->abs_offset - start;
+-          break;
++      piece.file = owner->exl3_bin;
++      layout.layers[layer].push_back(piece);
++      layout.records[layer].resize(owner->n_expert);
++      for (uint32_t e = 0; e < owner->n_expert; ++e) {
++        const auto& record = manifest.Record(static_cast<int>(layer),
++                                             static_cast<int>(e));
++        layout.records[layer][e] = {record.offset, record.length};
++      }
++    }
++  } else {
++    /* Each layer's gate, up and down expert tensors, found in the shard that
++     * holds them. */
++    layout.pieces = 3;
++    layout.layers.resize(DS41_N_LAYER);
++    for (uint32_t layer = 0; layer < DS41_N_LAYER; ++layer) {
++      const auto& w = weights->layer[layer];
++      const ds41_tensor* tensors[] = {w.ffn_gate_exps, w.ffn_up_exps,
++                                      w.ffn_down_exps};
++      for (const ds41_tensor* t : tensors) {
++        if (!t || !t->bytes || t->bytes % owner->n_expert)
++          return nullptr;
++        gufo::expert_stream::Piece piece;
++        piece.bytes = t->bytes / owner->n_expert;
++        for (uint32_t s = 0; s < model->n_shards; ++s) {
++          const uint64_t start = model->shard_offset[s];
++          if (t->abs_offset >= start &&
++              t->abs_offset - start <= model->shard_size[s] &&
++              t->bytes <= model->shard_size[s] - (t->abs_offset - start)) {
++            piece.file = model->shard_fd[s];
++            piece.offset = t->abs_offset - start;
++            break;
++          }
+         }
++        if (piece.file == gufo::platform::kInvalidFile)
++          return nullptr;
++        layout.layers[layer].push_back(piece);
+       }
+-      if (piece.file == gufo::platform::kInvalidFile)
+-        return nullptr;
+-      layout.layers[layer].push_back(piece);
+     }
+   }
+   gufo::expert_stream::Policy policy;
+   policy.cache_limit_bytes = cache_limit_bytes;
+-  owner->headroom = kReserve;
++  owner->headroom = kReserve + (use_exl3 ? kExl3Reserve : 0);
+   if (prefill_batch > kReserveBatch)
+     owner->headroom += (prefill_batch - kReserveBatch) * kReservePerToken;
+   /* The histogram when it parses, then the persisted hotness blended into
+@@ -359,21 +472,52 @@
+     if (n >= 8 && n <= 512) policy.prefetch_stage_rows = (uint32_t)n;
+   }
+   owner->store = gufo::expert_stream::Store::Create(layout, policy);
+-  if (!owner->store)
++  if (!owner->store) {
++    if (owner->descriptors) {
++      (void)hipFree(owner->descriptors);
++      (void)hipGetLastError();
++    }
++    if (gufo::platform::FileValid(owner->exl3_bin))
++      gufo::platform::CloseFile(owner->exl3_bin);
+     return nullptr;
++  }
+   return owner.release();
+ }
+ 
+ void ds41_expert_store_destroy(ds41_expert_store* store) {
+-  if (store && store->store)
++  if (!store)
++    return;
++  if (store->store)
+     (void)store->store->SaveHotness();
++  store->store.reset();
++  if (store->descriptors) {
++    (void)hipFree(store->descriptors);
++    (void)hipGetLastError();
++  }
++  if (gufo::platform::FileValid(store->exl3_bin))
++    gufo::platform::CloseFile(store->exl3_bin);
+   delete store;
+ }
+ 
++bool ds41_expert_store_is_exl3(const ds41_expert_store* store) {
++  return store && store->is_exl3;
++}
++
++const ds41::exl3::Dsv41Exl3RecordDesc* ds41_expert_store_exl3_descriptors(
++    const ds41_expert_store* store) {
++  return store && store->is_exl3 ? store->descriptors : nullptr;
++}
++
+ bool ds41_expert_store_attach_tails(ds41_expert_store* store,
+                                     const char* path) {
+   if (!store || !path)
+     return false;
++  if (store->is_exl3) {
++    fprintf(stderr,
++            "ds41: expert tails are not supported with an EXL3 expert "
++            "sidecar\n");
++    return false;
++  }
+   if (store->store->AttachTails(path))
+     return true;
+   fprintf(stderr,
+@@ -402,6 +546,16 @@
+     hipEvent_t routes_ready, uint32_t route_width) {
+   if (!store || !gate || !up || !down)
+     return false;
++  if (store->is_exl3) {
++    static bool warned = false;
++    if (!warned) {
++      warned = true;
++      fprintf(stderr,
++              "ds41: EXL3 routed-expert inference is not wired yet; the GGUF "
++              "prepare path refuses an EXL3 store\n");
++    }
++    return false;
++  }
+   const void* tables[3] = {};
+   if (!store->store->Prepare(layer, routes, n_tokens, tables, overlap,
+                              overlap_context, routes_ready, nullptr,
+@@ -413,6 +567,20 @@
+   return true;
+ }
+ 
++bool ds41_expert_store_prepare_exl3(
++    ds41_expert_store* store, uint32_t layer, const int32_t* routes,
++    uint32_t n_tokens, const void** base_table, hipStream_t stream,
++    hipEvent_t routes_ready) {
++  if (!store || !store->is_exl3 || !base_table)
++    return false;
++  const void* tables[1] = {};
++  if (!store->store->Prepare(layer, routes, n_tokens, tables, nullptr, nullptr,
++                             routes_ready, stream))
++    return false;
++  *base_table = tables[0];
++  return true;
++}
++
+ bool ds41_expert_store_parts_ready(const ds41_expert_store* store,
+                                    uint32_t layer, uint32_t expert,
+                                    uint32_t mask) {
+diff -ruN a/src/models/deepseek41flash/runtime/expert_store.h b/src/models/deepseek41flash/runtime/expert_store.h
+--- a/src/models/deepseek41flash/runtime/expert_store.h	2026-12-22 21:52:57.317257741 -0600
++++ b/src/models/deepseek41flash/runtime/expert_store.h	2026-12-22 21:56:09.425908482 -0600
+@@ -6,6 +6,8 @@
+ #include <cstdint>
+ #include <gufo/ext/experimental/expert_stream.hpp>
+ 
++#include "runtime/exl3_format.h"
++
+ struct ds41_expert_store;
+ struct ds41_model;
+ struct ds41_weights;
+@@ -29,13 +31,27 @@
+  * from the built-in V4.1 ranking, then with the experts the ranking leaves
+  * out. prefill_batch is the engine's batch size (0: the default): the
+  * headroom fit_available leaves grows with it. */
++/* When exl3_sidecar is given, the store streams the EXL3 sidecar's
++ * variable-length expert records in record mode instead of the GGUF expert
++ * tensors (the model/weights still supply geometry validation and the ranking
++ * fingerprint). */
+ ds41_expert_store* ds41_expert_store_create(
+     const ds41_model* model, const ds41_weights* weights,
+     uint64_t cache_limit_bytes = 0, uint32_t prefill_batch = 0,
+     const char* histogram_path = nullptr, const char* hotness_path = nullptr,
+-    const char* engram_path = nullptr);
++    const char* engram_path = nullptr, const char* exl3_sidecar = nullptr);
+ void ds41_expert_store_destroy(ds41_expert_store* store);
+ 
++/* True when this store streams EXL3 records from a sidecar. */
++bool ds41_expert_store_is_exl3(const ds41_expert_store* store);
++
++/* Device table [40][384] of constant EXL3 record descriptors (Gate=w1,
++ * Up=w3, Down=w2; offsets relative to each record base), or null for a GGUF
++ * store. Uploaded once at create; kernels combine it with the per-layer base
++ * table from ds41_expert_store_prepare_exl3. */
++const ds41::exl3::Dsv41Exl3RecordDesc* ds41_expert_store_exl3_descriptors(
++    const ds41_expert_store* store);
++
+ /* Splits every expert read between the model's GGUF and a tails file built by
+  * tools/models/deepseek41flash/pack_expert_tails.py, normally on a second
+  * drive, so both read at once. Call before the cache is filled. The file must
+@@ -68,6 +84,15 @@
+     void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr,
+     uint32_t route_width = 0);
+ 
++/* EXL3 prepare: routes `layer` and returns its device base-pointer table
++ * (expert id -> record base in the cache or stage) in `base_table`. The
++ * record descriptor offsets are relative to that base. First pass passes no
++ * overlap callback (whole-record readiness). */
++bool ds41_expert_store_prepare_exl3(
++    ds41_expert_store* store, uint32_t layer, const int32_t* routes,
++    uint32_t n_tokens, const void** base_table,
++    hipStream_t stream = nullptr, hipEvent_t routes_ready = nullptr);
++
+ /* Sub-expert streaming, valid inside a prepare overlap callback: true when
+  * the active demand phase has completed the pieces in `mask` (bit p = layout
+  * piece p: gate, up, down) for `expert` of `layer`. */
+diff -ruN a/src/models/deepseek41flash/runtime/model_data.cpp b/src/models/deepseek41flash/runtime/model_data.cpp
+--- a/src/models/deepseek41flash/runtime/model_data.cpp	2026-12-22 21:52:57.317307445 -0600
++++ b/src/models/deepseek41flash/runtime/model_data.cpp	2026-12-22 21:57:07.539676209 -0600
+@@ -2118,16 +2118,51 @@
+       return 1;
+     }
+ 
++    const char* exl3_sidecar = nullptr;
++    if (opt->exl3_expert_sidecar && *opt->exl3_expert_sidecar) {
++      exl3_sidecar = opt->exl3_expert_sidecar;
++    } else if (const char* env = std::getenv("DS41_EXL3_SIDECAR");
++               env && *env) {
++      exl3_sidecar = env;
++    }
++    const bool use_exl3 = exl3_sidecar != nullptr;
++    if (use_exl3) {
++      if (const char* trace = std::getenv("DS41_EXPERT_TRACE");
++          trace && *trace) {
++        fprintf(stderr,
++                "ds41: DS41_EXPERT_TRACE is not supported with an EXL3 "
++                "expert sidecar\n");
++        ds41_engine_close(e);
++        *out = NULL;
++        return 1;
++      }
++      const std::string tails_probe =
++          std::string(opt->model_path) + ".expert-tails";
++      std::error_code tails_ec;
++      if (std::filesystem::exists(tails_probe, tails_ec)) {
++        fprintf(stderr,
++                "ds41: expert tails file %s is not supported with an EXL3 "
++                "expert sidecar; remove it\n",
++                tails_probe.c_str());
++        ds41_engine_close(e);
++        *out = NULL;
++        return 1;
++      }
++    }
+     /* Stream when asked to, or when the whole model does not fit. A TP2
+      * rank keeps its rows of every expert resident. */
+-    if (e->tp && (opt->stream_experts || opt->expert_cache_bytes != 0)) {
+-      fprintf(stderr, "ds41: a TP2 rank keeps every expert resident: drop --stream-experts "
+-                      "and --expert-cache-bytes\n");
++    if (e->tp &&
++        (opt->stream_experts || opt->expert_cache_bytes != 0 || use_exl3)) {
++      fprintf(stderr,
++              "ds41: a TP2 rank keeps every expert resident: drop "
++              "--stream-experts, --expert-cache-bytes and "
++              "--exl3-expert-sidecar\n");
+       ds41_engine_close(e);
+       *out = NULL;
+       return 1;
+     }
+-    bool streaming = opt->stream_experts || opt->expert_cache_bytes != 0;
++    bool streaming =
++        opt->stream_experts || opt->expert_cache_bytes != 0 || use_exl3;
+     if (!narrow_f32_routers(e->weights, e->model)) {
+       fprintf(stderr, "ds41: failed to upload the BF16 routers\n");
+       ds41_engine_close(e);
+@@ -2228,7 +2263,7 @@
+       e->expert_store = ds41_expert_store_create(
+           e->model, e->weights, opt->expert_cache_bytes, e->prefill_batch,
+           histogram.c_str(), hotness.empty() ? nullptr : hotness.c_str(),
+-          layout.engram.c_str());
++          layout.engram.c_str(), exl3_sidecar);
+       if (!e->expert_store) {
+         fprintf(stderr, "ds41: failed to initialize the streamed expert store\n");
+         ds41_engine_close(e);
+@@ -2237,7 +2272,7 @@
+       }
+       const std::string tails = std::string(opt->model_path) + ".expert-tails";
+       std::error_code exists_error;
+-      if (std::filesystem::exists(tails, exists_error))
++      if (!use_exl3 && std::filesystem::exists(tails, exists_error))
+         (void)ds41_expert_store_attach_tails(e->expert_store, tails.c_str());
+     }
+ 
+@@ -2294,6 +2329,10 @@
+   return !e || !e->expert_store || ds41_expert_store_fit_available(e->expert_store);
+ }
+ 
++bool ds41_engine_expert_store_is_exl3(const ds41_engine* e) {
++  return e && ds41_expert_store_is_exl3(e->expert_store);
++}
++
+ bool ds41_engine_has_dspark(const ds41_engine* e) {
+   /* A TP2 rank without the pair's drafter verifies its peer's blocks. */
+   return e && ((e->dspark && e->dspark->device) ||
+diff -ruN a/src/models/deepseek41flash/runtime/model.h b/src/models/deepseek41flash/runtime/model.h
+--- a/src/models/deepseek41flash/runtime/model.h	2026-12-22 21:52:57.302478626 -0600
++++ b/src/models/deepseek41flash/runtime/model.h	2026-12-22 21:56:57.041537502 -0600
+@@ -59,6 +59,11 @@
+   /* Streamed expert cache bytes; 0 sizes it from available memory. Nonzero
+    * implies stream_experts. */
+   uint64_t expert_cache_bytes;
++  /* Optional EXL3 routed-expert sidecar directory. When set, the streamed
++   * expert store reads variable-length EXL3 records from the sidecar instead
++   * of the GGUF routed-expert tensors; implies stream_experts and is
++   * rejected with TP2 in the first pass. NULL/empty keeps the GGUF lane. */
++  const char* exl3_expert_sidecar;
+   /* Runs the engine as rank tp->rank() of a TP2 pair: it loads that rank's
+    * rows of the split weights (ds41_tp_split), streams its routed expert
+    * rows through the store, and every evaluation exchanges split outputs
+@@ -202,6 +207,8 @@
+  * streamed expert cache from the memory available now, leaving headroom for
+  * the sessions. True for a resident engine. */
+ bool ds41_engine_fit_expert_cache(ds41_engine* engine);
++/* True when this engine's streamed expert store reads an EXL3 sidecar. */
++bool ds41_engine_expert_store_is_exl3(const ds41_engine* engine);
+ int ds41_engine_vocab_size(const ds41_engine* engine);
+ int ds41_engine_think_end_token(const ds41_engine* engine);
+ const char* ds41_engine_model_name(const ds41_engine* engine);
+diff -ruN a/src/models/deepseek41flash/tests/exl3_store_test.cpp b/src/models/deepseek41flash/tests/exl3_store_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_store_test.cpp	1969-12-31 18:00:00.000000000 -0600
++++ b/src/models/deepseek41flash/tests/exl3_store_test.cpp	2026-12-22 22:00:53.710448520 -0600
+@@ -0,0 +1,588 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Synthetic tests for gufo::expert_stream variable-record mode (the EXL3
++// routed-expert store path). Uses the store API directly over temporary
++// files: no model and no sidecar needed. Skips (77) without a HIP device.
++#include <hip/hip_runtime_api.h>
++
++#include <algorithm>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <memory>
++#include <string>
++#include <unistd.h>
++#include <vector>
++
++#include <gufo/ext/experimental/expert_stream.hpp>
++
++namespace {
++
++using gufo::expert_stream::Layout;
++using gufo::expert_stream::Overlap;
++using gufo::expert_stream::Piece;
++using gufo::expert_stream::Policy;
++using gufo::expert_stream::Ranked;
++using gufo::expert_stream::Record;
++using gufo::expert_stream::Store;
++
++constexpr uint64_t kRecordAlign = 4096;
++constexpr uint64_t kAmpleGrant = uint64_t{1} << 40;
++
++bool ok = true;
++void Check(bool pass, const char* label) {
++  if (!pass) {
++    std::fprintf(stderr, "exl3 store check failed: %s\n", label);
++    ok = false;
++  }
++}
++
++uint8_t Byte(uint32_t layer, uint32_t expert, uint64_t index) {
++  return static_cast<uint8_t>(layer * 13 + expert * 7 + index * 3 + 1);
++}
++
++/* One temporary record file: `sizes[layer][expert]` bytes at 4 KiB aligned
++ * absolute offsets, with a 4 KiB gap between records of different sizes so
++ * the absolute-offset convention is exercised. */
++struct RecordModel {
++  Layout layout;
++  std::vector<std::vector<uint64_t>> sizes;  // [layer][expert]
++  std::filesystem::path path;
++  gufo::platform::PlatformFile file = gufo::platform::kInvalidFile;
++
++  RecordModel(uint32_t experts, uint32_t top_k,
++              std::vector<std::vector<uint64_t>> record_sizes)
++      : sizes(std::move(record_sizes)) {
++    layout.experts = experts;
++    layout.top_k = top_k;
++    layout.pieces = 1;
++    layout.max_batch_tokens = 64;
++    layout.record_mode = true;
++    const uint32_t layers = static_cast<uint32_t>(sizes.size());
++    layout.layers.resize(layers);
++    layout.records.resize(layers);
++    static int models = 0;
++    path = std::filesystem::temp_directory_path() /
++           ("gufo-expert-record-" +
++            std::to_string(static_cast<long>(getpid())) + "-" +
++            std::to_string(models++));
++    std::ofstream out(path, std::ios::binary | std::ios::trunc);
++    bool good = out.good();
++    uint64_t offset = kRecordAlign;  // leave a leading record-sized gap
++    {
++      std::vector<char> gap(kRecordAlign, 0);
++      good = good && static_cast<bool>(
++                         out.write(gap.data(),
++                                   static_cast<std::streamsize>(gap.size())));
++    }
++    for (uint32_t l = 0; l < layers && good; ++l) {
++      layout.records[l].resize(experts);
++      for (uint32_t e = 0; e < experts && good; ++e) {
++        const uint64_t size = sizes[l][e];
++        layout.records[l][e] = {offset, size};
++        std::vector<char> bytes(size);
++        for (uint64_t i = 0; i < size; ++i)
++          bytes[i] = static_cast<char>(Byte(l, e, i));
++        good = static_cast<bool>(out.write(
++            bytes.data(), static_cast<std::streamsize>(bytes.size())));
++        offset += size;
++        // Gap so records are not contiguous and offsets are absolute.
++        if ((e & 1) != 0) {
++          std::vector<char> gap(kRecordAlign, 0);
++          good = good && static_cast<bool>(out.write(
++                                 gap.data(),
++                                 static_cast<std::streamsize>(gap.size())));
++          offset += kRecordAlign;
++        }
++      }
++    }
++    out.close();
++    good = good && out.good();
++    file = gufo::platform::OpenReadFile(path);
++    good = good && gufo::platform::FileValid(file);
++    if (!good) {
++      ok = false;
++      return;
++    }
++    Piece piece;
++    piece.file = file;
++    piece.offset = 0;
++    piece.bytes = 0;
++    for (uint32_t l = 0; l < layers; ++l)
++      layout.layers[l].push_back(piece);
++  }
++
++  ~RecordModel() {
++    if (gufo::platform::FileValid(file))
++      gufo::platform::CloseFile(file);
++    std::error_code ec;
++    std::filesystem::remove(path, ec);
++  }
++
++  uint64_t Bytes(uint32_t layer, uint32_t expert) const {
++    return sizes[layer][expert];
++  }
++  uint64_t Slot(uint32_t layer, uint32_t expert) const {
++    const uint64_t bytes = sizes[layer][expert];
++    return (bytes + kRecordAlign - 1) / kRecordAlign * kRecordAlign;
++  }
++};
++
++bool ReadTable(const void* table, uint32_t experts,
++               std::vector<const uint8_t*>* rows) {
++  rows->assign(experts, nullptr);
++  return table != nullptr &&
++         hipMemcpy(rows->data(), table, rows->size() * sizeof(const uint8_t*),
++                   hipMemcpyDeviceToHost) == hipSuccess;
++}
++
++/* Every routed expert's record read through the base table equals the file
++ * bytes. */
++bool CheckRecords(const RecordModel& m, uint32_t layer,
++                  const std::vector<int32_t>& ids, const void* table) {
++  std::vector<const uint8_t*> rows;
++  if (!ReadTable(table, m.layout.experts, &rows))
++    return false;
++  for (int32_t id : ids) {
++    if (id < 0)
++      continue;
++    const uint32_t e = static_cast<uint32_t>(id);
++    const uint64_t size = m.Bytes(layer, e);
++    std::vector<uint8_t> bytes(size);
++    if (!rows[e]) {
++      std::fprintf(stderr, "record table null layer=%u expert=%u\n", layer, e);
++      return false;
++    }
++    if (hipMemcpy(bytes.data(), rows[e], bytes.size(),
++                  hipMemcpyDeviceToHost) != hipSuccess) {
++      std::fprintf(stderr, "record copy failed layer=%u expert=%u base=%p\n",
++                   layer, e, static_cast<const void*>(rows[e]));
++      return false;
++    }
++    for (uint64_t i = 0; i < bytes.size(); ++i)
++      if (bytes[i] != Byte(layer, e, i)) {
++        std::fprintf(stderr,
++                     "record mismatch layer=%u expert=%u at %llu: got=%u "
++                     "want=%u base=%p\n",
++                     layer, e, static_cast<unsigned long long>(i), bytes[i],
++                     Byte(layer, e, i), static_cast<const void*>(rows[e]));
++        return false;
++      }
++  }
++  return true;
++}
++
++/* Every resident expert's slot base in the table is 4 KiB aligned. */
++bool CheckResidentAlignment(const RecordModel& m,
++                            const std::vector<int32_t>& ids,
++                            const void* table) {
++  std::vector<const uint8_t*> rows;
++  if (!ReadTable(table, m.layout.experts, &rows))
++    return false;
++  for (int32_t id : ids) {
++    if (id < 0)
++      continue;
++    if (!rows[id] || (reinterpret_cast<uintptr_t>(rows[id]) % kRecordAlign) != 0)
++      return false;
++  }
++  return true;
++}
++
++struct Runner {
++  const RecordModel& m;
++  Store& store;
++  int32_t* routes = nullptr;
++  const void* table = nullptr;
++
++  bool Run(uint32_t layer, const std::vector<int32_t>& rows,
++           bool (*overlap)(void*, const Overlap*) = nullptr,
++           void* context = nullptr) {
++    const uint32_t top_k = m.layout.top_k;
++    if (rows.empty() || rows.size() % top_k ||
++        hipMemcpy(routes, rows.data(), rows.size() * sizeof(int32_t),
++                  hipMemcpyHostToDevice) != hipSuccess)
++      return false;
++    const void* tables[1] = {};
++    if (!store.Prepare(layer, routes, static_cast<uint32_t>(rows.size() / top_k),
++                       tables, overlap, context) ||
++        !tables[0])
++      return false;
++    table = tables[0];
++    return CheckRecords(m, layer, rows, table);
++  }
++};
++
++bool FitEmpty(Store& store) {
++  if (!store.Fit(kAmpleGrant))
++    return false;
++  (void)store.Release(UINT64_MAX);
++  return store.Restore() > 0 && store.GetStats().cache_bytes == 0;
++}
++
++bool WaitIdle(const Store& store) {
++  for (int i = 0; i < 4000; ++i) {
++    if (store.PrefetchIdle())
++      return true;
++    usleep(1000);
++  }
++  return store.PrefetchIdle();
++}
++
++bool CreateRejected(Layout layout, Policy policy, const char* label) {
++  const auto store = Store::Create(layout, policy);
++  Check(store == nullptr, label);
++  return store == nullptr;
++}
++
++void TestValidation() {
++  // Two layers, four experts, top two; small records to keep the fixture
++  // cheap.
++  RecordModel m(4, 2, {{4096, 8192, 4096, 12288},
++                       {8192, 4096, 12288, 4096}});
++  Check(m.layout.layers.size() == 2, "validation fixture");
++  if (!ok)
++    return;
++  Policy policy;
++  policy.log_tag = "exl3_store_test";
++  auto valid = Store::Create(m.layout, policy);
++  Check(valid != nullptr, "valid record layout creates");
++  if (valid) {
++    Check(!valid->AttachTails(m.path.c_str()),
++          "record mode rejects expert tails");
++    // Tails rejected even with a nonexistent path (early, clear failure).
++    Check(!valid->AttachTails("/nonexistent/tails-file"),
++          "record mode rejects tails before open");
++  }
++
++  auto layout = m.layout;
++  layout.pieces = 2;
++  CreateRejected(layout, policy, "record mode requires one piece");
++
++  layout = m.layout;
++  layout.records.pop_back();
++  CreateRejected(layout, policy, "record table layer count");
++
++  layout = m.layout;
++  layout.records[0].resize(3);
++  CreateRejected(layout, policy, "missing record entry");
++
++  layout = m.layout;
++  layout.records[0][1].offset += 1;
++  CreateRejected(layout, policy, "misaligned record offset");
++
++  layout = m.layout;
++  layout.records[0][1].bytes = 0;
++  CreateRejected(layout, policy, "zero-length record");
++
++  layout = m.layout;
++  layout.records[0][1].offset = layout.records[0][0].offset;
++  CreateRejected(layout, policy, "overlapping records");
++
++  layout = m.layout;
++  layout.records[0][1].offset = layout.records[0][0].offset +
++                                 layout.records[0][0].bytes - kRecordAlign;
++  CreateRejected(layout, policy, "partially overlapping records");
++
++  layout = m.layout;
++  layout.records[0][0].offset = uint64_t{1} << 50;
++  CreateRejected(layout, policy, "record past end of file");
++
++  layout = m.layout;
++  layout.records[0][0].bytes = ~uint64_t{0} - kRecordAlign;
++  CreateRejected(layout, policy, "record span overflow");
++
++  layout = m.layout;
++  layout.layers[0][0].offset = kRecordAlign;
++  CreateRejected(layout, policy, "piece offset must be zero");
++
++  Policy traced = policy;
++  traced.trace_path = (m.path.string() + ".trace");
++  const auto traced_store = Store::Create(m.layout, traced);
++  Check(traced_store == nullptr, "record mode rejects routing trace");
++
++  // A record file truncated after creation fails a demand read instead of
++  // admitting uninitialized bytes.
++  {
++    RecordModel small(2, 1, {{4096, 8192}});
++    Policy trunc_policy;
++    trunc_policy.log_tag = "exl3_store_test";
++    auto store = Store::Create(small.layout, trunc_policy);
++    Check(store != nullptr, "truncate fixture create");
++    if (store) {
++      Check(truncate(small.path.c_str(), 0) == 0, "truncate record file");
++      int32_t* routes = nullptr;
++      Check(hipMalloc(&routes, 2 * sizeof(int32_t)) == hipSuccess,
++            "truncate routes");
++      if (routes) {
++        const int32_t ids[2] = {0, 1};
++        (void)hipMemcpy(routes, ids, sizeof(ids), hipMemcpyHostToDevice);
++        const void* tables[1] = {};
++        Check(!store->Prepare(0, routes, 1, tables),
++              "short record read fails prepare");
++      }
++      if (routes)
++        (void)hipFree(routes);
++    }
++  }
++}
++
++void TestRecordBasicsAndClasses(int32_t* routes) {
++  // Multiple record sizes in one layer: sizes 4096 (experts 0, 2, 5),
++  // 8192 (3) and 12288 (1, 4). The store must size slots per expert, not per
++  // layer, and use the maximum record stride for stage rows.
++  RecordModel m(6, 2, {{4096, 12288, 4096, 8192, 12288, 4096},
++                       {8192, 4096, 8192, 12288, 4096, 8192}});
++  Check(m.layout.layers.size() == 2, "class fixture");
++  Policy policy;
++  policy.log_tag = "exl3_store_test";
++  policy.cache_limit_bytes = m.Slot(0, 0) + m.Slot(0, 1);  // 4096 + 12288
++  policy.demand_stage_rows = 8;
++  auto store = Store::Create(m.layout, policy);
++  Check(store != nullptr, "class create");
++  if (!store)
++    return;
++  Runner run{m, *store, routes};
++  // Before Fit nothing is cached: misses read into the stage at the
++  // maximum record stride.
++  const std::vector<int32_t> all{0, 1, 2, 3, 4, 5};
++  Check(run.Run(0, all), "record bytes before fit");
++  const auto cold = store->GetStats();
++  uint64_t expected = 0;
++  for (int32_t e : all)
++    expected += m.Bytes(0, e);
++  Check(cold.hits == 0 && cold.cache_bytes == 0 && cold.bytes_read == expected,
++        "cold record stats before fit");
++
++  Check(FitEmpty(*store), "class fit empty");
++  // Two different classes in the same layer occupy exactly their own slot
++  // sizes. Route the larger expert first so one grow takes one 12288 slot,
++  // then the small expert's grow takes one 4096 slot, totalling 16384.
++  Check(run.Run(0, {1, 1}), "class large cold bytes");
++  Check(run.Run(0, {0, 0}), "class small cold bytes");
++  const auto before_hits = store->GetStats();
++  Check(run.Run(0, {1, 0}), "class warm bytes");
++  const auto warm = store->GetStats();
++  Check(warm.hits - before_hits.hits == 2 &&
++            warm.cache_bytes == m.Slot(0, 0) + m.Slot(0, 1),
++        "per-expert size classes");
++  // Same-layer eviction/victim scoring: expert 0 and 2 are the same class
++  // (4096); make expert 0 hot and expert 2 cold, then a new small expert 5
++  // evicts expert 2, not expert 0.
++  policy.cache_limit_bytes = 2 * m.Slot(0, 0);
++  store = Store::Create(m.layout, policy);
++  Check(store != nullptr, "eviction create");
++  if (store) {
++    Runner evict{m, *store, routes};
++    Check(FitEmpty(*store), "eviction fit empty");
++    for (int i = 0; i < 8; ++i)
++      Check(evict.Run(0, {0, 0}), "eviction hot bytes");
++    Check(evict.Run(0, {2, 2}), "eviction cold bytes");
++    Check(evict.Run(0, {5, 5}), "eviction new bytes");
++    const auto before = store->GetStats();
++    Check(evict.Run(0, {0, 0}), "eviction hot still resident");
++    const auto after = store->GetStats();
++    Check(after.hits - before.hits == 2, "victim scoring keeps hot expert");
++    Check(store->GetStats().cache_bytes <= 2 * m.Slot(0, 0),
++          "eviction cache bound");
++  }
++}
++
++void TestMoreThan64DemandMisses() {
++  // One layer of 100 experts with three record sizes; 80 distinct misses in
++  // one prepare exceed the 64-row demand stage (before Fit), so the overflow
++  // uses emergency rows.
++  const uint32_t experts = 100;
++  std::vector<std::vector<uint64_t>> sizes(1);
++  sizes[0].resize(experts);
++  for (uint32_t e = 0; e < experts; ++e)
++    sizes[0][e] = kRecordAlign * (1 + (e % 3));
++  RecordModel m(experts, 2, sizes);
++  Policy policy;
++  policy.log_tag = "exl3_store_test";
++  auto store = Store::Create(m.layout, policy);
++  Check(store != nullptr, "64+ create");
++  if (!store)
++    return;
++  int32_t* big = nullptr;
++  Check(hipMalloc(&big, 40 * 2 * sizeof(int32_t)) == hipSuccess, "64+ routes");
++  if (!big)
++    return;
++  Runner run{m, *store, big};
++  // 40 tokens * top 2 = 80 distinct experts (expert ids 0..79).
++  std::vector<int32_t> ids;
++  for (int32_t e = 0; e < 80; ++e)
++    ids.push_back(e);
++  Check(run.Run(0, ids), "80 distinct record misses");
++  uint64_t bytes = 0;
++  for (int32_t e : ids)
++    bytes += m.Bytes(0, static_cast<uint32_t>(e));
++  const auto stats = store->GetStats();
++  Check(stats.hits == 0 && stats.cache_bytes == 0 && stats.bytes_read == bytes,
++        "64+ miss stats");
++  (void)hipFree(big);
++}
++
++void TestPrefetchAndParity(int32_t* routes) {
++  RecordModel m(8, 2, {{4096, 8192, 4096, 12288, 8192, 4096, 12288, 4096},
++                       {8192, 4096, 8192, 4096, 12288, 4096, 8192, 4096},
++                       {4096, 12288, 4096, 8192, 4096, 8192, 4096, 12288}});
++  Policy policy;
++  policy.log_tag = "exl3_store_test";
++  policy.cache_limit_bytes = 4096 * 2;
++  policy.demand_stage_rows = 8;
++  policy.prefetch_stage_rows = 4;  // two parity halves of two rows
++  auto store = Store::Create(m.layout, policy);
++  Check(store != nullptr, "prefetch create");
++  if (!store)
++    return;
++  Runner run{m, *store, routes};
++  // A prefetch before any Fit (and before any demand read) allocates the
++  // compact stage lazily and is adopted by the first prepare.
++  store->Expect(0);
++  Check(store->Prefetch(0, std::vector<int32_t>{0, 1}.data(), 2),
++        "prefetch before fit submits");
++  Check(WaitIdle(*store), "prefetch before fit drains");
++  const auto prefetched = store->GetStats();
++  Check(prefetched.bytes_read == 0 && prefetched.cache_bytes == 0,
++        "prefetch not counted before adoption");
++  Check(run.Run(0, {0, 1}), "prefetch before fit adopted bytes");
++  const auto adopted0 = store->GetStats();
++  Check(adopted0.bytes_read == m.Bytes(0, 0) + m.Bytes(0, 1) &&
++            adopted0.prefetch_bytes == adopted0.bytes_read,
++        "prefetch before fit adoption stats");
++  Check(FitEmpty(*store), "prefetch fit empty");
++  // Next window is layer 1 (half 1). Prefetch and adopt it.
++  Check(store->Prefetch(1, std::vector<int32_t>{2, 3}.data(), 2),
++        "prefetch layer 1 submits");
++  Check(WaitIdle(*store), "prefetch layer 1 drains");
++  const auto pre1 = store->GetStats();
++  Check(run.Run(1, {2, 3}), "prefetch layer 1 adopted bytes");
++  const auto after1 = store->GetStats();
++  Check(after1.bytes_read - pre1.bytes_read ==
++                m.Bytes(1, 2) + m.Bytes(1, 3) &&
++            after1.prefetch_bytes - pre1.prefetch_bytes ==
++                m.Bytes(1, 2) + m.Bytes(1, 3),
++        "prefetch layer 1 adoption stats");
++  // Keep the layer-1 table (half 1), prefetch layer 2 (half 0), adopt it,
++  // then wrap to layer 0 (half 1). The wrapped job must not clobber the
++  // layer-2 rows half 0 still holds.
++  Check(store->Prefetch(2, std::vector<int32_t>{4, 5}.data(), 2),
++        "prefetch layer 2 submits");
++  Check(WaitIdle(*store), "prefetch layer 2 drains");
++  Check(run.Run(2, {4, 5}), "prefetch layer 2 adopted bytes");
++  const void* layer2_table = run.table;
++  Check(store->Prefetch(0, std::vector<int32_t>{6, 7}.data(), 2),
++        "prefetch wraps to layer 0");
++  Check(WaitIdle(*store), "wrapped prefetch drains");
++  Check(CheckRecords(m, 2, {4, 5}, layer2_table),
++        "next window's prefetch keeps the adopted parity half");
++  Check(run.Run(0, {6, 7}), "wrapped prefetch adopted bytes");
++  // Overtaken prefetch is dropped and reread on demand.
++  Check(store->Prefetch(1, std::vector<int32_t>{0, 1}.data(), 2),
++        "prefetch layer 1 before overtaking");
++  Check(WaitIdle(*store), "overtaking prefetch drains");
++  const auto before_drop = store->GetStats();
++  Check(run.Run(2, {2, 3}), "overtaking layer bytes");
++  const auto dropped = store->GetStats();
++  Check(dropped.prefetch_dropped_bytes - before_drop.prefetch_dropped_bytes ==
++            m.Bytes(1, 0) + m.Bytes(1, 1),
++        "overtaken prefetch dropped");
++  Check(run.Run(1, {0, 1}), "dropped prefetch reread bytes");
++}
++
++void TestSeedReleaseRestore(int32_t* routes) {
++  RecordModel m(6, 2, {{4096, 12288, 4096, 8192, 4096, 12288},
++                       {8192, 4096, 12288, 4096, 8192, 4096}});
++  Policy policy;
++  policy.log_tag = "exl3_store_test";
++  policy.ranking_source = "test ranking";
++  policy.ranking = {{0, 0, 8}, {0, 2, 7}, {1, 1, 6}, {0, 4, 5}};
++  policy.cache_limit_bytes = 2 * 4096;
++  policy.demand_stage_rows = 8;
++  auto store = Store::Create(m.layout, policy);
++  Check(store != nullptr, "seed create");
++  if (!store)
++    return;
++  Runner run{m, *store, routes};
++  // Fit seeds by per-expert record class within the budget.
++  Check(store->Fit(kAmpleGrant), "seed fit");
++  const auto seeded = store->GetStats();
++  Check(seeded.cache_bytes > 0 &&
++            seeded.cache_bytes <= policy.cache_limit_bytes,
++        "seed fits record classes");
++  const auto before = store->GetStats();
++  Check(run.Run(0, {0, 2}), "seeded record bytes");
++  const auto after = store->GetStats();
++  Check(after.hits - before.hits == 2 && after.bytes_read == before.bytes_read,
++        "seeded record experts are resident");
++  Check(run.Run(1, {1, 1}), "seeded layer1 bytes");
++  // Release frees chunks while keeping the hottest experts and Restore lets
++  // misses regrow; reads stay correct in between.
++  const uint64_t held = store->GetStats().cache_bytes;
++  Check(store->Release(held / 2) > 0, "record release frees bytes");
++  Check(run.Run(0, {0, 2}), "record bytes after release");
++  Check(store->Restore() > 0, "record restore raises limit");
++  Check(run.Run(0, {0, 2}) && run.Run(0, {0, 2}), "record regrows");
++  Check(store->GetStats().cache_bytes <= held,
++        "record restore stays bounded");
++}
++
++void TestAlignmentBothPaths(int32_t* routes) {
++  // Managed allocation path: cache_limit_bytes == 0 selects managed memory
++  // where the device heap does not cover host memory.
++  RecordModel m(4, 2, {{4096, 8192, 12288, 4096}, {8192, 4096, 4096, 12288}});
++  Policy managed;
++  managed.log_tag = "exl3_store_test";
++  managed.cache_limit_bytes = 0;
++  managed.demand_stage_rows = 8;
++  auto managed_store = Store::Create(m.layout, managed);
++  Check(managed_store != nullptr, "managed create");
++  if (managed_store) {
++    Check(managed_store->Fit(kAmpleGrant), "managed fit");
++    (void)managed_store->Release(UINT64_MAX);
++    Check(managed_store->Restore() > 0, "managed restore");
++    Runner run{m, *managed_store, routes};
++    Check(run.Run(0, {0, 1}), "managed bytes");
++    Check(run.Run(0, {0, 1}), "managed warm bytes");
++    Check(CheckResidentAlignment(m, {0, 1}, run.table),
++          "managed slot bases are 4 KiB aligned");
++  }
++  // Device-page allocation path: a small explicit cache budget where the
++  // Strix Halo device heap can hold it plus reserve.
++  Policy pages;
++  pages.log_tag = "exl3_store_test";
++  pages.cache_limit_bytes = 4096 + 8192 + 12288;
++  pages.demand_stage_rows = 8;
++  auto page_store = Store::Create(m.layout, pages);
++  Check(page_store != nullptr, "page create");
++  if (page_store) {
++    Check(FitEmpty(*page_store), "page fit empty");
++    Runner run{m, *page_store, routes};
++    Check(run.Run(0, {0, 0}), "page bytes");
++    Check(run.Run(0, {0, 0}), "page warm bytes");
++    Check(CheckResidentAlignment(m, {0, 0}, run.table),
++          "device-page slot bases are 4 KiB aligned");
++  }
++}
++
++}  // namespace
++
++int main() {
++  int devices = 0;
++  if (hipGetDeviceCount(&devices) != hipSuccess || devices == 0)
++    return 77;
++  int32_t* routes = nullptr;
++  if (hipMalloc(&routes, 64 * 8 * sizeof(int32_t)) != hipSuccess)
++    return 1;
++  TestValidation();
++  TestRecordBasicsAndClasses(routes);
++  TestMoreThan64DemandMisses();
++  TestPrefetchAndParity(routes);
++  TestSeedReleaseRestore(routes);
++  TestAlignmentBothPaths(routes);
++  (void)hipFree(routes);
++  std::printf("exl3 store: %s\n", ok ? "PASS" : "FAIL");
++  return ok ? 0 : 1;
++}
+diff -ruN a/src/models/deepseek41flash/tools/probe/load_probe.cpp b/src/models/deepseek41flash/tools/probe/load_probe.cpp
+--- a/src/models/deepseek41flash/tools/probe/load_probe.cpp	2026-12-17 20:47:19.670537621 -0600
++++ b/src/models/deepseek41flash/tools/probe/load_probe.cpp	2026-12-22 21:57:29.667968606 -0600
+@@ -761,6 +761,7 @@
+   bool exact_prefill = false;
+   bool stream_experts = false;
+   uint64_t expert_cache_bytes = 0;
++  const char* exl3_sidecar = nullptr;
+   for (int i = 1; i < argc; ++i) {
+     if (std::strcmp(argv[i], "--tokenize") == 0 && i + 1 < argc) {
+       tokenize = argv[++i];
+@@ -819,6 +820,9 @@
+     } else if (std::strcmp(argv[i], "--expert-cache-bytes") == 0 &&
+                i + 1 < argc) {
+       expert_cache_bytes = std::strtoull(argv[++i], nullptr, 10);
++    } else if (std::strcmp(argv[i], "--exl3-expert-sidecar") == 0 &&
++               i + 1 < argc) {
++      exl3_sidecar = argv[++i];
+     } else if (std::strcmp(argv[i], "--rendered") == 0) {
+       rendered = true;
+     } else if (std::strcmp(argv[i], "--upload") == 0) {
+@@ -837,7 +841,8 @@
+         "[--tokenize TEXTS [--rendered]] [--decode IDS [--generate N] "
+         "[--score] [--batch] [--wide] [--context N] [--prefill-batch N] "
+         "[--out DIR]] [--replay-check ROWS] [--exact-prefill] "
+-        "[--stream-experts [--expert-cache-bytes N]] "
++        "[--stream-experts [--expert-cache-bytes N] "
++        "[--exl3-expert-sidecar DIR]] "
+         "[--spec-check CYCLES [--spec-width W] | --spec-bench N | "
+         "--joint-check SESSIONS [--joint-cycles N] [--joint-rows N] | "
+         "--dspark FILE "
+@@ -856,6 +861,7 @@
+   options.exact_prefill = exact_prefill;
+   options.stream_experts = stream_experts;
+   options.expert_cache_bytes = expert_cache_bytes;
++  options.exl3_expert_sidecar = exl3_sidecar;
+   options.dspark_model_path = dspark;
+   if (ds41_engine_open(&engine, &options) != 0 ||
+       !ds41_engine_fit_expert_cache(engine))
+diff -ruN a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_stream/store.cpp
+--- a/src/runtime/hip/expert_stream/store.cpp	2026-12-22 21:52:57.314403209 -0600
++++ b/src/runtime/hip/expert_stream/store.cpp	2026-12-22 22:02:32.091967603 -0600
+@@ -249,6 +249,9 @@
+ constexpr uint64_t kBurstReadBytes = 512ull << 10;
+ constexpr uint64_t kBurstBytes = 128ull << 20;
+ constexpr uint64_t kDirectAlign = 4096;
++/* Record-mode slot bases and record offsets are 4 KiB aligned for O_DIRECT;
++ * fixed layouts keep their 256-byte slot rounding. */
++constexpr uint64_t kRecordAlign = 4096;
+ constexpr uint32_t kReadWorkers = 16;
+ 
+ constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
+@@ -818,6 +821,19 @@
+    * speculative verification and joint rows). */
+   uint32_t split_rows = 0;
+   std::vector<std::array<Source, kMaxPieces>> source;  // per layer
++  /* Variable-record mode (Layout::record_mode): one record per expert, and
++   * a per-(layer, expert) size class. Fixed mode leaves these empty and
++   * uses layer_class. */
++  bool record_mode = false;
++  std::vector<std::vector<Record>> records;  // [layer][expert]
++  std::vector<uint32_t> expert_class;  // [layer * n_expert + expert]
++  const Record& expert_record(uint32_t l, uint32_t x) const {
++    return records[l][x];
++  }
++  uint32_t class_of(uint32_t l, uint32_t x) const {
++    return record_mode ? expert_class[uint64_t{l} * n_expert + x]
++                       : layer_class[l];
++  }
+   std::unique_ptr<Entry[]> entry_table;  // [layer * n_expert + expert]
+   std::vector<uint64_t> clock;           // per layer, see Policy::clock_rows
+   Entry& entry(uint32_t l, uint32_t x) {
+@@ -1210,6 +1226,25 @@
+       chunk.bytes = count * slot_bytes + read_margin;
+       first = chunk.base;
+     }
++    if (record_mode &&
++        ((reinterpret_cast<uintptr_t>(first) % kRecordAlign) != 0 ||
++         (slot_bytes % kRecordAlign) != 0)) {
++      gufo::server::Logger::LogFormatted(
++          gufo::server::LogLevel::kError, policy.log_tag.c_str(),
++          "expert record slot base is not 4 KiB aligned");
++      if (!chunk.pages.empty()) {
++        ClassRange& range = ranges[chunk.size_class];
++        UnmapPages(chunk.base, chunk.bytes, chunk.pages.data(),
++                   chunk.pages.size());
++        range.released_at = mem::RemapBarrier::Stamp();
++        range.mapped = static_cast<uint64_t>(chunk.base - range.base);
++        range.used = chunk.class_used;
++      } else if (chunk.base) {
++        (void)hipFree(chunk.base);
++        (void)hipGetLastError();
++      }
++      return false;
++    }
+     const uint64_t bytes = count * slot_bytes;
+     chunks.push_back(std::move(chunk));
+     chunk_first.push_back(static_cast<uint32_t>(slots.size()));
+@@ -1252,7 +1287,7 @@
+         /* Decode weighs an expert held in a larger class's slot by the
+          * bytes it occupies: its keep value (minus its scaled age) grows by
+          * the slot's size over its own. */
+-        const uint32_t held = layer_class[s.layer];
++        const uint32_t held = class_of(s.layer, s.expert);
+         const double score =
+             keep(s.layer, s.expert) *
+             (class_bound && held < s.size_class
+@@ -1280,9 +1315,9 @@
+    * its weight table points at their slots and its kernels run after the
+    * admission copies, so they are never victims. (A miss admitted earlier
+    * in the same batch may be: its table entry is the stage row.) */
+-  uint32_t acquire(uint32_t layer, bool allow_evict,
++  uint32_t acquire(uint32_t layer, uint32_t expert, bool allow_evict,
+                    const std::vector<uint8_t>& hits) {
+-    const uint32_t own = layer_class[layer];
++    const uint32_t own = class_of(layer, expert);
+     /* Reuse the smallest free slot of this class or larger before growing:
+      * growing first would buy a new class-sized chunk while a larger slot
+      * already sits free, wasting cache budget (mixed-type builds have
+@@ -1302,14 +1337,14 @@
+     }
+     if (!allow_evict)
+       return kNoSlot;
+-    return take_spare_or_evict(layer, hits);
++    return take_spare_or_evict(layer, expert, hits);
+   }
+ 
+   /* A slot for an expert of `layer` that may displace another: a spare
+    * one, else the lowest keep value's. The slot is returned unoccupied. */
+-  uint32_t take_spare_or_evict(uint32_t layer,
++  uint32_t take_spare_or_evict(uint32_t layer, uint32_t expert,
+                                const std::vector<uint8_t>& hits) {
+-    const uint32_t own = layer_class[layer];
++    const uint32_t own = class_of(layer, expert);
+     for (uint32_t c = own; c < spare_slots.size(); ++c)
+       if (!spare_slots[c].empty()) {
+         const uint32_t slot = spare_slots[c].back();
+@@ -1519,20 +1554,81 @@
+                                      const Policy& policy) {
+   const char* tag = policy.log_tag.c_str();
+   const uint32_t n_layer = static_cast<uint32_t>(layout.layers.size());
++  const bool record_mode = layout.record_mode;
+   bool valid =
+       n_layer && layout.pieces && layout.pieces <= kMaxPieces && layout.top_k &&
+       layout.experts >= layout.top_k && layout.max_batch_tokens &&
+       policy.demand_stage_rows &&
+       (!layout.table_experts || layout.table_experts >= layout.experts) &&
+       policy.prefetch_stage_rows >= 2;
+-  for (const auto& pieces : layout.layers) {
+-    valid = valid && pieces.size() == layout.pieces;
+-    for (const Piece& piece : pieces)
+-      valid = valid && platform::FileValid(piece.file) && piece.bytes;
++  if (record_mode) {
++    valid = valid && layout.pieces == 1 && policy.trace_path.empty() &&
++            layout.records.size() == n_layer;
++    for (const auto& pieces : layout.layers) {
++      valid = valid && pieces.size() == 1;
++      if (pieces.size() == 1)
++        valid = valid && platform::FileValid(pieces[0].file) &&
++                pieces[0].offset == 0;
++    }
++    struct RecordSpan {
++      platform::PlatformFile file;
++      uint64_t begin;
++      uint64_t end;
++    };
++    std::vector<RecordSpan> spans;
++    if (valid)
++      spans.reserve(uint64_t{n_layer} * layout.experts);
++    for (uint32_t l = 0; l < n_layer && valid; ++l) {
++      const auto& rows = layout.records[l];
++      if (rows.size() != layout.experts) {
++        valid = false;
++        break;
++      }
++      const auto file_size =
++          platform::FileSizeBytes(layout.layers[l][0].file);
++      for (const Record& rec : rows) {
++        if (!rec.bytes || (rec.offset % kRecordAlign) != 0 ||
++            rec.bytes > std::numeric_limits<uint64_t>::max() - rec.offset ||
++            (file_size && *file_size < rec.offset + rec.bytes)) {
++          valid = false;
++          break;
++        }
++        spans.push_back(
++            {layout.layers[l][0].file, rec.offset, rec.offset + rec.bytes});
++      }
++    }
++    if (valid) {
++      std::sort(spans.begin(), spans.end(), [](const RecordSpan& a,
++                                               const RecordSpan& b) {
++        if (a.file != b.file)
++          return std::less<platform::PlatformFile>()(a.file, b.file);
++        return a.begin < b.begin;
++      });
++      for (size_t i = 1; i < spans.size(); ++i)
++        if (spans[i].file == spans[i - 1].file &&
++            spans[i].begin < spans[i - 1].end) {
++          valid = false;
++          break;
++        }
++    }
++  } else {
++    for (const auto& pieces : layout.layers) {
++      valid = valid && pieces.size() == layout.pieces;
++      for (const Piece& piece : pieces)
++        valid = valid && platform::FileValid(piece.file) && piece.bytes;
++    }
+   }
+   if (!valid) {
+-    gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kError, tag,
+-                                       "invalid streamed expert layout");
++    if (record_mode && !policy.trace_path.empty())
++      gufo::server::Logger::LogFormatted(
++          gufo::server::LogLevel::kError, tag,
++          "invalid streamed expert record layout (routing trace is not "
++          "supported in record mode)");
++    else
++      gufo::server::Logger::LogFormatted(
++          gufo::server::LogLevel::kError, tag,
++          record_mode ? "invalid streamed expert record layout"
++                      : "invalid streamed expert layout");
+     return nullptr;
+   }
+   // The ranking names each layer's expert at most once.
+@@ -1556,6 +1652,9 @@
+   store->n_expert = layout.experts;
+   store->top_k = layout.top_k;
+   store->n_pieces = layout.pieces;
++  store->record_mode = record_mode;
++  if (record_mode)
++    store->records = layout.records;
+   store->split_rows = layout.max_batch_tokens * layout.top_k;
+   store->source.resize(n_layer);
+   store->tail.resize(n_layer);
+@@ -1611,35 +1710,73 @@
+     return to;
+   };
+   std::array<uint64_t, kMaxPieces> max_bytes{};
+-  for (uint32_t layer = 0; layer < n_layer; ++layer) {
+-    uint64_t combined = 0;
+-    for (uint32_t p = 0; p < store->n_pieces; ++p) {
+-      const Piece& piece = layout.layers[layer][p];
+-      Source& src = store->source[layer][p];
++  if (record_mode) {
++    for (uint32_t layer = 0; layer < n_layer; ++layer) {
++      const Piece& piece = layout.layers[layer][0];
++      Source& src = store->source[layer][0];
+       const Source handles = reopen(piece.file);
+       src.file = handles.file;
+       src.direct = handles.direct;
+-      src.offset = piece.offset;
+-      src.bytes = piece.bytes;
+-      max_bytes[p] = std::max(max_bytes[p], src.bytes);
+-      combined += src.bytes;
+-    }
+-    // Slot bases stay 256-byte aligned, as the chunk allocations are.
+-    combined = (combined + 255) / 256 * 256;
+-    if (std::find(store->class_bytes.begin(), store->class_bytes.end(),
+-                  combined) == store->class_bytes.end())
+-      store->class_bytes.push_back(combined);
+-  }
+-  std::sort(store->class_bytes.begin(), store->class_bytes.end());
+-  for (uint32_t layer = 0; layer < n_layer; ++layer) {
+-    uint64_t combined = 0;
+-    for (uint32_t p = 0; p < store->n_pieces; ++p)
+-      combined += store->source[layer][p].bytes;
+-    combined = (combined + 255) / 256 * 256;
+-    store->layer_class[layer] = static_cast<uint32_t>(
+-        std::lower_bound(store->class_bytes.begin(), store->class_bytes.end(),
+-                         combined) -
+-        store->class_bytes.begin());
++      src.offset = layout.records[layer][0].offset;  // warming anchor
++      src.bytes = 0;  // record extents come from layout.records
++      for (const Record& rec : layout.records[layer])
++        max_bytes[0] = std::max(max_bytes[0], rec.bytes);
++    }
++    // The demand stage uses the same maximum row stride as prefetch, before
++    // any Fit or prefetch allocated the compact stage.
++    store->stage_stride = max_bytes;
++    const auto slot_bytes_of = [](uint64_t bytes) {
++      return (bytes + kRecordAlign - 1) / kRecordAlign * kRecordAlign;
++    };
++    for (uint32_t layer = 0; layer < n_layer; ++layer)
++      for (const Record& rec : layout.records[layer]) {
++        const uint64_t bytes = slot_bytes_of(rec.bytes);
++        if (std::find(store->class_bytes.begin(), store->class_bytes.end(),
++                      bytes) == store->class_bytes.end())
++          store->class_bytes.push_back(bytes);
++      }
++    std::sort(store->class_bytes.begin(), store->class_bytes.end());
++    store->expert_class.resize(uint64_t{n_layer} * layout.experts);
++    for (uint32_t layer = 0; layer < n_layer; ++layer)
++      for (uint32_t e = 0; e < layout.experts; ++e) {
++        const uint64_t bytes = slot_bytes_of(layout.records[layer][e].bytes);
++        store->expert_class[uint64_t{layer} * layout.experts + e] =
++            static_cast<uint32_t>(
++                std::lower_bound(store->class_bytes.begin(),
++                                 store->class_bytes.end(), bytes) -
++                store->class_bytes.begin());
++      }
++  } else {
++    for (uint32_t layer = 0; layer < n_layer; ++layer) {
++      uint64_t combined = 0;
++      for (uint32_t p = 0; p < store->n_pieces; ++p) {
++        const Piece& piece = layout.layers[layer][p];
++        Source& src = store->source[layer][p];
++        const Source handles = reopen(piece.file);
++        src.file = handles.file;
++        src.direct = handles.direct;
++        src.offset = piece.offset;
++        src.bytes = piece.bytes;
++        max_bytes[p] = std::max(max_bytes[p], src.bytes);
++        combined += src.bytes;
++      }
++      // Slot bases stay 256-byte aligned, as the chunk allocations are.
++      combined = (combined + 255) / 256 * 256;
++      if (std::find(store->class_bytes.begin(), store->class_bytes.end(),
++                    combined) == store->class_bytes.end())
++        store->class_bytes.push_back(combined);
++    }
++    std::sort(store->class_bytes.begin(), store->class_bytes.end());
++    for (uint32_t layer = 0; layer < n_layer; ++layer) {
++      uint64_t combined = 0;
++      for (uint32_t p = 0; p < store->n_pieces; ++p)
++        combined += store->source[layer][p].bytes;
++      combined = (combined + 255) / 256 * 256;
++      store->layer_class[layer] = static_cast<uint32_t>(
++          std::lower_bound(store->class_bytes.begin(),
++                           store->class_bytes.end(), combined) -
++          store->class_bytes.begin());
++    }
+   }
+   store->free_slots.resize(store->class_bytes.size());
+   store->ranges.resize(store->class_bytes.size());
+@@ -1750,6 +1887,13 @@
+   if (!path)
+     return false;
+   const char* tag = store->policy.log_tag.c_str();
++  if (store->record_mode) {
++    gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kWarn, tag,
++                                       "ignoring expert tails %s: not supported "
++                                       "with a variable-record layout",
++                                       path);
++    return false;
++  }
+   const uint32_t n_layer = store->n_layer;
+   const uint32_t n_pieces = store->n_pieces;
+   const auto fail = [&](const char* why) {
+@@ -1877,6 +2021,8 @@
+ void append_projection(const Store::Impl* store, uint32_t layer, uint32_t p,
+                        uint32_t e, uint8_t* dst, std::vector<ReadTask>& tasks,
+                        uint64_t unit);
++void append_record(const Store::Impl* store, uint32_t layer, uint32_t e,
++                   uint8_t* dst, std::vector<ReadTask>& tasks, uint64_t unit);
+ 
+ }  // namespace
+ 
+@@ -1908,7 +2054,8 @@
+       std::min(store->cache_limit, store->stats.cache_bytes + free_budget);
+   size_t target = 0;
+   for (uint64_t used = 0; target < ranked.size(); ++target) {
+-    used += store->class_bytes[store->layer_class[ranked[target].layer]];
++    used += store->class_bytes[store->class_of(ranked[target].layer,
++                                                ranked[target].expert)];
+     if (used > budget)
+       break;
+   }
+@@ -1933,7 +2080,7 @@
+     for (uint32_t e : by_layer[l]) {
+       if (store->entry(l, e).slot != kNoSlot)
+         continue;
+-      const uint32_t slot_id = store->acquire(l, false, no_hits);
++      const uint32_t slot_id = store->acquire(l, e, false, no_hits);
+       if (slot_id != kNoSlot)
+         allocated.push_back({l, e, slot_id});
+     }
+@@ -1951,6 +2098,14 @@
+     if (layer_list.empty())
+       continue;
+     std::sort(layer_list.begin(), layer_list.end());
++    if (store->record_mode) {
++      for (const auto& [e, slot_id] : layer_list) {
++        append_record(store, l, e, store->slots[slot_id].data, tasks,
++                      kReadBytes);
++        bytes += store->expert_record(l, e).bytes;
++      }
++      continue;
++    }
+     const auto& src = store->source[l];
+     const uint32_t n_pieces = store->n_pieces;
+     const std::array<uint32_t, kMaxPieces> order = piece_order(store, l);
+@@ -2072,6 +2227,16 @@
+                tasks, unit);
+ }
+ 
++/* Reads one expert's variable-length record at its absolute file offset into
++ * dst, split into tasks. Record mode never coalesces neighbouring experts:
++ * their source and destination strides differ. */
++void append_record(const Store::Impl* store, uint32_t layer, uint32_t e,
++                   uint8_t* dst, std::vector<ReadTask>& tasks, uint64_t unit) {
++  const Source& src = store->source[layer][0];
++  const Record& rec = store->expert_record(layer, e);
++  append_reads(src.file, src.direct, rec.offset, rec.bytes, dst, tasks, unit);
++}
++
+ /* Demand read tasks. Experts with a stage row (`row_of`, assigned in
+  * ascending expert order at the layer's own row size, so neighbours in the
+  * file are neighbours in the stage) merge into runs, read in task_bytes tasks
+@@ -2087,28 +2252,51 @@
+   // A phase of a few experts reads in small tasks (kBurstReadBytes).
+   uint64_t phase_bytes = 0;
+   for (uint32_t e = 0; e < n_expert; ++e)
+-    if (row_of[e] != kNoSlot || base_of[e])
+-      for (uint32_t p = 0; p < n_pieces; ++p)
+-        phase_bytes += src[p].bytes;
++    if (row_of[e] != kNoSlot || base_of[e]) {
++      if (store->record_mode) {
++        phase_bytes += store->expert_record(layer, e).bytes;
++      } else {
++        for (uint32_t p = 0; p < n_pieces; ++p)
++          phase_bytes += src[p].bytes;
++      }
++    }
+   static const bool burst_reads = [] {
+     const char* e = std::getenv("DS41_BURST_READS");
+     return e == nullptr || e[0] != '0';
+   }();
+   const uint64_t unit =
+       burst_reads && phase_bytes <= kBurstBytes ? kBurstReadBytes : kReadBytes;
+-  const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
+-  std::array<uint64_t, kMaxPieces> within{};  // piece offsets in a slot
+-  for (uint32_t p = 1; p < n_pieces; ++p)
+-    within[p] = within[p - 1] + src[p - 1].bytes;
+   std::vector<ReadTask> tasks;
+-  /* Tasks stop at expert boundaries so each (expert, piece) completion can
+-   * mark exactly its sub-expert readiness bit. */
+   const auto tag = [&](size_t begin, uint32_t e, uint32_t p) {
+     for (size_t t = begin; t < tasks.size(); ++t) {
+       tasks[t].demand_expert = e;
+       tasks[t].demand_piece = static_cast<uint8_t>(p);
+     }
+   };
++  if (store->record_mode) {
++    const uint64_t stride = store->stage_stride[0];
++    for (uint32_t e = 0; e < n_expert; ++e) {
++      if (row_of[e] != kNoSlot) {
++        const size_t begin = tasks.size();
++        append_record(store, layer, e,
++                      store->stage[0][0] + (uint64_t)row_of[e] * stride, tasks,
++                      unit);
++        tag(begin, e, 0);
++      }
++      if (base_of[e]) {
++        const size_t begin = tasks.size();
++        append_record(store, layer, e, base_of[e], tasks, unit);
++        tag(begin, e, 0);
++      }
++    }
++    return tasks;
++  }
++  const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
++  std::array<uint64_t, kMaxPieces> within{};  // piece offsets in a slot
++  for (uint32_t p = 1; p < n_pieces; ++p)
++    within[p] = within[p - 1] + src[p - 1].bytes;
++  /* Tasks stop at expert boundaries so each (expert, piece) completion can
++   * mark exactly its sub-expert readiness bit. */
+   for (uint32_t i = 0; i < n_pieces; ++i) {
+     const uint32_t p = order[i];
+     for (uint32_t e = 0; e < n_expert; ++e) {
+@@ -2135,9 +2323,15 @@
+  * Fit. `stage_bytes`, when given, receives its size, bought now or before. */
+ bool ensure_stage_pairs(Store::Impl* store, uint64_t* stage_bytes = nullptr) {
+   std::array<uint64_t, kMaxPieces> bytes{};
+-  for (uint32_t p = 0; p < store->n_pieces; ++p)
++  if (store->record_mode) {
+     for (uint32_t layer = 0; layer < store->n_layer; ++layer)
+-      bytes[p] = std::max(bytes[p], store->source[layer][p].bytes);
++      for (const Record& rec : store->records[layer])
++        bytes[0] = std::max(bytes[0], rec.bytes);
++  } else {
++    for (uint32_t p = 0; p < store->n_pieces; ++p)
++      for (uint32_t layer = 0; layer < store->n_layer; ++layer)
++        bytes[p] = std::max(bytes[p], store->source[layer][p].bytes);
++  }
+   if (stage_bytes) {
+     *stage_bytes = 0;
+     for (uint32_t p = 0; p < store->n_pieces; ++p)
+@@ -2166,6 +2360,17 @@
+  * per piece, in the file/offset-sorted piece order. */
+ void append_expert_tasks(const Store::Impl* store, uint32_t layer, uint32_t row,
+                          uint32_t e, std::vector<ReadTask>& tasks) {
++  if (store->record_mode) {
++    const size_t begin = tasks.size();
++    append_record(store, layer, e,
++                  store->stage[1][0] + (uint64_t)row * store->stage_stride[0],
++                  tasks, kReadBytes);
++    for (size_t t = begin; t < tasks.size(); ++t) {
++      tasks[t].demand_expert = e;
++      tasks[t].demand_piece = 0;
++    }
++    return;
++  }
+   const std::array<uint32_t, kMaxPieces> order = piece_order(store, layer);
+   for (uint32_t i = 0; i < store->n_pieces; ++i) {
+     const uint32_t p = order[i];
+@@ -2602,7 +2807,7 @@
+   }
+   std::vector<uint32_t> claimed;  // slots this call's reads fill
+   const auto take = [&](uint32_t e, bool evict) {
+-    const uint32_t slot_id = store->acquire(layer, evict, hits);
++    const uint32_t slot_id = store->acquire(layer, e, evict, hits);
+     if (slot_id == kNoSlot)
+       return false;
+     Slot& slot = store->slots[slot_id];
+@@ -2642,7 +2847,7 @@
+     if (take(e, false))
+       continue;
+     placed[e] = true;
+-    const uint32_t slot_id = store->take_spare_or_evict(layer, hits);
++    const uint32_t slot_id = store->take_spare_or_evict(layer, e, hits);
+     if (slot_id != kNoSlot) {
+       store->borrowed.push_back(slot_id);
+       direct[e] = store->slots[slot_id].data;
+@@ -2681,6 +2886,15 @@
+     const bool covered = adopted && adopted->task_count[e] != 0;
+     const uint32_t demand_row = stage_row[e] != kNoSlot ? stage_row[e] : 0;
+     const uint32_t job_row = covered ? adopted->row_of[e] : 0;
++    if (store->record_mode) {
++      const uint8_t* row =
++          covered ? store->stage[1][0] + (uint64_t)job_row * store->stage_stride[0]
++                  : store->stage[0][0] + (uint64_t)demand_row * store->stage_stride[0];
++      const uint8_t* entry = base ? base : row;
++      changed[0] = changed[0] || mirror[0][e] != entry;
++      mirror[0][e] = entry;
++      continue;
++    }
+     uint64_t staged = 0;
+     for (uint32_t p = 0; p < n_pieces; ++p) {
+       const uint8_t* row =
+@@ -2706,9 +2920,13 @@
+   uint64_t miss_bytes = 0;
+   for (uint32_t e = 0; e < n_expert; ++e) {
+     resident[e] = missing[e] ? 0 : 1;
+-    if (missing[e])
+-      for (uint32_t p = 0; p < n_pieces; ++p)
+-        miss_bytes += src[p].bytes;
++    if (missing[e]) {
++      if (store->record_mode)
++        miss_bytes += store->expert_record(layer, e).bytes;
++      else
++        for (uint32_t p = 0; p < n_pieces; ++p)
++          miss_bytes += src[p].bytes;
++    }
+   }
+   Overlap info{};
+   info.layer = layer;
+@@ -2841,18 +3059,27 @@
+       continue;
+     // Fill unused capacity during a scan. Once full, only promoted prefill
+     // experts may displace the existing working set.
+-    const uint32_t slot_id = store->acquire(layer, admit[e], hits);
++    const uint32_t slot_id = store->acquire(layer, e, admit[e], hits);
+     if (slot_id == kNoSlot)
+       continue;
+     Slot& slot = store->slots[slot_id];
+     uint8_t* dst = slot.data;
+-    for (uint32_t p = 0; p < n_pieces; ++p) {
+-      if (hipMemcpyAsync(dst, mirror[p][e], src[p].bytes,
++    if (store->record_mode) {
++      if (hipMemcpyAsync(dst, mirror[0][e],
++                         store->expert_record(layer, e).bytes,
+                          hipMemcpyDeviceToDevice, stream) != hipSuccess) {
+         store->release(slot_id);
+         return false;
+       }
+-      dst += src[p].bytes;
++    } else {
++      for (uint32_t p = 0; p < n_pieces; ++p) {
++        if (hipMemcpyAsync(dst, mirror[p][e], src[p].bytes,
++                           hipMemcpyDeviceToDevice, stream) != hipSuccess) {
++          store->release(slot_id);
++          return false;
++        }
++        dst += src[p].bytes;
++      }
+     }
+     slot.layer = layer;
+     slot.expert = e;
+diff -ruN a/src/runtime/hip/expert_stream/store.hpp b/src/runtime/hip/expert_stream/store.hpp
+--- a/src/runtime/hip/expert_stream/store.hpp	2026-12-22 21:52:57.314314382 -0600
++++ b/src/runtime/hip/expert_stream/store.hpp	2026-12-22 21:54:12.984371057 -0600
+@@ -34,9 +34,24 @@
+   uint64_t bytes = 0;  // one expert
+ };
+ 
++/* One variable-length expert record in its file (record mode): `bytes` at
++ * absolute file `offset`. Records are read whole; `offset` is 4 KiB aligned
++ * (O_DIRECT) and `bytes` nonzero. */
++struct Record {
++  uint64_t offset = 0;
++  uint64_t bytes = 0;
++};
++
+ /* The streamed experts. Layers are numbered in evaluation order: the
+  * prediction window advances from a layer to the next and wraps to 0. A cache
+- * slot holds an expert's pieces back to back in piece order. */
++ * slot holds an expert's pieces back to back in piece order.
++ *
++ * Record mode (`record_mode`) stores each expert as one variable-length
++ * record in a single file (`pieces == 1`, the file handle from the layer's
++ * Piece; its `offset` must be zero and `bytes` is ignored). `records[layer]`
++ * has one entry per expert, with absolute offsets into that file, and is the
++ * only source of expert extents. Fixed-piece layouts keep all existing
++ * behavior. */
+ struct Layout {
+   uint32_t experts = 0;  // routed experts per layer
+   uint32_t top_k = 0;    // route rows per token
+@@ -54,6 +69,11 @@
+    * expert; the values read there must not affect results. */
+   uint32_t read_margin_bytes = 0;
+   std::vector<std::vector<Piece>> layers;  // [layer][piece]
++  /* Variable-record mode (EXL3 sidecars): explicit discriminator, because a
++   * fixed layout with pieces == 1 is already valid. When true, `records`
++   * must have one vector of `experts` records per layer. */
++  bool record_mode = false;
++  std::vector<std::vector<Record>> records;  // [layer][expert], record mode
+ };
+ 
+ /* How the cache sizes itself and evicts. The defaults are the values
