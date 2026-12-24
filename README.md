@@ -1,31 +1,34 @@
-# Deepspire — Strix Halo inference server for DeepSeek V4.1 Flash 1214
+# Deepspire — Strix Halo inference server for DeepSeek V4.1 Flash 1214 (MiaAI EXL3)
 
 Deepspire is a **standalone** Strix Halo inference server project built on three
 upstream works — [Gufo](#credits-and-upstream-projects) (MIT), [BlackRiver
 DeepRiver Flash Server](#credits-and-upstream-projects) (MIT), and
 [Crucible](#credits-and-upstream-projects) (Apache-2.0) — targeting **one model
-backbone on one hardware target**: **DeepSeek V4.1 Flash 1214** (pinned
-AtomicChat IQ2_XXS backbone + IQ4_NL Engram, MicaQuant MRE IQ2_XXS DSpark
-drafter, BF16 vision) on a **128 GB unified-memory AMD Strix Halo (`gfx1151`)
-host**. Routed experts use the **default EXL3 lane** (`flash`, Mia 1.55 bpw
-routed-expert sidecar), with an explicit **opt-in IQ2_XXS GGUF fallback**
-(`flash-iq2`) that is faster and lower quality. The default EXL3 lane **fails
-closed** when the sidecar is missing or invalid; it never silently falls back
-to GGUF.
+configuration on one hardware target**: **DeepSeek V4.1 Flash 1214 in the
+MiaAI EXL3 1.55 bpw routed-expert configuration** — the
+`Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` EXL3 routed-expert sidecar
+on the pinned AtomicChat GGUF dense/shared/router/head + embedded IQ4_NL
+Engram carrier, with the MicaQuant MRE IQ2_XXS DSpark drafter and BF16 vision —
+on a **128 GB unified-memory AMD Strix Halo (`gfx1151`) host**. The default
+`flash` profile runs this EXL3 lane and **fails closed** when the sidecar is
+missing or invalid; it never silently falls back to GGUF. The explicit
+`flash-iq2` profile keeps the older streamed IQ2_XXS GGUF routed-expert
+configuration as a faster, lower-quality opt-in fallback.
 
 - **What this is:** a single-session, single-user local inference server exposing
-  OpenAI- and Anthropic-compatible APIs. It streams all 384 routed experts in all
-  40 layers and the 103.00 GiB SSD-backed Engram table through a bounded
+  OpenAI- and Anthropic-compatible APIs. It streams all 384 EXL3 routed experts
+  in all 40 layers and the 103.00 GiB SSD-backed Engram table through a bounded
   device-page cache, a 1,048,576-token context, adaptive DSpark speculation,
   bounded wide prefill, component prompt cache, request-scoped LoRA, persisted
   routing hotness and greedy prompt-lookup shadow views.
 - **What this is not:** multi-user batched serving, a generic ROCm/HIP engine for
   other models/GPUs, or a conversion/quantization tool. Weights are not
   redistributed here; see [Requirements and model acquisition](#2-requirements-and-model-acquisition).
-- **Supported target:** `flash` (default EXL3 routed experts + embedded IQ4_NL
-  Engram) and the explicit opt-in `flash-iq2` fast/lower-quality GGUF fallback
-  on the same 128 GB Strix Halo host. Legacy `flash-exl3` remains an alias for
-  `flash`. Other profiles are listed in [Profiles and non-default profiles](#8-profiles-and-non-default-profiles).
+- **Supported target:** `flash` — the default **MiaAI EXL3 1.55 bpw
+  routed-expert configuration** on the shared GGUF carrier and embedded IQ4_NL
+  Engram; plus the explicit opt-in `flash-iq2` fast/lower-quality IQ2_XXS GGUF
+  fallback, on the same 128 GB Strix Halo host. Legacy `flash-exl3` remains an
+  alias for `flash`. Other profiles are listed in [Profiles and non-default profiles](#8-profiles-and-non-default-profiles).
 
 ## Credits and upstream projects
 
@@ -47,7 +50,7 @@ Current state (2026-12-24):
 | Release | **v0.8.0** — default EXL3 lane shift: `flash` becomes EXL3 routed experts (fails closed without a verified sidecar), `flash-iq2` becomes the explicit faster/lower-quality IQ2_XXS GGUF fallback, `flash-exl3` stays a legacy alias; one-command setup helper and README Getting Started flow; prior: [v0.7.2](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.2) · [v0.7.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.1) · [v0.7.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0) |
 | Engine / patches | Gufo v0.43.0 (`b4ffa663…`) + **25 patches** applied by `scripts/prepare-source.sh` (unchanged by the v0.8.0 launcher/config shift) |
 | Release binary | `bin/gufo` SHA-256 `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83` (v0.7.1 clean build; unchanged in v0.7.2 and v0.8.0) |
-| Checkpoint | `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` @ `253fc5128d161f8824a2f3a52f7335dfdf71685f` (shared by both lanes) |
+| Model target | **MiaAI EXL3 1.55 bpw routed experts** from `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` @ `79cfc0c795b7a4035e0ea4f74bc79d8fd47cb7a0` over the pinned AtomicChat `DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` @ `253fc5128d161f8824a2f3a52f7335dfdf71685f` GGUF dense/shared/router/head + embedded IQ4_NL Engram carrier |
 | Default lane | `flash`: EXL3 routed experts from the Mia 1.55 bpw sidecar (98.72 GiB, 15,360 records) + pinned IQ2_XXS GGUF dense/shared/router/head + embedded IQ4_NL Engram + MRE IQ2_XXS DSpark (3.98 GiB resident) + BF16 vision (lazy). Requires `EXL3_EXPERT_SIDECAR`; fails closed without it |
 | Fallback lane (opt-in) | `flash-iq2`: streamed IQ2_XXS GGUF routed experts + embedded IQ4_NL Engram; faster and lower quality; no Mia pack or sidecar required; suppresses global EXL3 env |
 | Served names | Primary `Deepspire-V4.1-Flash-EXL3` (default) / `Deepspire-V4.1-Flash-IQ2XXS` (fallback); both keep legacy aliases `blackriver-deepriver-flash-1214` and `ds-v4.1-flash-1214` |
