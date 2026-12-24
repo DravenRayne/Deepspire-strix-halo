@@ -383,9 +383,9 @@ def main(argv=None):
     ap.add_argument("--lora", action="append", default=[],
                     help="registered text LoRA GGUF adapter; repeatable")
     ap.add_argument("--exl3-expert-sidecar", default=None,
-                    help="EXL3 routed-expert sidecar directory (also read "
-                         "from DS41_EXL3_SIDECAR); adds the EXL3 chunk "
-                         "scratch to the device budget")
+                    help="EXL3 routed-expert sidecar directory (also "
+                         "EXL3_EXPERT_SIDECAR / DS41_EXL3_SIDECAR); adds "
+                         "the EXL3 chunk scratch to the device budget")
     ap.add_argument("--context", type=positive_int, default=1048576)
     ap.add_argument("--sessions", type=positive_int, default=1)
     ap.add_argument("--prefill-batch", type=positive_int, default=2048)
@@ -413,7 +413,8 @@ def main(argv=None):
             return 1
         exl3_sidecar = args.exl3_expert_sidecar
     else:
-        exl3_sidecar = (os.environ.get("DS41_EXL3_SIDECAR") or "").strip()
+        exl3_sidecar = (os.environ.get("EXL3_EXPERT_SIDECAR") or
+                        os.environ.get("DS41_EXL3_SIDECAR") or "").strip()
     exl3_info = None
     if exl3_sidecar:
         try:

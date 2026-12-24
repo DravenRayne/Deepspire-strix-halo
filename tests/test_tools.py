@@ -311,6 +311,160 @@ def test_list_profiles_no_spurious_errors():
         check("failed at line" not in result.stderr,
               "--list-profiles emits no ERR-trap messages")
         check("flash" in result.stdout, "--list-profiles prints the profile table")
+        check("flash-exl3" in result.stdout,
+              "--list-profiles includes the opt-in EXL3 profile")
+
+
+def test_exl3_launcher_profile_and_sidecar():
+    with tempfile.TemporaryDirectory() as tmp:
+        proj = os.path.join(tmp, "proj")
+        os.makedirs(os.path.join(proj, "config"))
+        os.makedirs(os.path.join(proj, "scripts"))
+        os.makedirs(os.path.join(proj, "tools"))
+        shutil.copy2(os.path.join(ROOT, "start.sh"),
+                     os.path.join(proj, "start.sh"))
+        shutil.copy2(os.path.join(ROOT, "scripts", "load-config.sh"),
+                     os.path.join(proj, "scripts", "load-config.sh"))
+        shutil.copy2(os.path.join(ROOT, "config", "model-profiles.json"),
+                     os.path.join(proj, "config", "model-profiles.json"))
+        shutil.copy2(os.path.join(ROOT, "tools", "shell_args.py"),
+                     os.path.join(proj, "tools", "shell_args.py"))
+        shard = os.path.join(tmp, "fake-00001-of-00001.gguf")
+        write_file(shard, "fake")
+        sidecar = os.path.join(tmp, "exl3-sidecar")
+        os.makedirs(sidecar)
+        write_file(os.path.join(sidecar, "manifest.tsv"), "fake\n")
+        args_file = os.path.join(tmp, "preflight-args.txt")
+        write_file(os.path.join(proj, "tools", "preflight.py"), '''\
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+exl3 = ""
+for i, token in enumerate(args):
+    if token == "--exl3-expert-sidecar" and i + 1 < len(args):
+        exl3 = args[i + 1]
+    elif token.startswith("--exl3-expert-sidecar="):
+        exl3 = token.split("=", 1)[1]
+with open(os.environ["STUB_PREFLIGHT_ARGS"], "w", encoding="utf-8") as f:
+    f.write("\\n".join(args))
+print(json.dumps({
+    "ok": True,
+    "config": {
+        "binary": "bin/gufo", "host": "127.0.0.1", "port": 8091,
+        "context": 32768, "sessions": 1, "profile": "maximum",
+        "dspark": "", "mmproj": "", "lora": [], "exl3_sidecar": exl3,
+    },
+    "budget": {
+        "budget": {
+            "mem_total_gib": 125.0, "mem_available_gib": 100.0,
+            "host_room_gib": 80.0, "headroom_gib": 4.0,
+            "gtt_total_gib": 112.0, "gtt_foreign_gib": 0.0,
+            "gtt_room_gib": 90.0,
+        },
+        "model": {
+            "routed_experts_gib": 98.7, "resident_dense_gib": 5.5,
+            "backbone_gib": 104.0, "engram_on_disk_gib": 103.0,
+            "per_expert_bytes": 7000000,
+        },
+        "expert_cache": {
+            "bytes": 1000000000, "gib": 0.93, "limited_by": "test",
+            "cap_gib": None, "share_of_experts_pct": 1.0,
+        },
+        "allocations": [],
+    },
+    "warnings": [], "notes": [],
+}))
+''', 0o755)
+        config = os.path.join(proj, "config", "deepriver.env")
+        write_file(config,
+                   f'MODEL_ROOT="{tmp}"\n'
+                   f'FIRST_SHARD="{shard}"\n'
+                   'DSPARK_ENABLED=0\nVISION_ENABLED=0\n'
+                   'MEMORY_PROFILE=maximum\n'
+                   'CACHE_RAM_BYTES=1073741824\n'
+                   'CACHE_DISK_BYTES=34359738368\n')
+        env = os.environ.copy()
+        env["STUB_PREFLIGHT_ARGS"] = args_file
+        env.pop("DS41_EXL3_SIDECAR", None)
+        env.pop("EXL3_EXPERT_SIDECAR", None)
+
+        def run(*args, extra_env=None):
+            run_env = dict(env)
+            if extra_env:
+                run_env.update(extra_env)
+            if os.path.exists(args_file):
+                os.unlink(args_file)
+            result = subprocess.run(
+                ["bash", os.path.join(proj, "start.sh"), "--config", config,
+                 "--print-config", *args],
+                capture_output=True, text=True, timeout=20, env=run_env)
+            recorded = []
+            if os.path.exists(args_file):
+                recorded = open(args_file, encoding="utf-8").read().splitlines()
+            return result, recorded
+
+        result, _ = run("--profile", "flash-exl3")
+        check(result.returncode != 0 and
+              "needs the EXL3 routed-expert sidecar" in result.stderr,
+              "flash-exl3 profile fails closed without a sidecar")
+
+        result, recorded = run("--profile", "flash-exl3",
+                               extra_env={"EXL3_EXPERT_SIDECAR": sidecar})
+        check(result.returncode == 0, "flash-exl3 profile launches with sidecar")
+        check(f"EXL3 sidecar {sidecar}" in result.stdout,
+              "print-config reports the EXL3 lane")
+        check("--exl3-expert-sidecar" in recorded and sidecar in recorded,
+              "launcher forwards the resolved sidecar to preflight")
+
+        result, recorded = run("--profile", "flash",
+                               extra_env={"EXL3_EXPERT_SIDECAR": sidecar})
+        check(result.returncode == 0, "non-EXL3 profile still starts")
+        check("GGUF (streamed IQ2_XXS)" in result.stdout,
+              "non-EXL3 profile ignores a global EXL3 sidecar setting")
+        check("--exl3-expert-sidecar" not in recorded,
+              "non-EXL3 profile omits the sidecar from preflight")
+
+        result, recorded = run("--profile", "flash",
+                               "--exl3-expert-sidecar", sidecar)
+        check(result.returncode == 0,
+              "explicit launcher flag opts into EXL3 on any mixed profile")
+        check(sidecar in recorded,
+              "explicit launcher flag reaches preflight")
+
+        # EXTRA_ARGS is read from configuration, not from this environment.
+        with open(config, "a", encoding="utf-8") as f:
+            f.write(f'EXTRA_ARGS=\'--exl3-expert-sidecar "{sidecar}"\'\n')
+        result, recorded = run("--profile", "flash-exl3",
+                               extra_env={"EXL3_EXPERT_SIDECAR": sidecar})
+        check(result.returncode == 0,
+              "EXTRA_ARGS sidecar works with the EXL3 profile")
+        check(sidecar in recorded,
+              "EXTRA_ARGS sidecar reaches preflight")
+        result, _ = run("--exl3-expert-sidecar", sidecar)
+        check(result.returncode != 0,
+              "duplicate CLI and EXTRA_ARGS sidecar paths are rejected")
+        check("both on the start.sh command line and in EXTRA_ARGS" in result.stderr,
+              "duplicate sidecar error explains the conflict")
+
+        # --list-profiles marks flash-exl3 available only when the sidecar
+        # manifest exists.
+        env_with = dict(env)
+        env_with["EXL3_EXPERT_SIDECAR"] = sidecar
+        listed = subprocess.run(
+            ["bash", os.path.join(proj, "start.sh"), "--list-profiles"],
+            capture_output=True, text=True, timeout=20, env=env_with)
+        row = [line for line in listed.stdout.splitlines()
+               if line.startswith("flash-exl3 ")]
+        check(listed.returncode == 0 and row and " sidecar " in row[0] and " yes " in row[0],
+              "--list-profiles marks flash-exl3 available with a sidecar")
+        listed = subprocess.run(
+            ["bash", os.path.join(proj, "start.sh"), "--list-profiles"],
+            capture_output=True, text=True, timeout=20, env=env)
+        row = [line for line in listed.stdout.splitlines()
+               if line.startswith("flash-exl3 ")]
+        check(row and " NO " in row[0] and
+              "needs EXL3_EXPERT_SIDECAR" in listed.stdout,
+              "--list-profiles marks flash-exl3 unavailable without a sidecar")
 
 
 def test_bench_stream_retains_reasoning():
@@ -782,6 +936,40 @@ def test_preflight_exl3_resolution():
           "must not be empty" in buf.getvalue(),
           "preflight blocks a present-empty sidecar option")
 
+    # EXL3_EXPERT_SIDECAR (config/site environment) wins over the engine's
+    # DS41_EXL3_SIDECAR fallback, and a missing sidecar directory is blocked
+    # before the model load.
+    saved = {k: os.environ.get(k) for k in
+             ("EXL3_EXPERT_SIDECAR", "DS41_EXL3_SIDECAR")}
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = os.path.join(tmp, "deepriver.env")
+            write_file(cfg, 'MODEL_ROOT="/nonexistent/model"\n')
+            os.environ["EXL3_EXPERT_SIDECAR"] = "/env/exl3"
+            os.environ["DS41_EXL3_SIDECAR"] = "/env/other"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = preflight.main(["--config", cfg, "--json"])
+            doc = json.loads(buf.getvalue())
+            check(doc["config"]["exl3_sidecar"] == "/env/exl3",
+                  "preflight resolves EXL3_EXPERT_SIDECAR before DS41 fallback")
+            check("EXL3 sidecar directory not found" in
+                  " ".join(doc.get("problems", [])),
+                  "preflight blocks a missing EXL3 sidecar directory")
+            os.environ.pop("EXL3_EXPERT_SIDECAR")
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = preflight.main(["--config", cfg, "--json"])
+            doc = json.loads(buf.getvalue())
+            check(doc["config"]["exl3_sidecar"] == "/env/other",
+                  "preflight falls back to DS41_EXL3_SIDECAR")
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
 
 def test_quality_panel_manifest_frozen():
     import hashlib
@@ -824,6 +1012,7 @@ def main():
         test_stop_honors_base_config,
         test_build_watch_propagates_failure,
         test_list_profiles_no_spurious_errors,
+        test_exl3_launcher_profile_and_sidecar,
         test_bench_stream_retains_reasoning,
         test_campaign_hashes_reasoning,
         test_prefill_payload_is_cache_busted,

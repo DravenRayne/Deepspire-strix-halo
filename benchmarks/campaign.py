@@ -89,6 +89,8 @@ def _sidecar_id_from_cmdline(cmdline: str) -> tuple[str, str]:
     if not path:
         path = os.environ.get("DS41_EXL3_SIDECAR", "")
     if not path:
+        path = os.environ.get("EXL3_EXPERT_SIDECAR", "")
+    if not path:
         return "", ""
     sidecar_id = ""
     try:
@@ -145,7 +147,7 @@ def provenance(tag: str) -> dict:
     relevant_env = {
         key: sanitize(value)
         for key, value in sorted(os.environ.items())
-        if key.startswith("DS41_") or key in ("PREFILL_BATCH",)
+        if key.startswith("DS41_") or key in ("PREFILL_BATCH", "EXL3_EXPERT_SIDECAR")
     }
     return {
         "tag": tag,

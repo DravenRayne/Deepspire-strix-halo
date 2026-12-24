@@ -303,7 +303,8 @@ def main(argv=None):
     ap.add_argument("--prefill-batch", type=int, default=None)
     ap.add_argument("--expert-cache-bytes", type=int, default=None)
     ap.add_argument("--exl3-expert-sidecar", default=None,
-                    help="EXL3 routed-expert sidecar directory")
+                    help="EXL3 routed-expert sidecar directory (also "
+                         "EXL3_EXPERT_SIDECAR / DS41_EXL3_SIDECAR)")
     ap.add_argument("--allow-coexist", action="store_true")
     ap.add_argument("--hash-mode", choices=("none", "sample", "full"), default="none")
     ap.add_argument("--skip-compat", action="store_true")
@@ -357,7 +358,11 @@ def main(argv=None):
     cache_ram_bytes = int(raw_ram) if raw_ram.isdigit() else 0
     extra_present, extra_exl3, extra_missing = extra_arg_option(
         setting("EXTRA_ARGS", ""), "--exl3-expert-sidecar")
-    env_exl3 = (setting("DS41_EXL3_SIDECAR", "") or "").strip()
+    # Launcher configuration (EXL3_EXPERT_SIDECAR, local overlay or caller
+    # environment) takes precedence over the engine's DS41_EXL3_SIDECAR env.
+    env_exl3 = (setting("EXL3_EXPERT_SIDECAR", "") or "").strip()
+    if not env_exl3:
+        env_exl3 = (setting("DS41_EXL3_SIDECAR", "") or "").strip()
     sidecar_problems = []
     if args.exl3_expert_sidecar is not None and not args.exl3_expert_sidecar.strip():
         sidecar_problems.append("--exl3-expert-sidecar must not be empty")
@@ -390,6 +395,16 @@ def main(argv=None):
         report["problems"].append("VISION_ENABLED=1 but MMPROJ_MODEL is empty or disabled")
     if report["problems"]:
         return finish(report, args, EXIT_MODEL)
+    if exl3_sidecar:
+        if not os.path.isdir(exl3_sidecar):
+            report["problems"].append(
+                f"EXL3 sidecar directory not found: {exl3_sidecar}")
+            return finish(report, args, EXIT_MODEL)
+        if not os.access(os.path.join(exl3_sidecar, "manifest.tsv"), os.R_OK):
+            report["problems"].append(
+                f"EXL3 sidecar manifest not readable: "
+                f"{os.path.join(exl3_sidecar, 'manifest.tsv')}")
+            return finish(report, args, EXIT_MODEL)
     if not model_root or not os.path.isdir(model_root):
         report["problems"].append(f"model root not found: {model_root}")
         return finish(report, args, EXIT_MODEL)
@@ -401,6 +416,11 @@ def main(argv=None):
     native = os.environ.get("DS41_NATIVE_BACKBONE") == "1"
     turbo_manifest = os.path.join(model_root, "turbo-manifest.json")
     turbo = (not native) and os.path.isfile(turbo_manifest)
+    if exl3_sidecar and (native or turbo):
+        report["problems"].append(
+            "EXL3 sidecar requires the mixed GGUF backbone (native/turbo "
+            "profiles are not supported)")
+        return finish(report, args, EXIT_MODEL)
     if native or turbo:
         # The native and Turbo backbones have their own manifests; the mixed
         # checkpoint's documents and Engram shard do not apply to them.

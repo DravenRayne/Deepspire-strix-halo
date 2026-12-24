@@ -24,8 +24,12 @@ PRINT_ONLY=0
 ALLOW_COEXIST_CLI=0
 PROFILE_ID=""
 PROFILE_CONTEXT=""
+PROFILE_BACKBONE="mixed"
+PROFILE_EXL3="none"
 LIST_PROFILES=0
 CONTEXT_CLI=""
+EXL3_SIDECAR_CLI=""
+EXL3_SIDECAR_CLI_PRESENT=0
 
 usage() {
   sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -39,6 +43,10 @@ Options:
   --allow-coexist    Allow launching beside ComfyUI/other GPU workloads.
   --config PATH      Use another configuration file.
   --profile ID       Start one of config/model-profiles.json's profiles.
+  --exl3-expert-sidecar PATH
+                     Use an EXL3 routed-expert sidecar instead of the GGUF
+                     routed experts (also EXL3_EXPERT_SIDECAR or the
+                     flash-exl3 profile).
   --context N        Context tokens for this start (default: the configured value).
   --list-profiles    Print the profile table with availability and exit.
   -h, --help         This text.
@@ -54,6 +62,13 @@ while [[ $# -gt 0 ]]; do
     --allow-coexist) ALLOW_COEXIST_CLI=1 ;;
     --config) CONFIG_FILE="${2:?--config needs a path}"; shift ;;
     --profile) PROFILE_ID="${2:?--profile needs an id}"; shift ;;
+    --exl3-expert-sidecar)
+      if (( $# < 2 )); then
+        echo "start.sh: --exl3-expert-sidecar needs a path" >&2; exit 2
+      fi
+      EXL3_SIDECAR_CLI="$2"; EXL3_SIDECAR_CLI_PRESENT=1; shift ;;
+    --exl3-expert-sidecar=*)
+      EXL3_SIDECAR_CLI="${1#*=}"; EXL3_SIDECAR_CLI_PRESENT=1 ;;
     --context) CONTEXT_CLI="${2:?--context needs a token count}"; shift ;;
     --list-profiles) LIST_PROFILES=1; DRY_RUN=1 ;;
     -h|--help) usage; exit 0 ;;
@@ -112,6 +127,11 @@ esac
 : "${THINK:=auto}"
 : "${REASONING_EFFORT:=auto}"
 : "${PREFILL_BATCH:=2048}"
+# Optional EXL3 routed-expert sidecar directory (empty keeps the default GGUF
+# lane). Not assigned by the tracked config, so either the local overlay or the
+# caller's environment can opt in; --exl3-expert-sidecar / profile flash-exl3
+# resolve it explicitly.
+: "${EXL3_EXPERT_SIDECAR:=}"
 
 if [[ "$ALLOW_COEXIST_CLI" == 1 ]]; then ALLOW_COEXIST=1; fi
 
@@ -204,12 +224,20 @@ profile_path() {
   fi
   printf '%s' "$p"
 }
+exl3_sidecar_setting() {
+  local p="${EXL3_EXPERT_SIDECAR:-}"
+  if [[ -z "$p" ]]; then p="${DS41_EXL3_SIDECAR:-}"; fi
+  printf '%s' "$p"
+}
 print_profiles() {
+  local exl3_path
+  exl3_path="$(exl3_sidecar_setting)"
+  if (( EXL3_SIDECAR_CLI_PRESENT )); then exl3_path="$EXL3_SIDECAR_CLI"; fi
   "$PYTHON3" - "$PROFILES_FILE" "$(profile_path engram)" "$(profile_path adapter)" \
     "$(native_model_root)" "$(native_first_shard)" "$PROJECT_DIR/config/native-capabilities.json" \
-    "$(turbo_model_root)" "$(turbo_first_shard)" <<'PYEOF'
+    "$(turbo_model_root)" "$(turbo_first_shard)" "$exl3_path" <<'PYEOF'
 import json, glob, os, sys
-path, mx, ad, native_root, native_first, caps_path, turbo_root, turbo_first = sys.argv[1:9]
+path, mx, ad, native_root, native_first, caps_path, turbo_root, turbo_first, exl3_path = sys.argv[1:10]
 doc = json.load(open(path))
 try:
     caps = json.load(open(caps_path))
@@ -233,16 +261,23 @@ def availability(p):
         reasons.append(f"needs {mx or '<engram path not set>'}")
     if p["adapter"] != "none" and (not ad or not os.access(ad, os.R_OK)):
         reasons.append(f"needs {ad or '<adapter path not set>'}")
+    if p.get("exl3", "none") == "sidecar":
+        if not exl3_path:
+            reasons.append("needs EXL3_EXPERT_SIDECAR (or --exl3-expert-sidecar)")
+        elif (not os.path.isdir(exl3_path) or
+              not os.access(os.path.join(exl3_path, "manifest.tsv"), os.R_OK)):
+            reasons.append(f"needs readable EXL3 sidecar manifest in {exl3_path}")
     for cap in p.get("capabilities", []):
         if caps.get(need.get(cap, cap)) is not True:
             reasons.append(f"needs runtime capability {cap}")
     return reasons
 
-print(f"{'id':17s} {'backbone':8s} {'engram':9s} {'adapter':11s} {'available':9s} name")
+print(f"{'id':17s} {'backbone':8s} {'engram':9s} {'adapter':11s} {'exl3':8s} {'available':9s} name")
 for p in doc["profiles"]:
     reasons = availability(p)
     print(f"{p['id']:17s} {p.get('backbone','mixed'):8s} {p['engram']:9s} "
-          f"{p['adapter']:11s} {'yes' if not reasons else 'NO':9s} {p['name']}")
+          f"{p['adapter']:11s} {p.get('exl3','none'):8s} "
+          f"{'yes' if not reasons else 'NO':9s} {p['name']}")
     for r in reasons:
         print(f"{'':17s} {r}")
 PYEOF
@@ -267,6 +302,14 @@ if [[ -n "$PROFILE_ID" ]]; then
   p_adapter="$(profile_field "$PROFILE_ID" adapter)"
   p_context="$(profile_field "$PROFILE_ID" context || true)"
   p_dspark="$(profile_field "$PROFILE_ID" dspark || true)"
+  p_exl3="$(profile_field "$PROFILE_ID" exl3 || true)"
+  : "${p_exl3:=none}"
+  case "$p_exl3" in
+    none|sidecar) ;;
+    *) echo "start.sh: profile '$PROFILE_ID' has an unknown exl3 selector '$p_exl3'" >&2; exit 2 ;;
+  esac
+  PROFILE_BACKBONE="$p_backbone"
+  PROFILE_EXL3="$p_exl3"
   if [[ "$p_backbone" == native ]]; then
     n_root="$(native_model_root)"
     n_first="$(native_first_shard)"
@@ -519,30 +562,61 @@ if ! [[ "$PREFILL_BATCH" =~ ^[0-9]+$ ]] || (( PREFILL_BATCH < 8 || PREFILL_BATCH
 fi
 export DS41_PREFILL_BATCH="$PREFILL_BATCH"
 
-# Resolve the EXL3 sidecar path once (CLI EXTRA_ARGS wins over the exported
-# DS41_EXL3_SIDECAR fallback, matching the server's option precedence) so the
-# preflight budgets the same model the server will load. An explicitly present
-# but empty option is rejected by the server, so reject it here too.
-EXL3_SIDECAR="${DS41_EXL3_SIDECAR:-}"
-EXL3_SIDECAR_PRESENT=0
+# Resolve the EXL3 sidecar path once so preflight budgets the same model the
+# server will load: start.sh --exl3-expert-sidecar wins, then EXTRA_ARGS, then
+# EXL3_EXPERT_SIDECAR (local overlay or environment), then the engine's
+# DS41_EXL3_SIDECAR fallback. Named non-EXL3 profiles stay on their GGUF lane
+# even when EXL3_EXPERT_SIDECAR is set globally; an explicit flag/EXTRA_ARGS
+# still overrides. The flash-exl3 profile requires the sidecar and fails
+# closed without it.
+EXL3_SIDECAR="$(exl3_sidecar_setting)"
+EXL3_EXTRA_PRESENT=0
+EXL3_SIDECAR_FROM_EXTRA=0
 for ((i = 0; i < ${#EXTRA_TOKENS[@]}; i++)); do
   case "${EXTRA_TOKENS[$i]}" in
     --exl3-expert-sidecar)
-      EXL3_SIDECAR_PRESENT=1
+      EXL3_EXTRA_PRESENT=1
       if (( i + 1 >= ${#EXTRA_TOKENS[@]} )); then
         fail "--exl3-expert-sidecar needs a value"
       fi
       EXL3_SIDECAR="${EXTRA_TOKENS[$((i + 1))]}"
+      EXL3_SIDECAR_FROM_EXTRA=1
       ((i++)) || true
       ;;
     --exl3-expert-sidecar=*)
-      EXL3_SIDECAR_PRESENT=1
+      EXL3_EXTRA_PRESENT=1
       EXL3_SIDECAR="${EXTRA_TOKENS[$i]#*=}"
+      EXL3_SIDECAR_FROM_EXTRA=1
       ;;
   esac
 done
-if (( EXL3_SIDECAR_PRESENT )) && [[ -z "$EXL3_SIDECAR" ]]; then
-  fail "--exl3-expert-sidecar must not be empty"
+if (( EXL3_SIDECAR_CLI_PRESENT && EXL3_EXTRA_PRESENT )); then
+  fail "--exl3-expert-sidecar given both on the start.sh command line and in EXTRA_ARGS"
+fi
+if (( EXL3_SIDECAR_CLI_PRESENT )); then
+  if [[ -z "$EXL3_SIDECAR_CLI" ]]; then
+    fail "--exl3-expert-sidecar must not be empty"
+  fi
+  EXL3_SIDECAR="$EXL3_SIDECAR_CLI"
+  EXL3_SIDECAR_FROM_EXTRA=0
+elif (( EXL3_EXTRA_PRESENT )); then
+  if [[ -z "$EXL3_SIDECAR" ]]; then
+    fail "--exl3-expert-sidecar in EXTRA_ARGS must not be empty"
+  fi
+fi
+if [[ -n "$PROFILE_ID" && "$PROFILE_EXL3" != sidecar ]] \
+   && (( EXL3_SIDECAR_CLI_PRESENT == 0 && EXL3_EXTRA_PRESENT == 0 )); then
+  EXL3_SIDECAR=""
+fi
+if [[ -n "$PROFILE_ID" && "$PROFILE_EXL3" == sidecar && -z "$EXL3_SIDECAR" ]]; then
+  fail "profile '$PROFILE_ID' needs the EXL3 routed-expert sidecar; set EXL3_EXPERT_SIDECAR or pass --exl3-expert-sidecar"
+fi
+if [[ -n "$EXL3_SIDECAR" ]]; then
+  [[ -d "$EXL3_SIDECAR" ]] || fail "EXL3 sidecar directory not found: $EXL3_SIDECAR"
+  [[ -r "$EXL3_SIDECAR/manifest.tsv" ]] || fail "EXL3 sidecar manifest not readable: $EXL3_SIDECAR/manifest.tsv"
+  if [[ "$PROFILE_BACKBONE" != mixed || "${DS41_NATIVE_BACKBONE:-}" == 1 ]]; then
+    fail "--exl3-expert-sidecar is only supported with the mixed GGUF backbone"
+  fi
 fi
 
 PRE_ARGS=(--config "$CONFIG_FILE" --context "$CONTEXT" --sessions "$SESSIONS"
@@ -631,6 +705,10 @@ print(f"  DSpark            {cfg['dspark'] or 'off'}")
 print(f"  vision            {cfg['mmproj'] or 'off'}")
 if cfg.get('lora'):
     print(f"  adapter           {', '.join(cfg['lora'])}")
+if cfg.get('exl3_sidecar'):
+    print(f"  routed experts    EXL3 sidecar {cfg['exl3_sidecar']}")
+else:
+    print("  routed experts    GGUF (streamed IQ2_XXS)")
 print(f"  disk prompt cache {cache_disk}")
 print(f"  reasoning         think={think} effort={effort}")
 print()
@@ -705,6 +783,9 @@ if [[ -n "$THINK" ]]; then CMD+=(--think "$THINK"); fi
 if [[ -n "$REASONING_EFFORT" ]]; then CMD+=(--reasoning-effort "$REASONING_EFFORT"); fi
 if [[ ${#DSPARK_ARG[@]} -gt 0 ]]; then CMD+=("${DSPARK_ARG[@]}"); fi
 if [[ ${#MMPROJ_ARG[@]} -gt 0 ]]; then CMD+=("${MMPROJ_ARG[@]}"); fi
+if [[ -n "$EXL3_SIDECAR" && "$EXL3_SIDECAR_FROM_EXTRA" != 1 ]]; then
+  CMD+=(--exl3-expert-sidecar "$EXL3_SIDECAR")
+fi
 if [[ -n "${DS41_LORA:-}" ]]; then
   if [[ -n "${DS41_LORA_SCALE:-}" && "${DS41_LORA_SCALE}" != "1" && "${DS41_LORA_SCALE}" != "1.0" ]]; then
     CMD+=(--lora-scaled "${DS41_LORA}:${DS41_LORA_SCALE}")

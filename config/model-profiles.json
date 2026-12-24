@@ -6,6 +6,7 @@
     "configuration. Nothing here names a file: the launcher resolves engram=external",
     "to ENGRAM_PATH and adapter=<id> to ADAPTER_<ID>_PATH, both of which the site",
     "configuration sets or the launcher derives from the checkpoint layout.",
+    "exl3=sidecar resolves EXL3_EXPERT_SIDECAR and fails closed when it is unset.",
     "'validated' states what has actually been measured, not what is intended.",
     "group/label/summary explain the choices in the Workspace card. Profiles marked",
     "legacy or experimental stay available to the CLI but are hidden from the picker."
@@ -38,6 +39,21 @@
       "group": "Standard backbone (quantized, smaller)",
       "label": "Flash Uncensored — built-in Engram + LoRA",
       "summary": "Standard quantized backbone with the built-in IQ4_NL Engram plus the AtomicChat LoRA adapter. Choose 256K or 1M context below."
+    },
+    {
+      "id": "flash-exl3",
+      "name": "DeepRiver-V4.1-Flash-EXL3",
+      "alias": "blackriver-deepriver-flash-1214",
+      "engram": "embedded",
+      "adapter": "none",
+      "speculative": true,
+      "exl3": "sidecar",
+      "validated": "v0.7.0 EXL3 opt-in lane: clean S9 frozen panel 32 docs / 8,192 transitions NLL 0.76145 (PPL 2.141) vs IQ2_XXS 0.77617 (2.173); warm DSpark decode 55.53/30.98/48.35 tok/s code/prose/reasoning; cold 16K prefill 1,295 tok/s; clean S10 launcher dry-run/smoke; 24 ctest targets pass",
+      "notes": "Opt-in EXL3 routed-expert lane on the standard quantized backbone: same GGUF dense/shared/router/head/embedded IQ4_NL Engram/DSpark/vision, but routed experts stream from the Mia 1.55 bpw mul1 sidecar (40 layers x 384 experts, 98.72 GiB, 10 record size classes, 4 KiB aligned). Requires EXL3_EXPERT_SIDECAR (or --exl3-expert-sidecar). No TP2, expert tails or routing trace; dense/MTP remain GGUF.",
+      "backbone": "mixed",
+      "group": "EXL3 quality lane (opt-in)",
+      "label": "Flash EXL3 — Mia 1.55 bpw routed experts (opt-in)",
+      "summary": "Opt-in EXL3 quality lane on the standard quantized backbone: same dense, Engram, DSpark and vision; routed experts come from the Mia 1.55 bpw EXL3 sidecar. Narrowly better held-out NLL/PPL than IQ2_XXS, ~14-16% slower prefill. Set EXL3_EXPERT_SIDECAR first."
     },
     {
       "id": "high",
