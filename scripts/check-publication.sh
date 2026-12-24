@@ -147,7 +147,8 @@ if (( WITH_HISTORY )); then
   echo "== 8. history scan (every blob in every commit)"
   hist_re="(${home_prefix}[A-Za-z0-9_.-]+|${users_prefix}[A-Za-z0-9_.-]+|${srv_prefix}|${mnt_prefix}|${host_pattern}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|BEGIN [A-Z ]*PRIVATE KEY|aws_secret_access_key)"
   : >/tmp/dp-hist.txt
-  git log --all -p 2>/dev/null | grep -nEi -- "$hist_re" >>/tmp/dp-hist.txt || true
+  # Exclude this gate itself: its pattern list contains the literal terms.
+  git log --all -p 2>/dev/null -- . ':(exclude)scripts/check-publication.sh' | grep -nEi -- "$hist_re" >>/tmp/dp-hist.txt || true
   if [[ -s /tmp/dp-hist.txt ]]; then
     bad "history contains personal paths, hostnames or credentials:"
     head -5 /tmp/dp-hist.txt || true
