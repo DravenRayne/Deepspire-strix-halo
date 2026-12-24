@@ -1,0 +1,561 @@
+{
+  "schema": "deepspire-exl3-quality-panel-v1",
+  "description": "Frozen held-out teacher-forced panel for Session 9: 32 documents x 257 token IDs = 8192 scored next-token transitions (4 domains x 8 documents x 256 transitions/document). Plain token IDs, no chat wrapper; each document scored in an independent decoder state.",
+  "frozen_at": "2026-12-23T19:21:57-0600",
+  "immutable": "Do not modify ids or source selection after the first quality lane; record manifest SHA-256 in every report.",
+  "tokenizer": {
+    "model_tokenizer": "GGUF embedded vocabulary of pinned AtomicChat IQ2_XXS first shard",
+    "files": {
+      "mia_tokenizer.json": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+      "mia_tokenizer_config.json": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547",
+      "chat_template_jinja_sha256": "fdcec095c496ddd4f7bf5272d906814a2f59c781a9a5075feefa6eae337b9910"
+    }
+  },
+  "panel": {
+    "documents": 32,
+    "domains": {
+      "code": 8,
+      "prose": 8,
+      "reasoning": 8,
+      "wiki": 8
+    },
+    "tokens_per_document": 257,
+    "scored_transitions_per_document": 256,
+    "scored_positions": 8192
+  },
+  "protocol": {
+    "temperature": 0.0,
+    "thinking": "disabled",
+    "scoring": "teacher-forced next-token NLL over positions 0..255; first token prompt-only; reset decoder between documents"
+  },
+  "documents": [
+    {
+      "id": "doc_00_code",
+      "domain": "code",
+      "ids_file": "ids/doc_00_code.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "local_file",
+        "path": "/usr/lib/python3.14/argparse.py",
+        "sha256": "b9f0fa53be3d7c9c10a71a8eecc538a27c32fbe7abe337818d0d36e138bfc5c5"
+      },
+      "document_sha256": "b9f0fa53be3d7c9c10a71a8eecc538a27c32fbe7abe337818d0d36e138bfc5c5",
+      "ids_sha256": "05a738e9e0ab7da679b1b8fefa2d89ee6ccf6adeda09cd2ba44e31aa8528278d",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_01_code",
+      "domain": "code",
+      "ids_file": "ids/doc_01_code.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "local_file",
+        "path": "/usr/lib/python3.14/tarfile.py",
+        "sha256": "0f521ef8759f672841632bce6189f805d5420db9fe7f41a00db81b6150207cc7"
+      },
+      "document_sha256": "0f521ef8759f672841632bce6189f805d5420db9fe7f41a00db81b6150207cc7",
+      "ids_sha256": "dc30f95554d5aec089bef4caa0c8c1a566193cf15aa65f4474c70b2f851b2b81",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_02_code",
+      "domain": "code",
+      "ids_file": "ids/doc_02_code.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "local_file",
+        "path": "/usr/lib/python3.14/doctest.py",
+        "sha256": "3a5c30736974de19debbc9b3600461eef1943bd8b3b8afe3a634c05124b5dd5c"
+      },
+      "document_sha256": "3a5c30736974de19debbc9b3600461eef1943bd8b3b8afe3a634c05124b5dd5c",
+      "ids_sha256": "1d82940e9b0d0d1770e5ed67755df14722decef24ef460140871e03bb3dd81f7",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_03_code",
+      "domain": "code",
+      "ids_file": "ids/doc_03_code.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "local_file",
+        "path": "/usr/lib/python3.14/pydoc.py",
+        "sha256": "6c7bebdaf15e1b27374ddd76668d3cbf0f8ad16f6e2b6a6de84a3b93bb5805a3"
+      },
+      "document_sha256": "6c7bebdaf15e1b27374ddd76668d3cbf0f8ad16f6e2b6a6de84a3b93bb5805a3",
+      "ids_sha256": "f1eebb61d925c819fa7ca819d5e20da44f6d22d31e9fb645c9b83bd23ff26064",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_04_code",
+      "domain": "code",
+      "ids_file": "ids/doc_04_code.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "local_file",
+        "path": "/usr/lib/python3.14/inspect.py",
+        "sha256": "f1555059ddc7e2ab15dce44429021c8ab86d1cbd8c448f2084b0d2cd3210d3c8"
+      },
+      "document_sha256": "f1555059ddc7e2ab15dce44429021c8ab86d1cbd8c448f2084b0d2cd3210d3c8",
+      "ids_sha256": "38a1251d35eca55a47f1a10a390903a3eedfb8b4494391f9a40e1107c0bbd859",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_05_code",
+      "domain": "code",
+      "ids_file": "ids/doc_05_code.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "local_file",
+        "path": "/usr/lib/python3.14/pdb.py",
+        "sha256": "50d5e0f9dab1f4e2d114c6e6d62577d8c76018c8732443a48bf783671179317f"
+      },
+      "document_sha256": "50d5e0f9dab1f4e2d114c6e6d62577d8c76018c8732443a48bf783671179317f",
+      "ids_sha256": "53218d0cb0772062540522e8879859db13960258f883c10b0713e14229d8e4fc",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_06_code",
+      "domain": "code",
+      "ids_file": "ids/doc_06_code.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "local_file",
+        "path": "/usr/lib/python3.14/typing.py",
+        "sha256": "de569368c2c4958b7aaddbe755056860a89b1d313f69d437177864f37cb2503b"
+      },
+      "document_sha256": "de569368c2c4958b7aaddbe755056860a89b1d313f69d437177864f37cb2503b",
+      "ids_sha256": "0f56db2ab8b87119b261b7a06f62919021eb683df847f5f0526829d0b29ffb82",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_07_code",
+      "domain": "code",
+      "ids_file": "ids/doc_07_code.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "local_file",
+        "path": "/usr/lib/python3.14/subprocess.py",
+        "sha256": "7fa4af83422024a19e64a80937f6c8094244c3397372a495b348dfbe44a5dd72"
+      },
+      "document_sha256": "7fa4af83422024a19e64a80937f6c8094244c3397372a495b348dfbe44a5dd72",
+      "ids_sha256": "ae4fd79e82e16e46739a4a406817a5c0778dc3611f87b1faa12c5335fd11f946",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_08_prose",
+      "domain": "prose",
+      "ids_file": "ids/doc_08_prose.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "gutenberg",
+        "url": "https://www.gutenberg.org/cache/epub/84/pg84.txt",
+        "gid": 84,
+        "title": "Frankenstein",
+        "source_sha256": "2b97b7f8aad508649481d8dd4f6b54f9b965ddb3ba634e9151c815f537b49e42"
+      },
+      "document_sha256": "8e0c6ed6579d5ea0d1844d0e20a3ec6fadbed48e54ef93291dfadceb2f1f8069",
+      "ids_sha256": "455c7eb1ae356ae4ec5ec1c54d9f6a9518bb976b9e280b8ba417b81de0e6df18",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_09_prose",
+      "domain": "prose",
+      "ids_file": "ids/doc_09_prose.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "gutenberg",
+        "url": "https://www.gutenberg.org/cache/epub/1342/pg1342.txt",
+        "gid": 1342,
+        "title": "Pride and Prejudice",
+        "source_sha256": "db9ada266958b1876bb95abedc2e9531813daafcb2ff9c6cf1218d1bfe856883"
+      },
+      "document_sha256": "3a14b9791ab72e7eaf8f1280086d314c92a87d6ff5c2636fef8b7f0a4ca10645",
+      "ids_sha256": "c7c761bf89ad5542e8399754b1bcd5fc947d57250032d4b75934a71ddbeb1913",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_10_prose",
+      "domain": "prose",
+      "ids_file": "ids/doc_10_prose.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "gutenberg",
+        "url": "https://www.gutenberg.org/cache/epub/2701/pg2701.txt",
+        "gid": 2701,
+        "title": "Moby Dick",
+        "source_sha256": "b5e88b71a1cda068e9ab1d94344c9d932338ba6da1a66def97a1aecd9cfcc87d"
+      },
+      "document_sha256": "a2735e75d3a1a856ed2292fa20e8b1f3fe81ef1666b3a5819ca996022717d20e",
+      "ids_sha256": "9852937077fa507d7d83f64f2cbfcdf804ed95d4e19530ec1bfd97da888eedb5",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_11_prose",
+      "domain": "prose",
+      "ids_file": "ids/doc_11_prose.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "gutenberg",
+        "url": "https://www.gutenberg.org/cache/epub/11/pg11.txt",
+        "gid": 11,
+        "title": "Alices Adventures in Wonderland",
+        "source_sha256": "01b38ea4c710a84bc18d0bd41271a5a1a92b94e97b2812f4dece97d4a694725e"
+      },
+      "document_sha256": "65c5ebedfb6fe332d89574aae63286cf89f625a901be9f0ba31d7f981b020e53",
+      "ids_sha256": "3f7301f55e51c0c7242cd128162de837e4abf73eb56f6f7f90698b2f52a61b67",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_12_prose",
+      "domain": "prose",
+      "ids_file": "ids/doc_12_prose.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "gutenberg",
+        "url": "https://www.gutenberg.org/cache/epub/1661/pg1661.txt",
+        "gid": 1661,
+        "title": "The Adventures of Sherlock Holmes",
+        "source_sha256": "922e2a12ccb43a4c9544c260b2166c6ad2097aeb5957faeee113f173bb857cd0"
+      },
+      "document_sha256": "2b7238758a350af441475489c7db10b8d8e9686a3897b1acebd7e81723960f80",
+      "ids_sha256": "e2fdd14e3adc85fea70eb84d86d61393f77066fcdf2227d643ff694962ac9deb",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_13_prose",
+      "domain": "prose",
+      "ids_file": "ids/doc_13_prose.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "gutenberg",
+        "url": "https://www.gutenberg.org/cache/epub/345/pg345.txt",
+        "gid": 345,
+        "title": "Dracula",
+        "source_sha256": "96cd16eacdbfebae8fdda5591f66e0cc8ee76be18e0cd1aca02bc00615782d28"
+      },
+      "document_sha256": "184efaf5bfa4d3e92ba69e746dacc307315e8b29fce2ddaa88f72fb0fe6c1fe8",
+      "ids_sha256": "d41b50541cce6485a977d38d4fa01dc397042087fe690664c14c71e8c46a038f",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_14_prose",
+      "domain": "prose",
+      "ids_file": "ids/doc_14_prose.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "gutenberg",
+        "url": "https://www.gutenberg.org/cache/epub/1400/pg1400.txt",
+        "gid": 1400,
+        "title": "Great Expectations",
+        "source_sha256": "9a637118af8e953e9764ec603d9b0a032883384d465acac2e27966a80cf1c6f8"
+      },
+      "document_sha256": "421683845fa9797f8d33b7f5d7fbc6fff588311803914d26264a7250ae14ad6f",
+      "ids_sha256": "2b5e7b482cbcbfea19e53593c18368a8efb627d5fe1c64376cc00fc9cc21e5c1",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_15_prose",
+      "domain": "prose",
+      "ids_file": "ids/doc_15_prose.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "gutenberg",
+        "url": "https://www.gutenberg.org/cache/epub/35/pg35.txt",
+        "gid": 35,
+        "title": "The Time Machine",
+        "source_sha256": "2892e919000e17c83e1dac51b30f4675db50536b644d7579fe8a89bb399a9bdc"
+      },
+      "document_sha256": "cf3a9ec73a181d2a3773ab1e0898ab788f8a3fb598b138ca796de41e42ef5673",
+      "ids_sha256": "4be45941cdac0d071f51870a28e7c7dd13fbf55053cc0089ee8c151c501bf638",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_16_reasoning",
+      "domain": "reasoning",
+      "ids_file": "ids/doc_16_reasoning.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Monty_Hall_problem&action=render",
+        "title": "Monty Hall problem",
+        "revision_as_fetched": true,
+        "source_sha256": "6817da043f0ab9a4dbf5308b7cc3c926c293d6022d02d2d900e27f60b3d41bc8"
+      },
+      "document_sha256": "8a8a3c8685505eb53ee70370d44e7da6f7e673d97d99476d3e60b279631b5f31",
+      "ids_sha256": "4c4a1d924708075716061041ac4a5c16fe56df1d1bd08d730acdabfd21ddc4ed",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_17_reasoning",
+      "domain": "reasoning",
+      "ids_file": "ids/doc_17_reasoning.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Bayes%27_theorem&action=render",
+        "title": "Bayes' theorem",
+        "revision_as_fetched": true,
+        "source_sha256": "93d960f9eeb5049030a4f43c92a6c216fc717790180cd81b44428e668c7f0229"
+      },
+      "document_sha256": "679b889d4abd381d31aae05a5b472bd10489dec98f287ee158efbd3a8b12168f",
+      "ids_sha256": "0411fdf80ff0593116585d404f7a8ac57243cf4d8e05fe7a01c8201c5d8e70c5",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_18_reasoning",
+      "domain": "reasoning",
+      "ids_file": "ids/doc_18_reasoning.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Mathematical_induction&action=render",
+        "title": "Mathematical induction",
+        "revision_as_fetched": true,
+        "source_sha256": "3d600fd9e226694cabd54628bc078f4b9906be5ebfa00fbba9ab329c50516240"
+      },
+      "document_sha256": "66186bdff69b5f5d973a16ea9a460e2ca5b7d10e67c519dcd456a1ac5bce155a",
+      "ids_sha256": "f49d13bf70b9ce25dc737fd035cbd8212aa772fbd64df6b9082cd4e706ba0808",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_19_reasoning",
+      "domain": "reasoning",
+      "ids_file": "ids/doc_19_reasoning.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Proof_by_contradiction&action=render",
+        "title": "Proof by contradiction",
+        "revision_as_fetched": true,
+        "source_sha256": "0536e101196cff1bc74796cbfb5f936fbbe57fe97a71d41dab9525714f2530b8"
+      },
+      "document_sha256": "106f119d7ec8fbebc426076855c47ca19c75f6b13c81ce19cc59e20f43388709",
+      "ids_sha256": "d3b50feea9301808c68738ca5d69bf3cc4650a1f2b8b8ba6d23bed3a28b7b351",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_20_reasoning",
+      "domain": "reasoning",
+      "ids_file": "ids/doc_20_reasoning.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Pigeonhole_principle&action=render",
+        "title": "Pigeonhole principle",
+        "revision_as_fetched": true,
+        "source_sha256": "92bc1ab23be8da92747bb7ab5282f9df6134411936a9e5817a3fbad4ee79995f"
+      },
+      "document_sha256": "15b2a9437db60b6800040529fdb1175c623b4121db9b0e8117e372a9c7251dcd",
+      "ids_sha256": "d978bd03f88c70731749ddad351dd6db1e527faa0f30e8b63c46d1fab08499d7",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_21_reasoning",
+      "domain": "reasoning",
+      "ids_file": "ids/doc_21_reasoning.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Euclidean_algorithm&action=render",
+        "title": "Euclidean algorithm",
+        "revision_as_fetched": true,
+        "source_sha256": "289c1ad99c62fa0abdb376f389f1bab87d76ed4af6a149641b5408b4e7f0fc45"
+      },
+      "document_sha256": "7f34cd39a3842e52fd9cf6dd377174155632ddaba2d4bd8066ad365ef5eb3197",
+      "ids_sha256": "41d12b01109fbcd52516928a05be882ce5b6eab6722d334be5ae5f6f0d794ea9",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_22_reasoning",
+      "domain": "reasoning",
+      "ids_file": "ids/doc_22_reasoning.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Conditional_probability&action=render",
+        "title": "Conditional probability",
+        "revision_as_fetched": true,
+        "source_sha256": "75e6b0679a32f49494dc2f06e755597989c45e943a59fd5e4ea3ec78347b1e91"
+      },
+      "document_sha256": "ebf417bc2a035af271c78c6bec8a26e84c8b490bd0e87ce5cf7d921440a515fb",
+      "ids_sha256": "153cd2e6437971f9d43b3890cb641e03c40d76c3931ef9ef9a06f035437b2b89",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_23_reasoning",
+      "domain": "reasoning",
+      "ids_file": "ids/doc_23_reasoning.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Pythagorean_theorem&action=render",
+        "title": "Pythagorean theorem",
+        "revision_as_fetched": true,
+        "source_sha256": "8ca59f65507194bc21aaa3e2a5ec554ee7c29160504636aadc961e361dcb0cc5"
+      },
+      "document_sha256": "adce65fedd705858eef83e1270d4f08840402c835bbb83f48cae853553f83d2c",
+      "ids_sha256": "f4f37ce4ca19a3d24b7b342ab7c6b7347feb1c44ffa82008c7554e95411a29b0",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_24_wiki",
+      "domain": "wiki",
+      "ids_file": "ids/doc_24_wiki.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Roman_Empire&action=render",
+        "title": "Roman Empire",
+        "revision_as_fetched": true,
+        "source_sha256": "b2236e4f6d74df23bd7499b0c485e5954b285b6c9ca933a10daf7dc2e3128ef5"
+      },
+      "document_sha256": "0a2553f2c40ae073d9fa4c7299f2033c0803b8c2fdf08c4ab8b9711a1ffd709d",
+      "ids_sha256": "527a3757d3b0ac486c50dbf1ae9ac2ab7a07df854ad6b7ee1ea0d3e06b0b007a",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_25_wiki",
+      "domain": "wiki",
+      "ids_file": "ids/doc_25_wiki.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Photosynthesis&action=render",
+        "title": "Photosynthesis",
+        "revision_as_fetched": true,
+        "source_sha256": "fb0b330b1202133d7bf3a8af12d43a48233e7cc5e31aeb9a625b48483da4ce7c"
+      },
+      "document_sha256": "3a542091e3d5c088275f683669d4981df20c4484904fffcedae9d7351c9ba77a",
+      "ids_sha256": "4b02b2761be6b589b8ae54866ee5ee7adb9e8669e45db2990122519887ca8c49",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_26_wiki",
+      "domain": "wiki",
+      "ids_file": "ids/doc_26_wiki.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Plate_tectonics&action=render",
+        "title": "Plate tectonics",
+        "revision_as_fetched": true,
+        "source_sha256": "085b68489dc973032201687e98cf509482132e71a2d41995d301e9b9b310b623"
+      },
+      "document_sha256": "213508e70f6c3896df86f73d60ef2a729ea3dcecbf9eab665e78baa3bdc5b049",
+      "ids_sha256": "5018ce0d5d60b589b8d9e2c6263fceda4684cc15cb5d61facb157d89d78c7d01",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_27_wiki",
+      "domain": "wiki",
+      "ids_file": "ids/doc_27_wiki.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Silk_Road&action=render",
+        "title": "Silk Road",
+        "revision_as_fetched": true,
+        "source_sha256": "15b49c217610f2ff34e1271fdf87d95cc78f76682d7e17f8cebb3fcb33e8604d"
+      },
+      "document_sha256": "ae12932847a2db96e800bba33bf05c6441355b7fc31f5e8fc7bd8e0a59975c9b",
+      "ids_sha256": "f6245c63b57f9b691c3f85ee18731f2746da44780a0121a78f6047225a5d3024",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_28_wiki",
+      "domain": "wiki",
+      "ids_file": "ids/doc_28_wiki.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=History_of_printing&action=render",
+        "title": "History of printing",
+        "revision_as_fetched": true,
+        "source_sha256": "4db73224dd0631452aa4add0085a4fa3a9baf6d9cc2995d3d29c1ada20bb005f"
+      },
+      "document_sha256": "193d4c32135cf90e54c18a10cf38b7d3b21475a54711ca0f2cfebbf3032064fd",
+      "ids_sha256": "99faa8e7293f27acd1c4371716126c13aa628c87ca50fa7d72d21d03a8c359e0",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_29_wiki",
+      "domain": "wiki",
+      "ids_file": "ids/doc_29_wiki.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Human_genome&action=render",
+        "title": "Human genome",
+        "revision_as_fetched": true,
+        "source_sha256": "4c64990016d257cdaa208c94f5d7ddc413bf82b428a69f61274df807040f5035"
+      },
+      "document_sha256": "89250253a85df05f4e2b4ecfcba719ab42ccadf09e46baedd1752211e74a00a5",
+      "ids_sha256": "172d602a9306d59c55e998ca5b85087ff9ff5f63c5c8cd4de66fd82156336dd2",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_30_wiki",
+      "domain": "wiki",
+      "ids_file": "ids/doc_30_wiki.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Ottoman_Empire&action=render",
+        "title": "Ottoman Empire",
+        "revision_as_fetched": true,
+        "source_sha256": "860fc5955d1ea1b3b4174bac108e54b0c7fbebfea49b4f7f40e11980112099cf"
+      },
+      "document_sha256": "37265bdeaacd4760f497bce5007f8ad4d7106e403144e059a25ec483c142864c",
+      "ids_sha256": "ef768a1ff73e9fc97e981c7ab7ed7f86014d298b0c96c692ba3da5caaf896464",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    },
+    {
+      "id": "doc_31_wiki",
+      "domain": "wiki",
+      "ids_file": "ids/doc_31_wiki.ids",
+      "token_count": 257,
+      "scored_transitions": 256,
+      "source": {
+        "kind": "wikipedia_render",
+        "url": "https://en.wikipedia.org/w/index.php?title=Mount_Everest&action=render",
+        "title": "Mount Everest",
+        "revision_as_fetched": true,
+        "source_sha256": "db6955a38602fef5e1fff59a6ee242df58a93eff0ee620510c00322255fed72d"
+      },
+      "document_sha256": "0c95b12a767a34785edbea6f15fe087c68b71217bdf2d8ab106920a91a10185d",
+      "ids_sha256": "5615ff522d1f644197104a977551ca928a193a8cb707b0a929840c38f6097001",
+      "selection": "first 257 plain token ids via ds41_load_probe --tokenize-raw (no chat wrapper)"
+    }
+  ]
+}

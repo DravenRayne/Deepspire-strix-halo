@@ -1,0 +1,626 @@
+diff -ruN a/src/models/deepseek41flash/tools/probe/load_probe.cpp b/src/models/deepseek41flash/tools/probe/load_probe.cpp
+--- a/src/models/deepseek41flash/tools/probe/load_probe.cpp	2026-12-23 19:22:07.938508541 -0600
++++ b/src/models/deepseek41flash/tools/probe/load_probe.cpp	2026-12-23 19:22:07.939418948 -0600
+@@ -11,6 +11,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
++#include <filesystem>
+ #include <fstream>
+ #include <gufo/ext/experimental/expert_stream.hpp>
+ #include <string>
+@@ -734,11 +735,195 @@
+   return 0;
+ }
+ 
++/* --tokenize-raw FILE: tokenize one source document verbatim (newlines are
++ * literal bytes, there is no escape parsing and no chat wrapper). */
++int TokenizeRaw(ds41_engine* engine, const char* path) {
++  std::ifstream in(path, std::ios::binary);
++  if (!in) {
++    std::fprintf(stderr, "cannot open %s\n", path);
++    return 1;
++  }
++  std::string text((std::istreambuf_iterator<char>(in)),
++                   std::istreambuf_iterator<char>());
++  ds41_tokens tokens{};
++  ds41_tokenize_text(engine, text.data(), text.size(), &tokens);
++  std::printf("ids");
++  for (int i = 0; i < tokens.len; ++i)
++    std::printf(" %d", tokens.v[i]);
++  std::printf("\n");
++  ds41_tokens_free(&tokens);
++  return 0;
++}
++
++/* Route-only layer callback for the quality route-trace pass. */
++struct RouteDump {
++  FILE* out = nullptr;
++  uint32_t pos = 0;
++};
++void DumpRoutesOnly(void* ctx, uint32_t layer, const float* /*hidden*/,
++                    const int32_t* experts) {
++  auto* dump = static_cast<RouteDump*>(ctx);
++  if (dump->out)
++    std::fprintf(dump->out, "%u %u %d %d %d %d %d %d\n", dump->pos, layer,
++                 experts[0], experts[1], experts[2], experts[3], experts[4],
++                 experts[5]);
++}
++
++std::vector<int> ReadIds(const std::string& path) {
++  std::ifstream in(path);
++  std::string text;
++  if (in)
++    text.assign((std::istreambuf_iterator<char>(in)),
++                std::istreambuf_iterator<char>());
++  std::vector<int> ids;
++  for (const char* p = text.c_str(); *p;) {
++    char* end = nullptr;
++    const long value = std::strtol(p, &end, 10);
++    if (end == p) {
++      ++p;
++      continue;
++    }
++    ids.push_back((int)value);
++    p = end;
++  }
++  return ids;
++}
++
++/* --documents DIR --out DIR [--routes]: score every *.ids document in an
++ * independent decoder state (reset between documents), writing each
++ * document's full [positions][vocab] logits.f32 under OUT/<stem>/. With
++ * --routes, a second step-by-step pass writes the per-position routed expert
++ * ids to OUT/<stem>/routes.txt as "pos layer e0 e1 e2 e3 e4 e5" lines. */
++int DocumentsProbe(ds41_engine* engine, const char* dir, const char* out_dir,
++                   bool dump_routes) {
++  glob_t found{};
++  const std::string pattern = std::string(dir) + "/*.ids";
++  if (::glob(pattern.c_str(), 0, nullptr, &found) != 0 || !out_dir) {
++    std::fprintf(stderr, "no documents in %s or missing --out\n", dir);
++    return 1;
++  }
++  std::vector<std::string> files;
++  for (std::size_t i = 0; i < found.gl_pathc; ++i)
++    files.push_back(found.gl_pathv[i]);
++  ::globfree(&found);
++  std::sort(files.begin(), files.end());
++  uint32_t max_len = 0;
++  for (const std::string& path : files) {
++    const auto ids = ReadIds(path);
++    max_len = std::max<uint32_t>(max_len, (uint32_t)ids.size());
++  }
++  if (!max_len)
++    return 1;
++  ds41_decoder* decoder = ds41_decoder_create(engine, max_len + 16);
++  if (!decoder)
++    return 1;
++  const std::size_t vocab = (std::size_t)ds41_engine_vocab_size(engine);
++  const uint32_t cap = ds41_decoder_batch_capacity(decoder);
++  double nll_total = 0.0;
++  uint64_t scored_total = 0;
++  for (const std::string& path : files) {
++    const auto ids = ReadIds(path);
++    if (ids.size() < 2)
++      continue;
++    const std::string stem =
++        std::filesystem::path(path).stem().string();
++    const std::filesystem::path out = std::filesystem::path(out_dir) / stem;
++    std::error_code ec;
++    std::filesystem::create_directories(out, ec);
++    if (ec) {
++      std::fprintf(stderr, "cannot create %s: %s\n", out.c_str(),
++                   ec.message().c_str());
++      return 1;
++    }
++    if (ds41_decoder_reset(decoder) != 0)
++      return 1;
++    FILE* logits_file = std::fopen((out / "logits.f32").c_str(), "wb");
++    if (!logits_file)
++      return 1;
++    const auto t0 = std::chrono::steady_clock::now();
++    for (uint32_t at = 0; at < ids.size();) {
++      const uint32_t n = std::min<uint32_t>(cap, (uint32_t)ids.size() - at);
++      std::vector<float> rows((std::size_t)n * vocab);
++      if (ds41_decoder_eval(decoder, ids.data() + at, n, rows.data(), n,
++                            nullptr, nullptr) != 0) {
++        std::fprintf(stderr, "batch failed at %u in %s\n", at, path.c_str());
++        std::fclose(logits_file);
++        return 1;
++      }
++      if (std::fwrite(rows.data(), sizeof(float), rows.size(), logits_file) !=
++          rows.size()) {
++        std::fclose(logits_file);
++        return 1;
++      }
++      at += n;
++    }
++    std::fclose(logits_file);
++    const double ms = std::chrono::duration<double, std::milli>(
++                          std::chrono::steady_clock::now() - t0)
++                          .count();
++    if (dump_routes) {
++      if (ds41_decoder_reset(decoder) != 0)
++        return 1;
++      FILE* route_file = std::fopen((out / "routes.txt").c_str(), "w");
++      if (!route_file)
++        return 1;
++      RouteDump dump{route_file, 0};
++      std::vector<float> logits(vocab);
++      for (uint32_t pos = 0; pos < ids.size(); ++pos) {
++        dump.pos = pos;
++        if (ds41_decoder_step(decoder, ids[pos], logits.data(), DumpRoutesOnly,
++                              &dump) != 0) {
++          std::fprintf(stderr, "route step failed at %u in %s\n", pos,
++                       path.c_str());
++          std::fclose(route_file);
++          return 1;
++        }
++      }
++      std::fclose(route_file);
++    }
++    /* Quick NLL summary of the scored transitions (positions 0..n-2). */
++    const uint32_t scored = (uint32_t)ids.size() - 1;
++    FILE* f = std::fopen((out / "logits.f32").c_str(), "rb");
++    if (!f)
++      return 1;
++    std::vector<float> row(vocab);
++    for (uint32_t pos = 0; pos < scored; ++pos) {
++      if (std::fread(row.data(), sizeof(float), vocab, f) != vocab) {
++        std::fclose(f);
++        return 1;
++      }
++      int best = 0;
++      for (std::size_t v = 1; v < vocab; ++v)
++        if (row[v] > row[best])
++          best = (int)v;
++      const double mx = row[best];
++      double sum = 0.0;
++      for (std::size_t v = 0; v < vocab; ++v)
++        sum += std::exp((double)row[v] - mx);
++      nll_total += (mx + std::log(sum)) - (double)row[ids[pos + 1]];
++      ++scored_total;
++    }
++    std::fclose(f);
++    std::printf("%s: %zu tokens, %u scored, %.1f ms%s\n", stem.c_str(),
++                ids.size(), scored, ms, dump_routes ? " + routes" : "");
++  }
++  ds41_decoder_destroy(decoder);
++  if (scored_total)
++    std::printf("documents: %llu scored positions, mean NLL %.6f PPL %.4f\n",
++                (unsigned long long)scored_total,
++                nll_total / (double)scored_total,
++                std::exp(nll_total / (double)scored_total));
++  return 0;
++}
++
+ int main(int argc, char** argv) {
+   const char* model = nullptr;
+   const char* tokenize = nullptr;
++  const char* tokenize_raw = nullptr;
+   const char* decode = nullptr;
+   const char* out_dir = nullptr;
++  const char* documents = nullptr;
++  bool documents_routes = false;
+   int generate = 0;
+   uint32_t context = 0;
+   uint32_t prefill_batch = 0;
+@@ -765,6 +950,13 @@
+   for (int i = 1; i < argc; ++i) {
+     if (std::strcmp(argv[i], "--tokenize") == 0 && i + 1 < argc) {
+       tokenize = argv[++i];
++    } else if (std::strcmp(argv[i], "--tokenize-raw") == 0 && i + 1 < argc) {
++      tokenize_raw = argv[++i];
++    } else if (std::strcmp(argv[i], "--documents") == 0 && i + 1 < argc) {
++      documents = argv[++i];
++      upload = true;
++    } else if (std::strcmp(argv[i], "--routes") == 0) {
++      documents_routes = true;
+     } else if (std::strcmp(argv[i], "--decode") == 0 && i + 1 < argc) {
+       decode = argv[++i];
+       upload = true;
+@@ -838,7 +1030,8 @@
+     std::fprintf(
+         stderr,
+         "usage: %s MODEL-00001-of-N.gguf [--upload] "
+-        "[--tokenize TEXTS [--rendered]] [--decode IDS [--generate N] "
++        "[--tokenize TEXTS [--rendered]] [--tokenize-raw FILE] "
++        "[--documents DIR [--routes]] [--decode IDS [--generate N] "
+         "[--score] [--batch] [--wide] [--context N] [--prefill-batch N] "
+         "[--out DIR]] [--replay-check ROWS] [--exact-prefill] "
+         "[--stream-experts [--expert-cache-bytes N] "
+@@ -873,6 +1066,13 @@
+               ds41_engine_model_name(engine), seconds,
+               ds41_engine_vocab_size(engine));
+   Report("loaded");
++  if (tokenize_raw)
++    return TokenizeRaw(engine, tokenize_raw);
++  if (documents) {
++    const int rc = DocumentsProbe(engine, documents, out_dir, documents_routes);
++    ds41_engine_close(engine);
++    return rc;
++  }
+   if (tokenize) {
+     /* One text per line; "\n" in a line stands for a newline. Prints the ids.
+      */
+diff -ruN a/tools/models/deepseek41flash/compare_logits.py b/tools/models/deepseek41flash/compare_logits.py
+--- a/tools/models/deepseek41flash/compare_logits.py	2026-12-23 19:22:07.938874000 -0600
++++ b/tools/models/deepseek41flash/compare_logits.py	2026-12-23 19:22:51.004989122 -0600
+@@ -13,6 +13,7 @@
+ NLL per position, no logits): each run's NLL difference, standard error and argmax
+ agreement against the CPU oracle.
+ """
++import os
+ import sys
+ 
+ import numpy as np
+@@ -53,7 +54,369 @@
+               f"{(argmax == ref_argmax).mean():8.4f}")
+ 
+ 
++def _sha256_file(path):
++    import hashlib
++    h = hashlib.sha256()
++    with open(path, "rb") as f:
++        for block in iter(lambda: f.read(8 << 20), b""):
++            h.update(block)
++    return h.hexdigest()
++
++
++def load_panel(panel_dir):
++    """Load the frozen quality panel manifest and per-document token ids."""
++    import json
++    import os
++    manifest_path = os.path.join(panel_dir, "manifest.json")
++    manifest = json.load(open(manifest_path, encoding="utf-8"))
++    docs = []
++    for entry in manifest["documents"]:
++        ids_path = os.path.join(panel_dir, entry["ids_file"])
++        ids = np.array([int(x) for x in open(ids_path).read().split(",")])
++        if ids.size < 2:
++            raise ValueError(f"panel document {entry['id']} has too few tokens")
++        docs.append({
++            "id": entry["id"],
++            "domain": entry["domain"],
++            "ids": ids,
++            "ids_path": ids_path,
++        })
++    return manifest, manifest_path, docs
++
++
++def score_panel_run(run_dir, docs, check_finite=True):
++    """Score one lane's per-document logits.f32 files.
++
++    Returns (nll_by_doc, argmax_by_doc, nll_by_domain, summary).  nll_by_doc[i]
++    has one value per scored transition (ids[:len-1] -> ids[1:]); row i of each
++    document's logits.f32 predicts ids[i + 1].
++    """
++    import os
++    nll_by_doc = []
++    argmax_by_doc = []
++    per_doc = []
++    logits_files = []
++    finite = True
++    for doc in docs:
++        path = os.path.join(run_dir, doc["id"], "logits.f32")
++        if not os.path.exists(path):
++            raise FileNotFoundError(path)
++        ids = doc["ids"]
++        n = ids.size
++        rows = np.memmap(path, np.float32, "r")
++        if rows.size != n * VOCAB:
++            raise ValueError(f"{path}: expected {n * VOCAB} floats, got {rows.size}")
++        rows = rows.reshape(n, VOCAB)
++        nll = np.empty(n - 1, dtype=np.float64)
++        argmax = np.empty(n - 1, dtype=np.int32)
++        for s in range(0, n - 1, CHUNK):
++            e = min(n - 1, s + CHUNK)
++            chunk = rows[s:e]
++            if check_finite and not np.isfinite(chunk).all():
++                finite = False
++            lp = log_softmax(chunk)
++            nll[s:e] = -lp[np.arange(e - s), ids[s + 1:e + 1]]
++            argmax[s:e] = lp.argmax(1)
++        nll_by_doc.append(nll)
++        argmax_by_doc.append(argmax)
++        per_doc.append({
++            "id": doc["id"],
++            "domain": doc["domain"],
++            "positions": int(n - 1),
++            "nll": float(nll.mean()),
++            "ppl": float(np.exp(nll.mean())),
++            "logits_sha256": _sha256_file(path),
++        })
++        logits_files.append(path)
++    all_nll = np.concatenate(nll_by_doc)
++    domains = {}
++    for doc, nll in zip(docs, nll_by_doc):
++        d = domains.setdefault(doc["domain"], {"nll_sum": 0.0, "n": 0, "docs": []})
++        d["nll_sum"] += float(nll.sum())
++        d["n"] += int(nll.size)
++        d["docs"].append(doc["id"])
++    by_domain = {
++        name: {
++            "positions": d["n"],
++            "nll": d["nll_sum"] / d["n"],
++            "ppl": float(np.exp(d["nll_sum"] / d["n"])),
++            "documents": d["docs"],
++        }
++        for name, d in domains.items()
++    }
++    summary = {
++        "positions": int(all_nll.size),
++        "nll": float(all_nll.mean()),
++        "ppl": float(np.exp(all_nll.mean())),
++        "finite": bool(finite and np.isfinite(all_nll).all()),
++        "per_document": per_doc,
++        "per_domain": by_domain,
++        "logits_sha256_by_doc": {
++            d["id"]: p["logits_sha256"] for d, p in zip(docs, per_doc)
++        },
++    }
++    return nll_by_doc, argmax_by_doc, by_domain, summary
++
++
++def compare_panel_runs(ref_dir, run_dir, docs):
++    """Compare one run lane against a reference lane on the frozen panel."""
++    import os
++    ref_nll, ref_argmax, _, ref_sum = score_panel_run(ref_dir, docs, check_finite=False)
++    run_nll, run_argmax, _, run_sum = score_panel_run(run_dir, docs, check_finite=False)
++    diff = np.concatenate([r - a for r, a in zip(run_nll, ref_nll)])
++    blocks = diff[: len(diff) // 100 * 100].reshape(-1, 100).mean(1)
++    se = float(blocks.std(ddof=1) / np.sqrt(len(blocks))) if len(blocks) else None
++    kl_ref_run = []
++    kl_run_ref = []
++    agree = 0
++    same = True
++    total = 0
++    for doc in docs:
++        ids = doc["ids"]
++        n = ids.size
++        rp = os.path.join(ref_dir, doc["id"], "logits.f32")
++        qp = os.path.join(run_dir, doc["id"], "logits.f32")
++        a = np.memmap(rp, np.float32, "r").reshape(n, VOCAB)
++        b = np.memmap(qp, np.float32, "r").reshape(n, VOCAB)
++        same = same and bool(np.array_equal(a, b))
++        for s in range(0, n - 1, CHUNK):
++            e = min(n - 1, s + CHUNK)
++            p, q = log_softmax(a[s:e]), log_softmax(b[s:e])
++            kl_ref_run.append((np.exp(p) * (p - q)).sum(1))
++            kl_run_ref.append((np.exp(q) * (q - p)).sum(1))
++            agree += int((p.argmax(1) == q.argmax(1)).sum())
++            total += e - s
++    kl_a = np.concatenate(kl_ref_run)
++    kl_b = np.concatenate(kl_run_ref)
++    return {
++        "run": os.path.basename(os.path.normpath(run_dir)),
++        "ref": os.path.basename(os.path.normpath(ref_dir)),
++        "positions": int(total),
++        "ref_nll": ref_sum["nll"],
++        "ref_ppl": ref_sum["ppl"],
++        "nll": run_sum["nll"],
++        "ppl": run_sum["ppl"],
++        "dNLL": float(diff.mean()),
++        "block_se_100": se,
++        "kl_ref_run": {
++            "mean": float(kl_a.mean()),
++            "p99": float(np.percentile(kl_a, 99)),
++            "max": float(kl_a.max()),
++        },
++        "kl_run_ref": {
++            "mean": float(kl_b.mean()),
++            "p99": float(np.percentile(kl_b, 99)),
++            "max": float(kl_b.max()),
++        },
++        "top1_agreement": agree / total if total else None,
++        "identical_bits": bool(same),
++        "finite": bool(run_sum["finite"] and ref_sum["finite"]),
++    }
++
++
++def load_width_codes(sidecar_dir):
++    """Parse manifest.tsv width codes (1,15,2,25) -> [layer][expert] dict."""
++    import os
++    path = os.path.join(sidecar_dir, "manifest.tsv")
++    codes = {}
++    header = None
++    with open(path, encoding="utf-8") as f:
++        for line in f:
++            if not line or line.startswith("#"):
++                continue
++            parts = line.rstrip("\n").split("\t")
++            if header is None:
++                header = parts
++                continue
++            row = dict(zip(header, parts))
++            key = (int(row["layer"]), int(row["expert"]))
++            codes[key] = (int(row["w1_k"]), int(row["w2_k"]), int(row["w3_k"]))
++    return codes
++
++
++def k_slices(route_dir, panel_dir, docs, sidecar_dir, ref_dir, run_dirs):
++    """Per-token width-code bins and per-projection histograms from a trace.
++
++    Projection slots are the three projections per routed expert slot
++    (w1,w2,w3 = gate,down,up). A token is low-K when K in {1,1.5} is >=75% of
++    its routed projection slots, high-K when K in {2,2.5} is >=25%, otherwise
++    mixed. Returns the histogram/coverage and per-run per-bin NLL/top-1.
++    """
++    import os
++    codes = load_width_codes(sidecar_dir)
++    hist = {"gate_up": {}, "down": {}, "all": {}}
++    bins = []
++    positions = []
++    total_slots = 0
++    valid_slots = 0
++    full_positions = 0
++    ref_nll, ref_argmax, _, _ = score_panel_run(ref_dir, docs, check_finite=False)
++    run_scores = {}
++    run_bins = {}
++    for run_dir in run_dirs:
++        nll, argmax, _, _ = score_panel_run(run_dir, docs, check_finite=False)
++        name = os.path.basename(os.path.normpath(run_dir))
++        run_scores[name] = (nll, argmax)
++        run_bins[name] = {}
++    for di, doc in enumerate(docs):
++        path = os.path.join(route_dir, doc["id"], "routes.txt")
++        by_pos = {}
++        with open(path, encoding="utf-8") as f:
++            for line in f:
++                parts = line.split()
++                if len(parts) < 8:
++                    continue
++                pos, layer = int(parts[0]), int(parts[1])
++                experts = [int(x) for x in parts[2:8]]
++                by_pos.setdefault(pos, {})[layer] = experts
++        for pos in range(doc["ids"].size - 1):
++            layers = by_pos.get(pos, {})
++            if len(layers) == 40:
++                full_positions += 1
++            low = high = total = 0
++            for layer in range(40):
++                for e in layers.get(layer, []):
++                    total_slots += 1
++                    if e < 0 or (layer, e) not in codes:
++                        continue
++                    valid_slots += 1
++                    w1, w2, w3 = codes[(layer, e)]
++                    for k, bucket in ((w1, "gate_up"), (w3, "gate_up"),
++                                      (w2, "down"), (None, "all")):
++                        if bucket == "all":
++                            for kk in (w1, w2, w3):
++                                hist["all"][str(kk)] = hist["all"].get(str(kk), 0) + 1
++                                total += 1
++                                if kk in (1, 15):
++                                    low += 1
++                                if kk in (2, 25):
++                                    high += 1
++                        else:
++                            hist[bucket][str(k)] = hist[bucket].get(str(k), 0) + 1
++            if total == 0:
++                label = "mixed"
++            elif low / total >= 0.75:
++                label = "low_k"
++            elif high / total >= 0.25:
++                label = "high_k"
++            else:
++                label = "mixed"
++            bins.append(label)
++            positions.append((doc["id"], pos))
++            for name, (nlls, argmaxs) in run_scores.items():
++                run_bins[name].setdefault(label, []).append(
++                    (float(nlls[di][pos]), int(argmaxs[di][pos]),
++                     float(ref_nll[di][pos]), int(ref_argmax[di][pos])))
++    counts = {}
++    for label in bins:
++        counts[label] = counts.get(label, 0) + 1
++    out = {
++        "positions": len(bins),
++        "bin_counts": counts,
++        "width_histogram": hist,
++        "projection_coverage": {
++            "routed_expert_slots": total_slots,
++            "resolved_expert_slots": valid_slots,
++            "fraction": valid_slots / total_slots if total_slots else None,
++            "positions_with_all_40_layers": full_positions,
++        },
++    }
++    for name, (nlls, argmaxs) in run_scores.items():
++        total_nll = np.concatenate(nlls)
++        ref_all = np.concatenate(ref_nll)
++        diff = total_nll - ref_all
++        out.setdefault("runs", {})[name] = {
++            "nll": float(total_nll.mean()),
++            "ppl": float(np.exp(total_nll.mean())),
++            "dNLL_vs_ref": float(diff.mean()),
++            "top1_agreement_vs_ref": float(
++                np.mean(np.concatenate(argmaxs) == np.concatenate(ref_argmax))),
++            "bins": {},
++        }
++        for label, rows in run_bins[name].items():
++            arr = np.array(rows, dtype=np.float64)
++            out["runs"][name]["bins"][label] = {
++                "positions": len(rows),
++                "nll": float(arr[:, 0].mean()),
++                "ppl": float(np.exp(arr[:, 0].mean())),
++                "dNLL_vs_ref": float((arr[:, 0] - arr[:, 2]).mean()),
++                "top1_agreement_vs_ref": float((arr[:, 1] == arr[:, 3]).mean()),
++            }
++    return out
++
++
++def panel_main(argv):
++    import argparse
++    import json
++    ap = argparse.ArgumentParser(
++        description="Teacher-forced quality panel comparison (frozen panel)")
++    ap.add_argument("--panel", required=True)
++    ap.add_argument("--ref", default="")
++    ap.add_argument("--out", default="")
++    ap.add_argument("--routes", default="")
++    ap.add_argument("--sidecar", default="")
++    ap.add_argument("runs", nargs="+")
++    args = ap.parse_args(argv)
++    manifest, manifest_path, docs = load_panel(args.panel)
++    runs = args.runs
++    ref = args.ref
++    if not ref:
++        ref = runs[0]
++        runs = runs[1:]
++    result = {
++        "panel": os.path.basename(os.path.normpath(args.panel)),
++        "panel_manifest_sha256": _sha256_file(manifest_path),
++        "positions": int(sum(d["ids"].size - 1 for d in docs)),
++        "documents": len(docs),
++        "lanes": {},
++        "comparisons": [],
++    }
++    lanes = [ref] + [r for r in runs if os.path.normpath(r) != os.path.normpath(ref)]
++    seen = {}
++    for run in lanes:
++        key = os.path.basename(os.path.normpath(run))
++        if key in seen and os.path.normpath(seen[key]) == os.path.normpath(run):
++            continue
++        _, _, _, summary = score_panel_run(run, docs)
++        result["lanes"][key] = summary
++        seen.setdefault(key, run)
++    for run in runs:
++        result["comparisons"].append(compare_panel_runs(ref, run, docs))
++    if args.routes and args.sidecar:
++        result["k_slices"] = k_slices(args.routes, args.panel, docs, args.sidecar,
++                                      ref, runs)
++    print(f"{'lane':<28}{'ppl':>9}{'NLL':>10}{'finite':>8}")
++    for name, s in result["lanes"].items():
++        print(f"{name:<28}{s['ppl']:9.3f}{s['nll']:10.5f}{str(s['finite']):>8}")
++    for name, s in result["lanes"].items():
++        print(f"\n{name} per-domain:")
++        for domain, d in sorted(s["per_domain"].items()):
++            print(f"  {domain:<10}{d['positions']:6d} NLL {d['nll']:.5f} PPL {d['ppl']:.3f}")
++    for c in result["comparisons"]:
++        se_text = 'nan' if c['block_se_100'] is None else f"{c['block_se_100']:.5f}"
++        print(f"\n{c['run']} vs {c['ref']}: dNLL {c['dNLL']:+.5f} SE {se_text} "
++              f"KL(ref||run) {c['kl_ref_run']['mean']:.3e} "
++              f"KL(run||ref) {c['kl_run_ref']['mean']:.3e} "
++              f"top1 {c['top1_agreement']:.4f} identical={c['identical_bits']} "
++              f"finite={c['finite']}")
++    if "k_slices" in result:
++        ks = result["k_slices"]
++        print("\nK slices:", json.dumps(ks["bin_counts"]))
++        print("width histogram gate_up:", ks["width_histogram"]["gate_up"])
++        print("width histogram down:", ks["width_histogram"]["down"])
++        print("coverage:", ks["projection_coverage"])
++        for name, r in ks["runs"].items():
++            print(f"  {name}:", json.dumps(r))
++    if args.out:
++        with open(args.out, "w", encoding="utf-8") as f:
++            json.dump(result, f, indent=2)
++        print(f"\npanel report: {args.out}")
++    return 0
++
++
+ def main():
++    if len(sys.argv) > 1 and sys.argv[1] == "--panel":
++        return panel_main(sys.argv[1:])
+     ids = np.array([int(x) for x in open(sys.argv[1]).read().split(",")])
+     if sys.argv[2] == "--oracle":
+         return against_oracle(ids, sys.argv[3], sys.argv[4:])

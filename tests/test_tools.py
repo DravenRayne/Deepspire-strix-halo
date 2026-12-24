@@ -783,6 +783,35 @@ def test_preflight_exl3_resolution():
           "preflight blocks a present-empty sidecar option")
 
 
+def test_quality_panel_manifest_frozen():
+    import hashlib
+    path = os.path.join(ROOT, "benchmarks", "quality", "panel", "manifest.json")
+    raw = open(path, "rb").read()
+    check(hashlib.sha256(raw).hexdigest() ==
+          "5a2ee21783c6cbe52c9c8328d57febe3fb89c8916fc033d4620476c8ddc7c6a7",
+          "quality panel manifest frozen (immutable after first lane)")
+    doc = json.loads(raw)
+    check(doc["schema"] == "deepspire-exl3-quality-panel-v1",
+          "quality panel schema")
+    docs = doc["documents"]
+    check(len(docs) == 32, "quality panel has 32 documents")
+    domains = {}
+    positions = 0
+    base = os.path.dirname(path)
+    for entry in docs:
+        domains[entry["domain"]] = domains.get(entry["domain"], 0) + 1
+        ids_path = os.path.join(base, entry["ids_file"])
+        ids = [int(x) for x in open(ids_path).read().split(",")]
+        check(len(ids) == 257, f"{entry['id']} has 257 token ids")
+        check(all(0 <= t < 129280 for t in ids), f"{entry['id']} ids in vocab")
+        check(hashlib.sha256(open(ids_path, "rb").read()).hexdigest() ==
+              entry["ids_sha256"], f"{entry['id']} ids sha256 matches manifest")
+        positions += len(ids) - 1
+    check(domains == {"code": 8, "prose": 8, "reasoning": 8, "wiki": 8},
+          "quality panel domain quotas")
+    check(positions == 8192, "quality panel scored positions")
+
+
 def main():
     tests = [
         test_inspector,
@@ -812,6 +841,7 @@ def main():
         test_exl3_prefill_batch_and_splitwide_scratch,
         test_campaign_log_metrics_and_sanitize,
         test_preflight_exl3_resolution,
+        test_quality_panel_manifest_frozen,
     ]
     for test in tests:
         try:
