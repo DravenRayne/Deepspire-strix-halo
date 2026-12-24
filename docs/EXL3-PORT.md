@@ -1,7 +1,8 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
 Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d; Session 7 M3a; Session 8 M3b)
-Status: S1–S8 complete — host oracle, sidecar builder/verifier, manifest
+Status: S1–S8 complete (S1–S8 review fixes committed, full-sidecar smoke
+passed) — host oracle, sidecar builder/verifier, manifest
 loader, variable-record Gufo store, EXL3 option/load plumbing, device
 helpers/decode kernels, wired `exl3_moe()` path, the S6 multi-row
 verify/multi-row GEMV paths with tuned 1-row decode splits and warm decode
@@ -9,7 +10,8 @@ benchmarks, the S7 grouped WMMA prefill kernels/pipeline with cold/warm
 4K/16K prefill measurements, and the S8 chunk-row/route-height/wide-prefill
 tuning with updated memory budget, runtime headroom and 4K/16K/32K prefill
 matrix. The default GGUF lane is unchanged; end-to-end evaluation and the
-opt-in launcher profile remain S9–S10.
+opt-in launcher profile remain S9–S10; the Session 9 measurement protocol is
+predeclared in §14.
 
 ## 1. Scope and provenance
 
@@ -472,8 +474,8 @@ per-stage once S4/S5 measurements land.
 
 ## 10. Follow-ups
 
-- S9 (M4a): end-to-end evaluation and quality panel (predeclared protocol,
-  teacher-forced NLL/PPL + KL/top-1 vs IQ2_XXS, BF16-toggle A/B).
+- S9 (M4a): end-to-end evaluation and quality panel (protocol predeclared in
+  §14: teacher-forced NLL/PPL + KL/top-1 vs IQ2_XXS, BF16-toggle A/B).
 - S10 (M4b): opt-in launcher profile, final patch/docs/release.
 
 
@@ -730,3 +732,106 @@ until S9 reruns the frozen protocol. The 16384-row arm predates the committed
 - Default GGUF lane with the sidecar unset: server loads the IQ2_XXS lane
   normally (no EXL3 log lines, 90.91 GiB cache, 4K fresh prefill 1,285 tok/s),
   confirming the sidecar changes are opt-in and the GGUF lane is unchanged.
+
+## 14. Review fixes, smoke and predeclared Session 9 protocol (2026-12-23)
+
+### 14.1 Review fixes and smoke
+
+The S1–S8 implementation review findings were fixed in commit `06a0c90`
+(`Fix EXL3 S1-S8 review findings`) with patch
+`zzzzzzzzzzzzzzzzzz-local-deepriver-sessions1-8-review-fixes.patch`; the
+details and changed components are listed in §11 and the validation summary
+below. Full-sidecar smoke on the clean commit:
+
+- sidecar `59d408df...` / 15,360 records validated, GGUF identity
+  `0xb9be1bfb1fc6ae45`; cache seeded 11,143/12,919 experts (73.90 GiB, 19.10 s),
+  load 25.2 s.
+- greedy "The capital of France is" -> "The capital of France is **Paris**."
+  (repeated request identical).
+- fresh unique 4,101-token prefill (`cache_prompt=false`, cached=0): TTFT
+  4.829 s = 849.3 tok/s. Server stopped cleanly after the smoke.
+
+### 14.2 Session 9 predeclared measurement protocol (M4a)
+
+Run S9 only from a clean commit with a clean rebuild; S7/S8 tuning numbers are
+exploratory, not S9 evidence. Freeze and record the following with every result
+before measuring:
+
+- clean `git rev-parse HEAD`/`git describe` (no `-dirty`), `bin/gufo` SHA-256,
+  `patches/SHA256SUMS` and `patches/patched-tree.sha256` hashes,
+  `config/model-manifest.json` SHA-256, `build/BUILD-INFO`;
+- full sidecar `/opt/models/deepriver/mia-1214-exl3-155-expert-sidecar`
+  (`sidecar_id=59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71`,
+  fingerprint `a889b310042153ea540ad4b1a5a6f3376a2f5b33574ee9716aa453b38ad1d368`,
+  GGUF identity `0xb9be1bfb1fc6ae45`) and all `DS41_*` environment values;
+- server config: 1,048,576 context, 1 session, `maximum` profile, DSpark and
+  vision enabled, `DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`,
+  `DS41_EXL3_CHUNK_ROWS=9216` (default), `DS41_EXL3_TILE_HEIGHT` unset,
+  `DS41_EXL3_GROUPED=1`, `DS41_EXL3_ROUND_BF16=0` except the BF16 arm,
+  `DS41_EXL3_MULTI` unset, and `DS41_EXPERT_TOPP`/`MIN_K` matching the launcher
+  config for both lanes.
+
+**Speed protocol** (`benchmarks/campaign.py`, greedy temperature 0, `top_p=1.0`,
+thinking disabled; same binary for EXL3 and IQ2_XXS lanes):
+
+1. **Decode:** fixed code/prose/reasoning prompts, 128 generated tokens,
+   2 warmup discarded + 6 measured runs per workload, DSpark on and off
+   (separate fresh restarts); report median/min/max and cold-first warmup
+   separately, with draft acceptance, route hits, host wait and read MiB/token
+   from the server log/usage.
+2. **Prefill:** unique UUID prompts with `cache_prompt=false`, sizes 4096 /
+   16384 / 32768; cold-first request after `/ready` (one per size), then warm
+   fresh 1 warmup + 3 measured repeats per size (require `cached_tokens=0`);
+   report median/min/max tok/s and TTFT plus wide-prefill map/release bytes.
+3. **Cache/agent/load:** `--phase cache` repeat-4k; `--phase agent
+   --agent-turns 4`; record `load_completed`, `expert seed`, route hit % and
+   read/token from the log (`campaign.py --server-log <log>` captures interval
+   read metrics).
+4. **BF16 toggle arm:** fresh restart with `DS41_EXL3_ROUND_BF16=1`; run the
+   decode protocol and a 16K fresh-prefill spot check for speed/quality
+   reporting (not the primary speed gate).
+5. **Correctness smoke:** greedy "The capital of France is" with repeated-run
+   determinism; rows 17–63 prompts; sampled decoding; vision and LoRA checks;
+   GGUF lane with sidecar unset unchanged.
+
+Speed gates: fresh 16K prefill >= 500 tok/s; decode clears the provisional kill
+line (20 code / 12 prose tok/s, DSpark lane) and is reported against Session 14
+baseline (51.62 / 31.60 / 44.23 tok/s). Raw JSONs are indexed in
+`benchmarks/data/index.csv`.
+
+**Quality protocol** (predeclared before the first quality run):
+
+- **Panel:** 32 held-out documents × 257 model token IDs = **8,192 scored
+  next-token positions**: 4 domains (code, prose, reasoning, wiki) × 8
+  documents × 256 scored transitions/document. Materialize and freeze the
+  token-ID files plus a manifest (source SHA-256s, tokenizer/template hash)
+  before the first lane; no document comes from calibration data, tool prompts
+  or fixed benchmark prompts; the manifest is immutable after the first score.
+  Tokenize each document as plain token IDs with no chat wrapper.
+- **Boundaries/resets:** score every document in an independent decoder state
+  (reset between documents); the first token is prompt-only, the remaining 256
+  transitions are scored, and cross-document transitions are excluded. The
+  harness extends `ds41_load_probe`/`compare_logits.py` for per-document reset,
+  per-document `logits.f32`, and route traces.
+- **Lanes:** IQ2_XXS baseline (sidecar unset), EXL3 default (`ROUND_BF16=0`)
+  and EXL3 BF16 toggle (`ROUND_BF16=1`); same commit/binary/config, fresh
+  restart per lane. No local higher-quality full source/FP8 reference exists:
+  document that absence and report absolute held-out NLL/PPL plus KL/top-1 vs
+  IQ2_XXS; Mia README's different 123-chat INT8 panel is not directly
+  comparable.
+- **Metrics:** weighted mean natural-log token NLL and PPL over all 8,192
+  positions; per-domain and per-document NLL/PPL; against IQ2_XXS report `dNLL`
+  with 100-token block SE, KL(`IQ2_XXS||run`) and KL(`run||IQ2_XXS`)
+  mean/p99/max, and top-1 agreement. The BF16 A/B reports finite/deterministic
+  outputs and NLL/KL/top-1 delta vs EXL3 FP32 (no predeclared winner; document
+  the difference).
+- **Per-K/per-projection slices:** from the quality route trace, tally routed
+  slot width codes across all 40 layers per projection (`w1`/`w3` gate+up,
+  `w2` down); predeclare token bins low-K (K∈{1,1.5} >=75% routed slots),
+  mixed, and high-K (K∈{2,2.5} >=25%), and report each bin's NLL delta/top-1
+  plus the width histogram and projection coverage. Kernel/host parity tests
+  remain the per-projection correctness evidence.
+- **Decision/gates:** record keep/shelve with raw logits/report paths. Quality
+  gate: EXL3 mean NLL/PPL beats IQ2_XXS on the frozen panel within reported
+  block SE, or the deviation is documented with a keep/shelve decision; speed
+  gates above assessed; smoke/correctness checks pass.
