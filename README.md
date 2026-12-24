@@ -1,12 +1,15 @@
-# Deepspire — Strix Halo fork of DeepRiver Flash Server
+# Deepspire — Strix Halo inference server for DeepSeek V4.1 Flash 1214
 
-Deepspire is a fork of [BlackRiver-AI/DeepRiver-Flash-Server](https://github.com/BlackRiver-AI/DeepRiver-Flash-Server)
-that targets **one model backbone on one hardware target for now**:
-**DeepSeek V4.1 Flash 1214** (pinned AtomicChat IQ2_XXS backbone + IQ4_NL Engram
-revision, MRE IQ2_XXS padded DSpark drafter, BF16 vision) on a **128 GB
-unified-memory AMD Strix Halo (`gfx1151`) host**. Routed experts use the
-default IQ2_XXS GGUF lane, with an **opt-in EXL3 quality lane** (`flash-exl3`,
-Mia 1.55 bpw routed-expert sidecar) on the same dense/Engram/DSpark weights.
+Deepspire is a **standalone** Strix Halo inference server project built on
+three upstream works — [Gufo](#credits-and-upstream-projects) (MIT),
+[BlackRiver DeepRiver Flash Server](#credits-and-upstream-projects) (MIT), and
+[Crucible](#credits-and-upstream-projects) (Apache-2.0) — targeting **one model
+backbone on one hardware target for now**: **DeepSeek V4.1 Flash 1214** (pinned
+AtomicChat IQ2_XXS backbone + IQ4_NL Engram revision, MRE IQ2_XXS padded DSpark
+drafter, BF16 vision) on a **128 GB unified-memory AMD Strix Halo (`gfx1151`)
+host**. Routed experts use the default IQ2_XXS GGUF lane, with an **opt-in EXL3
+quality lane** (`flash-exl3`, Mia 1.55 bpw routed-expert sidecar) on the same
+dense/Engram/DSpark weights.
 
 - **What this is:** a single-session, single-user local inference server exposing
   OpenAI- and Anthropic-compatible APIs for the configuration above. It runs the
@@ -26,20 +29,33 @@ Mia 1.55 bpw routed-expert sidecar) on the same dense/Engram/DSpark weights.
   labelled in [Non-default profiles](#8-non-default-profiles) and are not
   covered by the frozen benchmark table in this release.
 
-Current fork state (2026-12-24):
+## Credits and upstream projects
+
+Deepspire is maintained as a standalone project and builds on these upstream
+projects. Their licences, pins and full component inventories are recorded in
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) and the vendored engine
+notices.
+
+| Project | Licence | Contribution | Link |
+| --- | --- | --- | --- |
+| **Gufo** | MIT | Pinned upstream inference engine: decoder, HIP kernels, expert streaming, DSpark, prompt cache, scheduler, tokenizer, HTTP server and DeepSeek V4.1 Flash extension (`vendor/gufo`, v0.43.0, commit `b4ffa663343bc76d565d554a91a4985e8fe005e7`) | <https://github.com/gufo-org/gufo> |
+| **BlackRiver DeepRiver Flash Server** | MIT | Original server launcher/preflight, benchmark and validation tooling, base patch series, documentation structure and project foundation from which Deepspire diverged | <https://github.com/BlackRiver-AI/DeepRiver-Flash-Server> |
+| **Crucible** | Apache-2.0 | EXL3 mul1 format/reference math, sidecar v3 format/builder adaptation and manifest rules, gfx1151 EXL3 device helpers, decode/verify kernels and grouped WMMA prefill pieces (v0.53.0, peeled commit `10260e8024e3aec8eb0b386f51f3f64fc2481694`) | <https://github.com/jaedync/crucible-strix-halo> |
+
+Current state (2026-12-24):
 
 | Item | Value |
 | --- | --- |
 | Release | **v0.7.2** — cleanup update: sanitized git history and publication history scan, rebuilt generation-layout EXL3 sidecar, matched-cache S9b paired benchmark/report (80.00 GiB explicit cache; engine binary unchanged from v0.7.1); prior [v0.7.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.1) · [v0.7.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0) · [v0.6.2](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2) · [v0.6.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
 | Upstream engine | Gufo v0.43.0 (`b4ffa663343bc76d565d554a91a4985e8fe005e7`) |
-| Fork patch series | **25 patches** (`0001`–`0005` base DeepRiver + 20 fork/local patches including EXL3 format/manifest/store/kernels/prefill/tuning/quality and the v0.7.1 review fixes), applied by `scripts/prepare-source.sh` |
+| Patch series | **25 patches** (`0001`–`0005` base DeepRiver + 20 local patches including EXL3 format/manifest/store/kernels/prefill/tuning/quality and the v0.7.1 review fixes), applied by `scripts/prepare-source.sh` |
 | Release binary (v0.7.1 clean build; unchanged in v0.7.2) | `bin/gufo` SHA-256 `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83` |
 | Checkpoint | `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`, revision `253fc5128d161f8824a2f3a52f7335dfdf71685f` (pinned historical revision, not `main`) |
 | Active model configuration | Default: IQ2_XXS backbone + embedded IQ4_NL Engram (103.00 GiB), MRE IQ2_XXS padded DSpark (3.98 GiB resident), BF16 vision (927 MiB lazy upload). Opt-in `flash-exl3`: same GGUF dense/Engram/DSpark/vision with Mia 1.55 bpw EXL3 routed-expert sidecar (98.72 GiB sidecar) |
-| Validation | clean-tree `scripts/prepare-source.sh` (25 patches) + `BUILD_TESTS=1 scripts/build.sh`; ctest clean run 22 passed + 2 asset-gated skipped (`exl3_format`, `text_lora`; both passed with local assets) + real-model LoRA runtime test; history rewritten/sanitized (117 commits/branches/tags) and fork updated; `scripts/check-static.sh`, `scripts/check-publication.sh` and `--history` all PASS; generation-layout EXL3 sidecar rebuilt and fully verified (`sidecar_id=59d408df…`, `bin_sha256=2e0b6f91…`) with `DS41_EXL3_VERIFY_BIN=1` live smoke `Paris`; S9b matched-cache paired rerun (80.00 GiB explicit cache both lanes, server-bound `run_manifest`) recorded in `reports/0030`; S9 quality caveats/provenance limits remain documented |
+| Validation | clean-tree `scripts/prepare-source.sh` (25 patches) + `BUILD_TESTS=1 scripts/build.sh`; ctest clean run 22 passed + 2 asset-gated skipped (`exl3_format`, `text_lora`; both passed with local assets) + real-model LoRA runtime test; history rewritten/sanitized (117 commits/branches/tags) and repository updated; `scripts/check-static.sh`, `scripts/check-publication.sh` and `--history` all PASS; generation-layout EXL3 sidecar rebuilt and fully verified (`sidecar_id=59d408df…`, `bin_sha256=2e0b6f91…`) with `DS41_EXL3_VERIFY_BIN=1` live smoke `Paris`; S9b matched-cache paired rerun (80.00 GiB explicit cache both lanes, server-bound `run_manifest`) recorded in `reports/0030`; S9 quality caveats/provenance limits remain documented |
 | Frozen benchmarks | 2026-12-22 greedy protocol below; the eight Session 14 frozen raw records are tracked in `benchmarks/data/` and indexed in `benchmarks/data/index.csv` |
 
-Fork-specific patch history is in [`STRIX-HALO.md`](STRIX-HALO.md); general
+Project-specific patch history is in [`STRIX-HALO.md`](STRIX-HALO.md); general
 benchmark protocol is in [`docs/BENCHMARKING.md`](docs/BENCHMARKING.md).
 
 ---
@@ -75,7 +91,7 @@ and 2 GiB GTT reserve; see `docs/MEMORY-BUDGET.md` and `docs/KNOWN_ISSUES.md`.
   SDK with `hipcc`, CMake, Ninja, `rsync`, `patch`, `pkg-config`, Rust/cargo and
   Python 3. `scripts/bootstrap-deps.sh` can stage missing ICU/libwebp headers
   without sudo. See [`docs/INSTALLATION.md`](docs/INSTALLATION.md) for the
-  upstream build-dependency list; the fork uses the same build flow.
+  upstream build-dependency list; Deepspire uses the same build flow.
 - No model weights are in this repository. The pinned files, sizes and hashes
   are recorded in `config/model-manifest.json`.
 
@@ -192,7 +208,7 @@ Server address `127.0.0.1:13305`, model id `ds-v4.1-flash-1214`, context
 
 ## 4. Architecture summary
 
-1. **Engine:** pinned upstream Gufo v0.43.0 plus the 25-patch fork series in
+1. **Engine:** pinned upstream Gufo v0.43.0 plus the 25-patch project series in
    `patches/`; the inference kernels, architecture and drafter are upstream
    work, with local patches for streaming/cache/wide-prefill/prefill/speculation
    policy, tooling and the opt-in EXL3 routed-expert lane (Crucible v0.53.0
@@ -413,12 +429,12 @@ profile and the one covered by the headline frozen benchmarks. `flash-exl3` is
 the validated **opt-in** EXL3 routed-expert lane on the same backbone and host;
 other profiles exist in the launcher/profile table from upstream:
 
-| Profile(s) | Status in this fork release |
+| Profile(s) | Status in this release |
 | --- | --- |
 | `flash`, `flash-uncensored` | `flash` is the supported default; uncensored uses the optional AtomicChat rank-1 LoRA adapter (request-scoped LoRA runtime test passes; not benchmarked as a headline profile) |
 | `flash-exl3` | **Opt-in** EXL3 routed-expert lane: same GGUF dense/shared/router/head/embedded IQ4_NL Engram/DSpark/vision, routed experts from the Mia 1.55 bpw EXL3 sidecar. Requires `EXL3_EXPERT_SIDECAR` or `--exl3-expert-sidecar`; default `flash` lane is unchanged when unset. See §8.1 and [`docs/EXL3-PORT.md`](docs/EXL3-PORT.md) §16 |
 | `high`, `high-uncensored` | External MXFP8 Engram table required; lab/upstream-validated only, **not** part of the frozen benchmark or target validation here |
-| `native`, `native-256k`, `native-1m` (+ uncensored) | Upstream Native lossless MXFP4/MXFP8 profile requiring a separate native checkpoint; **not validated or released** in this fork's 128 GB IQ2_XXS target |
+| `native`, `native-256k`, `native-1m` (+ uncensored) | Upstream Native lossless MXFP4/MXFP8 profile requiring a separate native checkpoint; **not validated or released** in this project's 128 GB IQ2_XXS target |
 | `turbo` | Upstream **experimental** quantized candidate requiring its own checkpoint; **not supported** in this release |
 
 ### 8.1 EXL3 opt-in lane (`flash-exl3`)
@@ -469,7 +485,7 @@ and [`reports/0030-exl3-matched-cache-speed.md`](reports/0030-exl3-matched-cache
 
 ---
 
-## 9. Patches in this fork
+## 9. Patches in this project
 
 `scripts/prepare-source.sh` copies `vendor/gufo` (pinned v0.43.0) to
 `build/src` and applies every `patches/*.patch` in order (25 total):
@@ -600,7 +616,7 @@ only through the launcher/profile or sidecar flag/env described in §8.1; see
 
 - History rewrite: `git filter-repo` rewrote all 117 commits and all
   branches/tags with generic host/private-root replacements (same HEAD tree);
-  the fork was force-pushed and tracking refs refreshed; the publication
+  the repository was force-pushed and tracking refs refreshed; the publication
   history scan now excludes the gate script itself (commit `e91c5be`).
   `scripts/check-publication.sh` and `--history` pass; old GitHub SHAs remain
   fetchable by exact SHA until a repo-level purge (DR-20).
@@ -632,7 +648,7 @@ only through the launcher/profile or sidecar flag/env described in §8.1; see
 
 ```
 config/             server configs, model profiles and pinned model manifest
-patches/            base DeepRiver + local fork patch series (25 patches)
+patches/            base DeepRiver + local project patch series (25 patches)
 scripts/            prepare-source, build, validation and helper scripts
 tools/              preflight, memory budget, compatibility and analysis tools
 bench/              HTTP benchmark harness
@@ -641,15 +657,15 @@ docs/               operator/architecture/validation/benchmarking documentation
 vendor/gufo/        pinned Gufo v0.43.0 submodule
 build/              generated source tree and build output (ignored)
 bin/gufo            installed engine binary (ignored)
-STRIX-HALO.md       fork-specific patch notes and optimization record
+STRIX-HALO.md       project-specific patch notes and optimization record
 ```
 
 ## 12. Licensing and weights
 
-This fork follows BlackRiver DeepRiver Flash Server (MIT) and upstream Gufo
+Deepspire builds on BlackRiver DeepRiver Flash Server (MIT) and upstream Gufo
 (MIT). Engine kernels, model architecture, DSpark drafter, vision tower and
 model weights are upstream/third-party work under their own licences; the local
-patch series and operational tooling are maintained in this fork. The EXL3
+patch series and operational tooling are maintained in this standalone project. The EXL3
 routed-expert format oracle and kernels are adapted from Crucible v0.53.0
 (Apache-2.0; see `THIRD_PARTY_NOTICES.md` and `docs/EXL3-PORT.md`). Model
 weights and the optional EXL3 sidecar are not distributed here — obtain them

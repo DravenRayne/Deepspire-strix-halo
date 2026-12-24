@@ -1,13 +1,17 @@
 # Project status
 
-Always-current summary for the Deepspire Strix Halo fork. Measurements are from
+Always-current summary for Deepspire, a standalone Strix Halo project built on
+Gufo (MIT), BlackRiver DeepRiver Flash Server (MIT) and Crucible (Apache-2.0).
+Measurements are from
 the single supported 128 GB `gfx1151` target unless stated; unmeasured items
 say so. Nothing here is a promise.
 
-## Current fork state (2026-12-24)
+## Current state (2026-12-24)
 
-- **Repository:** <https://github.com/DravenRayne/Deepspire-strix-halo> (fork of
-  <https://github.com/BlackRiver-AI/DeepRiver-Flash-Server>).
+- **Repository:** <https://github.com/DravenRayne/Deepspire-strix-halo>
+  (standalone project; upstream credits: <https://github.com/gufo-org/gufo>,
+  <https://github.com/BlackRiver-AI/DeepRiver-Flash-Server>,
+  <https://github.com/jaedync/crucible-strix-halo>).
 - **Release:** **v0.7.2** — cleanup update: sanitized git history and
   publication history scan, rebuilt generation-layout EXL3 sidecar,
   matched-cache S9b paired benchmark/report (80.00 GiB explicit cache both
@@ -28,7 +32,7 @@ say so. Nothing here is a promise.
 - **Engine:** upstream Gufo v0.43.0
   (`b4ffa663343bc76d565d554a91a4985e8fe005e7`), `bin/gufo` reports
   `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
-- **Fork patch series:** **25 patches** applied by `scripts/prepare-source.sh`
+- **Patch series:** **25 patches** applied by `scripts/prepare-source.sh`
   — `0001`–`0005` base DeepRiver patches plus 20 local patches (perf/telemetry,
   optional lossy pruning controls, Q3_K kernels, selected upstream v0.44 fixes,
   Strix Halo device pages, persisted routing hotness, bounded wide prefill,
