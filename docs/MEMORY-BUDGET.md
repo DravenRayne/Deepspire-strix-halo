@@ -97,7 +97,9 @@ Constants not derived from a model file:
 With `--exl3-expert-sidecar PATH` (or `DS41_EXL3_SIDECAR`, or
 `EXTRA_ARGS="--exl3-expert-sidecar PATH"`), `tools/memory_budget.py` parses
 and validates the sidecar manifest/bin (fail-closed; missing, malformed, or
-mismatched sidecars are rejected). Reporting uses the sidecar's record bytes
+mismatched sidecars are rejected). The launcher also accepts the opt-in
+`EXL3_EXPERT_SIDECAR` config/environment variable and the `flash-exl3`
+profile (which requires the sidecar; see `docs/EXL3-PORT.md` §16). Reporting uses the sidecar's record bytes
 (and `records / (layers * experts_per_layer)`) for `routed_experts_gib`,
 `share_of_experts_pct`, `per_expert_bytes`, and `experts_equivalent`, instead
 of the unused GGUF routed tensors.

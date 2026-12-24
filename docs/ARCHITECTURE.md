@@ -17,7 +17,11 @@ Engram/shard discovery, the F32-router switch and the store readiness API;
 I/O stats, activation-imatrix capture, MXFP8 dispatch and the 16-worker
 burst-read store; `0004` adds the BF16 drafter projection and Markov path,
 adaptive DSpark depth/margin/residency, external Engram SHA-256 cache
-identity, lazy vision upload and BlackRiver's wide-prefill policy. Everything
+identity, lazy vision upload and BlackRiver's wide-prefill policy. The fork
+adds the local Strix Halo optimization patches plus the opt-in EXL3
+routed-expert lane (format/manifest/store, decode/verify kernels, grouped WMMA
+prefill, quality harness; ported from Crucible v0.53.0 under Apache-2.0, see
+[`EXL3-PORT.md`](EXL3-PORT.md) and `THIRD_PARTY_NOTICES.md`). Everything
 outside `build/src/` (`start.sh`, `stop.sh`, `tools/`, `bench/`, `benchmarks/`)
 is also DeepRiver's. Upstream v0.43.0 supplies request-scoped LoRA, the
 16K-row partial-mapped wide prefill, tokenizer v2/template releases, burst
@@ -121,7 +125,9 @@ differs (`ChatStream::emit_text_delta`, `gufo_chat_stream_tool_delta`,
 | `src/models/deepseek41flash/runner.cpp` | 1214 runner: tokenization, vision prompt assembly, prefill policy, wide-prefill ownership, expert-cache claim | `DeepSeekTextRunner::Prefill`, `PrepareImagePrompt`, `WidePrefill::Acquire`, `WidePrefill::End`, `ResourceClaim` |
 | `runtime/v41_decode.cpp` | 40-layer decoder graph: attention, MoE, hyper-connections, Engram lookup, KV store, wide rows | `eval_rows`, `make_activations`, `ds41_decoder_map_wide`, `ds41_decoder_release_wide`, `EngramPool::Submit` |
 | `runtime/v41_dspark.cpp` | three-stage drafter, 128-row KV ring per stage, injection, draft batches, Markov rerank | `ds41_dspark_draft`, `ds41_dspark_draft_batch`, `ds41_dspark_inject_batch`, `moe`, `attention` |
-| `runtime/expert_store.cpp` | routed-expert store wiring for this checkpoint: layout, ranking, headroom | `ds41_expert_store_fit_available`, `ds41_expert_store_prefetch` |
+| `runtime/expert_store.cpp` | routed-expert store wiring for this checkpoint: layout, ranking, headroom; EXL3 manifest/store creation and descriptor table | `ds41_expert_store_fit_available`, `ds41_expert_store_prefetch`, `ds41_expert_store_prepare_exl3` |
+| `runtime/exl3_format.h`, `runtime/exl3_manifest.{h,cpp}` | EXL3 mul1 format oracle/descriptors and pure-host sidecar manifest validation | `LoadExl3Manifest`, `Dsv41Exl3RecordDesc` |
+| `kernels/rocm/exl3_common.h`, `ds41_exl3_moe.hip.cpp`, `ds41_exl3_routed.hip.cpp` | Adapted Crucible EXL3 device helpers, single/multi-row decode/verify and grouped WMMA prefill kernels (opt-in lane) | `ds41_v41_exl3_moe_*`, `ds41_v41_exl3_moe_grouped_project` |
 | `runtime/shard_layout.cpp` | **DeepRiver**: content-based Engram shard discovery | `deepriver::DiscoverLayout`, `ScanShard` |
 | `runtime/model_data.cpp` | GGUF open, metadata validation, weight binding, Engram table open, DSpark load | `ds41_engine_open`, `engram_open`, `weights_bind`, `config_validate_model` |
 | `runtime/v41_session.cpp` | per-session position, snapshots, restoration | session snapshot API |
@@ -265,12 +271,17 @@ Kernel paths in v0.5:
   narrow batch default; patch 0004 carries the native F32 router path.
 
 `config/model-profiles.json` exposes the mixed profiles (`flash`,
-`flash-uncensored`, `high`, `high-uncensored`) and the fixed-context native
-profiles (`native-256k`, `native-1m`, and their `-uncensored` variants); the
-legacy CLI profiles `native`/`native-uncensored` keep arbitrary context and
-the experimental `turbo` profile is shown in Workspace 6.13.135 under an explicit Experimental group and warning.
-`start.sh` resolves profile backbone, Engram table, adapter, fixed context and
-compact IQ2_XS DSpark declaratively and never modifies the checkpoint.
+`flash-uncensored`, `flash-exl3`, `high`, `high-uncensored`, the last two of
+which use the external MXFP8 Engram), the fixed-context native
+profiles (`native-256k`, `native-1m`, and their `-uncensored` variants), the
+legacy CLI profiles `native`/`native-uncensored` with arbitrary context, and
+the experimental `turbo` profile shown in Workspace 6.13.135 under an explicit
+Experimental group and warning. `flash-exl3` is the opt-in EXL3
+routed-expert lane: it requires `EXL3_EXPERT_SIDECAR` (or
+`--exl3-expert-sidecar`) and keeps the same GGUF dense/shared/router/head/
+Engram/DSpark weights. `start.sh` resolves profile backbone, Engram table,
+adapter, fixed context, DSpark and EXL3 sidecar declaratively and never
+modifies the checkpoint.
 
 Turbo quantization is a separate offline pipeline in `tools/turbo/`:
 `brquant` decodes native MXFP4 experts through ggml reference decoders and

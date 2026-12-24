@@ -1,18 +1,19 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d; Session 7 M3a; Session 8 M3b; Session 9 M4a)
-Status: S1–S9 complete (S1–S8 review fixes committed; S9 frozen evaluation
-and quality panel passed with **KEEP** for an opt-in S10 launcher profile) —
+Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d; Session 7 M3a; Session 8 M3b; Session 9 M4a; Session 10 M4b)
+Status: S1–S10 complete (S1–S8 review fixes committed; S9 frozen evaluation
+and quality panel passed with **KEEP**; S10 opt-in launcher profile,
+documentation, 24-patch series finalization and v0.7.0 release) —
 host oracle, sidecar builder/verifier, manifest
 loader, variable-record Gufo store, EXL3 option/load plumbing, device
 helpers/decode kernels, wired `exl3_moe()` path, the S6 multi-row
 verify/multi-row GEMV paths with tuned 1-row decode splits and warm decode
 benchmarks, the S7 grouped WMMA prefill kernels/pipeline with cold/warm
 4K/16K prefill measurements, the S8 chunk-row/route-height/wide-prefill
-tuning, and the S9 clean-commit end-to-end speed protocol and frozen
-held-out teacher-forced quality panel against IQ2_XXS (§15). The default GGUF
-lane is unchanged; only S10 (opt-in launcher profile/docs/patch finalize)
-remains.
+tuning, the S9 clean-commit end-to-end speed protocol and frozen
+held-out teacher-forced quality panel against IQ2_XXS (§15), and the S10
+opt-in launcher profile/config/flag and release finalization (§16). The
+default GGUF lane is unchanged; the EXL3 lane is opt-in.
 
 ## 1. Scope and provenance
 
@@ -477,7 +478,8 @@ per-stage once S4/S5 measurements land.
 
 - S9 (M4a, done): end-to-end evaluation and quality panel (protocol
   predeclared in §14; results and keep decision in §15).
-- S10 (M4b): opt-in launcher profile, final patch/docs/release.
+- S10 (M4b, done): opt-in launcher profile/config/flag, docs, patch series
+  finalization and v0.7.0 release (§16).
 
 
 ## 11. Post-S5 review fixes
@@ -906,3 +908,121 @@ Quality (frozen panel; all three lanes finite, fresh probe process per lane,
 default GGUF lane. Caveats: quality win is narrow (~1 block SE), wiki-domain
 and low-K-bin NLL regressions exist, and prefill remains ~14-16% slower than
 IQ2_XXS.
+
+## 16. Opt-in launcher profile, finalization and release (S10 / M4b)
+
+### 16.1 Launcher selection and precedence
+
+- `config/model-profiles.json` adds the opt-in `flash-exl3` profile
+  (`DeepRiver-V4.1-Flash-EXL3`, alias `blackriver-deepriver-flash-1214`,
+  `exl3: "sidecar"`, mixed GGUF backbone, embedded IQ4_NL Engram, no adapter,
+  configured DSpark and vision, opt-in group). The profile requires a readable
+  sidecar (`manifest.tsv`) and fails closed without one; it does not change
+  the default `flash` lane.
+- `start.sh --exl3-expert-sidecar PATH` opts into the EXL3 routed-expert lane
+  directly, with `EXL3_EXPERT_SIDECAR` (local overlay or caller environment)
+  as the site/configuration variable and the engine's `DS41_EXL3_SIDECAR`
+  kept as the final compatibility fallback. Precedence is:
+  `start.sh --exl3-expert-sidecar` > `EXTRA_ARGS` >
+  `EXL3_EXPERT_SIDECAR` > `DS41_EXL3_SIDECAR`. Giving the option both on the
+  command line and in `EXTRA_ARGS` is rejected; an explicitly empty option is
+  rejected. Named non-EXL3 profiles (`flash`, `high`, `native*`, `turbo`) keep
+  their GGUF lane even when `EXL3_EXPERT_SIDECAR` is set globally; an explicit
+  flag or `EXTRA_ARGS` still overrides. Native/Turbo backbones reject the
+  sidecar.
+- The launcher resolves the sidecar once, validates the directory/manifest,
+  forwards one `--exl3-expert-sidecar` to preflight/memory budget and the
+  server command line, and never duplicates the option. `--list-profiles`
+  shows an `exl3` column and checks `flash-exl3` sidecar availability;
+  `--print-config` reports the effective routed-expert lane. `preflight.py`,
+  `memory_budget.py` and `campaign.py` accept `EXL3_EXPERT_SIDECAR` with the
+  `DS41_EXL3_SIDECAR` fallback; preflight validates the sidecar directory and
+  manifest before planning and records the sidecar in campaign provenance.
+- No engine kernel or patch change is needed for S10: the 24-patch series is
+  finalized as-is (the S9 quality patch is the last patch), with
+  `patches/SHA256SUMS` and `patches/patched-tree.sha256` verified by
+  `scripts/check-publication.sh`.
+
+### 16.2 Sidecar build and launch (generic paths)
+
+```bash
+# Build once from the Mia EXL3 source pack (40 layers x 384 experts):
+python3 tools/build_dsv41_expert_sidecar.py \
+  --root <mia-1214-exl3-pack> --out <exl3-sidecar-dir> --layers 40
+# Optional one-time full integrity pass (manifest + per-record SHA-256 +
+# source fingerprint/.bias scan):
+python3 tools/verify_exl3_sidecar.py --sidecar <exl3-sidecar-dir> \
+  --root <mia-1214-exl3-pack>
+
+# Opt in through the profile (EXL3_EXPERT_SIDECAR from the local overlay,
+# environment, or a config file), or pass the flag directly:
+EXL3_EXPERT_SIDECAR=<exl3-sidecar-dir> ./start.sh --profile flash-exl3 --dry-run
+./start.sh --profile flash-exl3 --exl3-expert-sidecar <exl3-sidecar-dir> --yes --wait
+```
+
+The sidecar directory contains `manifest.tsv`, `manifest.json` and
+`experts.bin`; runtime load validates the pinned Mia checkpoint fingerprint,
+geometry, columns, section/record bounds and alignment, optional
+`DS41_EXL3_SIDECAR_ID`, and the GGUF dense-shared-router-head identity
+(`0xb9be1bfb1fc6ae45`). Tails files, routing traces and TP2 are rejected with
+EXL3; dense/shared/router/head/Engram/DSpark stay on the existing GGUF files.
+
+### 16.3 Memory impact and known limitations
+
+- `tools/memory_budget.py` (and therefore preflight/`start.sh`) validates the
+  sidecar manifest/bin and counts its 98.72 GiB record set (15,360 records,
+  10 size classes, 4 KiB aligned) instead of the GGUF 123.00 GiB routed
+  experts, plus the EXL3 chunk scratch (2.585 GiB split-wide at the default
+  9216-row chunk; 0.574 GiB at 2048), the 1 GiB serving headroom/3 GiB
+  non-serving reserve and the 512 MiB wide-prefill margin. On the measured
+  host the default split-wide configuration resolves to an ~86–88 GiB expert
+  cache and meets the prefill gate. See `docs/MEMORY-BUDGET.md` §2.2.
+- Limitations for the opt-in lane: no EXL3 dense/attention/shared-expert/
+  head/MTP yet (GGUF dense and GGUF DSpark stay in use); no `.bias` support
+  (secondary packs fail closed until added); no TP2, tails, routing trace or
+  sub-expert overlap; quality win is narrow (~1 block SE), with wiki-domain
+  and low-K-heavy-token NLL regressions on the S9 panel; EXL3 prefill is
+  ~14-16% slower than IQ2_XXS (cold 16K 1,295 tok/s still clears the 500
+  tok/s gate by ~2.6x). The default lane with the sidecar unset is untouched.
+
+### 16.4 Finalization, release and validation (S10)
+
+- The patch series is finalized at 24 patches with no engine changes in S10:
+  `patches/SHA256SUMS` (24 patch files) and `patches/patched-tree.sha256`
+  verify against a clean `scripts/prepare-source.sh` application to pinned
+  Gufo v0.43.0 (`b4ffa663…`); `scripts/check-publication.sh --history` passes.
+- One tooling fix was added during finalization:
+  `tools/verify_exl3_sidecar.py` now treats a ctime/nlink-only change on a
+  bound generation (a concurrent rebuild moving/unlinking legacy top-level
+  hardlinks around the `CURRENT` switch) or a moved `CURRENT` as retryable,
+  while active-generation size/mtime/content mutation still raises
+  `VerifyError`; `tests/test_exl3_sidecar.py` passes repeatedly (8/8 runs).
+- Clean release build (Session 10): fresh `build/src`/`build/out`,
+  `BUILD_TESTS=1 JOBS=8 scripts/build.sh` pass, `bin/gufo` SHA-256
+  `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885`,
+  `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
+  CTest: 22 passed in the clean run; `deepseek41flash.exl3_format`
+  (real Mia layer-0 host hashes `w1 5ebd53835ef2b67f`,
+  `w2 f9637041398eeb1d`, `w3 13497446f115f0d3`) and
+  `deepseek41flash.text_lora` (`DeepSeek V4.1 Flash text LoRA: ok`) pass when
+  local asset env is set. `check-static.sh`, `check-publication.sh --history`,
+  all Python/loader tests pass.
+- Launcher validation: `--list-profiles` shows `flash-exl3` with an `exl3`
+  column and availability; default `--dry-run --context 32768` remains
+  `routed experts GGUF (streamed IQ2_XXS)` (92.39 GiB cache);
+  `flash-exl3` dry-run resolves the EXL3 budget (88.27 GiB cache = 89.4% of
+  98.72 GiB). Live `./start.sh --yes --wait --profile flash-exl3 --context
+  32768 --exl3-expert-sidecar <full sidecar>` (with `DS41_EXPERT_HOTNESS=0`,
+  `DS41_EXL3_SIDECAR_ID=59d408df…`) reached ready as
+  `DeepRiver-V4.1-Flash-EXL3`: log confirmed 40×384 experts / 98.72 GiB /
+  sidecar ID and GGUF identity `b9be1bfb1fc6ae45`, seeded 11,501/13,340
+  experts (75.92 GiB) in 18.54 s, `load_completed` 24.93 s; two greedy
+  cache-disabled requests returned identical `Paris`
+  (`sha256 5dd272b4…`); `./stop.sh` exited 0.
+- Release: tag/release **v0.7.0** with notes at
+  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0>;
+  session record
+  `docs/2026-12-23-deepriver-session-s10-exl3-release.md`; README,
+  PROJECT_STATUS, CHANGELOG, STRIX-HALO, OPERATIONS, MEMORY-BUDGET,
+  ARCHITECTURE, KNOWN_ISSUES (DR-18), BUILD and VALIDATION §22 updated.
+  The default GGUF lane is unchanged.

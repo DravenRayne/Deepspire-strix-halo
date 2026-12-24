@@ -1,10 +1,12 @@
 # Deepspire — Strix Halo fork of DeepRiver Flash Server
 
 Deepspire is a fork of [BlackRiver-AI/DeepRiver-Flash-Server](https://github.com/BlackRiver-AI/DeepRiver-Flash-Server)
-that targets **one model profile on one hardware target for now**:
+that targets **one model backbone on one hardware target for now**:
 **DeepSeek V4.1 Flash 1214** (pinned AtomicChat IQ2_XXS backbone + IQ4_NL Engram
 revision, MRE IQ2_XXS padded DSpark drafter, BF16 vision) on a **128 GB
-unified-memory AMD Strix Halo (`gfx1151`) host**.
+unified-memory AMD Strix Halo (`gfx1151`) host**. Routed experts use the
+default IQ2_XXS GGUF lane, with an **opt-in EXL3 quality lane** (`flash-exl3`,
+Mia 1.55 bpw routed-expert sidecar) on the same dense/Engram/DSpark weights.
 
 - **What this is:** a single-session, single-user local inference server exposing
   OpenAI- and Anthropic-compatible APIs for the configuration above. It runs the
@@ -19,21 +21,22 @@ unified-memory AMD Strix Halo (`gfx1151`) host**.
   a general conversion or quantization tool. Model weights are not redistributed
   in this repository; see [Requirements and model acquisition](#2-requirements-and-model-acquisition).
 - **Supported target profile:** `flash` with the embedded IQ4_NL Engram on the
-  128 GB Strix Halo host described below. Non-default profiles are labelled in
-  [Non-default profiles](#non-default-profiles) and are not covered by the
-  frozen benchmark table in this release.
+  128 GB Strix Halo host described below; the validated **opt-in** EXL3 lane is
+  `flash-exl3` on the same host/backbone. Other non-default profiles are
+  labelled in [Non-default profiles](#8-non-default-profiles) and are not
+  covered by the frozen benchmark table in this release.
 
-Current fork state (2026-12-22):
+Current fork state (2026-12-23):
 
 | Item | Value |
 | --- | --- |
-| Release | **v0.6.2** — bugfix update (engine review fixes in a 15th patch + tooling/benchmark fixes); [release notes](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2) · prior [v0.6.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · first release [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
+| Release | **v0.7.0** — opt-in EXL3 routed-expert lane (Mia 1.55 bpw sidecar; decode/verify/grouped prefill kernels, frozen S9 panel and launcher profile), 24-patch series; prior [v0.6.2](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2) · [v0.6.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
 | Upstream engine | Gufo v0.43.0 (`b4ffa663343bc76d565d554a91a4985e8fe005e7`) |
-| Fork patch series | **15 patches** (`0001`–`0005` base DeepRiver + 10 fork/local patches), applied by `scripts/prepare-source.sh` |
-| Release binary (Session 15 clean build) | `bin/gufo` SHA-256 `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730` |
+| Fork patch series | **24 patches** (`0001`–`0005` base DeepRiver + 19 fork/local patches including EXL3 format/manifest/store/kernels/prefill/tuning/quality), applied by `scripts/prepare-source.sh` |
+| Release binary (Session 10 clean build) | `bin/gufo` SHA-256 `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885` |
 | Checkpoint | `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`, revision `253fc5128d161f8824a2f3a52f7335dfdf71685f` (pinned historical revision, not `main`) |
-| Active model configuration | IQ2_XXS backbone + embedded IQ4_NL Engram (103.00 GiB), MRE IQ2_XXS padded DSpark (3.98 GiB resident), BF16 vision (927 MiB lazy upload) |
-| Validation | clean-tree `scripts/prepare-source.sh` + `BUILD_TESTS=1 scripts/build.sh`; 10 engine tests + real-model LoRA runtime test; `scripts/check-static.sh`; `scripts/check-publication.sh`; release smoke matrix (fresh-install, sidecar restart, health/greedy/cache/sampled, live LoRA profile, launcher path) — all pass |
+| Active model configuration | Default: IQ2_XXS backbone + embedded IQ4_NL Engram (103.00 GiB), MRE IQ2_XXS padded DSpark (3.98 GiB resident), BF16 vision (927 MiB lazy upload). Opt-in `flash-exl3`: same GGUF dense/Engram/DSpark/vision with Mia 1.55 bpw EXL3 routed-expert sidecar (98.72 GiB sidecar) |
+| Validation | clean-tree `scripts/prepare-source.sh` (24 patches) + `BUILD_TESTS=1 scripts/build.sh`; 24 ctest targets (22 clean + 2 asset-gated reruns with local assets passed) + real-model LoRA runtime test; `scripts/check-static.sh`; `scripts/check-publication.sh --history`; default-lane frozen suite + opt-in S9 EXL3 speed/quality protocol + S10 launcher dry-run/smoke — all pass |
 | Frozen benchmarks | 2026-12-22 greedy protocol below; the eight Session 14 frozen raw records are tracked in `benchmarks/data/` and indexed in `benchmarks/data/index.csv` |
 
 Fork-specific patch history is in [`STRIX-HALO.md`](STRIX-HALO.md); general
@@ -66,7 +69,8 @@ and 2 GiB GTT reserve; see `docs/MEMORY-BUDGET.md` and `docs/KNOWN_ISSUES.md`.
 
 - x86-64 AMD unified-memory APU/GPU with `gfx1151` and at least 128 GB unified
   memory; an NVMe drive with room for the ~232 GiB checkpoint, optional external
-  Engram table, drafter, vision projector and build/cache state.
+  Engram table, drafter, vision projector, optional 98.72 GiB EXL3 sidecar and
+  build/cache state.
 - Linux with the `amdgpu` GTT accounting files (measured kernel above), ROCm/HIP
   SDK with `hipcc`, CMake, Ninja, `rsync`, `patch`, `pkg-config`, Rust/cargo and
   Python 3. `scripts/bootstrap-deps.sh` can stage missing ICU/libwebp headers
@@ -84,6 +88,7 @@ and 2 GiB GTT reserve; see `docs/MEMORY-BUDGET.md` and `docs/KNOWN_ISSUES.md`.
 | DSpark drafter | `DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf` | 8,506,279,680 B (3.98 GiB resident) |
 | Vision projector | `mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` | 972,208,064 B (927 MiB, lazy upload) |
 | LoRA adapter (optional) | AtomicChat rank-1 uncensored adapter | ~459.7 MB |
+| Optional EXL3 routed-expert sidecar (`flash-exl3`) | built from `Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` @ `79cfc0c795b7a4035e0ea4f74bc79d8fd47cb7a0` routed shards with `tools/build_dsv41_expert_sidecar.py` | 106,005,135,360 B (98.72 GiB; 15,360 records) |
 
 Example download of the pinned checkpoint:
 
@@ -117,13 +122,23 @@ export ROCM_PATH="$ROCM_PREFIX"
 export PATH="$ROCM_PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$ROCM_PREFIX/lib:$ROCM_PREFIX/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-scripts/prepare-source.sh                    # vendor/gufo + 15 patches -> build/src
+scripts/prepare-source.sh                    # vendor/gufo + 24 patches -> build/src
 BUILD_TESTS=1 JOBS=8 scripts/build.sh        # builds bin/gufo and CPU tests
 scripts/check-static.sh
 scripts/check-publication.sh
 
 ./start.sh --dry-run                         # resolves memory/cache plan, loads nothing
 ./start.sh --yes --wait                      # start and wait for GET /ready
+```
+
+Opt-in EXL3 lane (default `flash` lane remains unchanged when unset):
+
+```bash
+# sidecar built from the Mia EXL3 pack; see docs/EXL3-PORT.md §16 for details
+EXL3_EXPERT_SIDECAR=/path/to/mia-exl3-expert-sidecar \
+  ./start.sh --profile flash-exl3 --yes --wait
+# or without the profile (sidecar path from a config/local overlay or flag):
+./start.sh --exl3-expert-sidecar /path/to/mia-exl3-expert-sidecar --dry-run
 ```
 
 Health and one greedy request (server on loopback port `13305` in the lab
@@ -177,10 +192,11 @@ Server address `127.0.0.1:13305`, model id `ds-v4.1-flash-1214`, context
 
 ## 4. Architecture summary
 
-1. **Engine:** pinned upstream Gufo v0.43.0 plus the 15-patch fork series in
+1. **Engine:** pinned upstream Gufo v0.43.0 plus the 24-patch fork series in
    `patches/`; the inference kernels, architecture and drafter are upstream
    work, with local patches for streaming/cache/wide-prefill/prefill/speculation
-   policy and tooling.
+   policy, tooling and the opt-in EXL3 routed-expert lane (Crucible v0.53.0
+   Apache-2.0 adapter; see [`docs/EXL3-PORT.md`](docs/EXL3-PORT.md)).
 2. **Model:** DeepSeek V4.1 Flash 1214 — 40 layers, 5120 embedding, 384 routed
    experts per layer (all preserved; 6 routed + 1 shared per token), 64
    attention heads / 1 KV head, 1,048,576-token context, 129,280 vocabulary.
@@ -210,6 +226,19 @@ Server address `127.0.0.1:13305`, model id `ds-v4.1-flash-1214`, context
 8. **Memory:** device pages on gfx1151 (explicit cache budget, non-swappable)
    with managed fallback; see `docs/MEMORY-BUDGET.md`, `STRIX-HALO.md` and the
    session reports under `docs/` for the measured layout.
+9. **Opt-in EXL3 routed-expert lane (`flash-exl3`):** replaces only the routed
+   expert tensors with the Mia 1.55 bpw `mul1` EXL3 sidecar (40 layers × 384
+   experts, adaptive K ∈ {1, 1.5, 2, 2.5}, 98.72 GiB in 15,360 4 KiB-aligned
+   records) while keeping the GGUF dense/shared/router/head, embedded IQ4_NL
+   Engram, DSpark and vision. Variable-record expert streaming, single-row
+   decode, multi-row verify (cap 6/8), grouped WMMA prefill, FP32 and optional
+   BF16 epilogue toggle are wired behind `--exl3-expert-sidecar` /
+   `EXL3_EXPERT_SIDECAR` / `--profile flash-exl3`; no TP2, tails or trace.
+   Held-out 32-doc / 8,192-transition panel: NLL 0.76145 / PPL 2.141 vs
+   IQ2_XXS 0.77617 / 2.173; warm DSpark decode 55.53 / 30.98 / 48.35 tok/s
+   code/prose/reasoning; cold 16K fresh prefill 1,295 tok/s. See
+   [`docs/EXL3-PORT.md`](docs/EXL3-PORT.md) §15–16 and
+   [`reports/0029-exl3-session9-evaluation.md`](reports/0029-exl3-session9-evaluation.md).
 
 ---
 
@@ -367,6 +396,7 @@ Concise summary; details, measurements and workarounds are in
 | DR-10 | Wide prefill maps transient scratch (bounded aliased layout cap 9216 rows ≈ 2.08 GiB) | Lower `DS41_WIDE_PREFILL_ROWS` for tighter host memory; `DS41_WIDE_SPLIT=0` falls back to the old 4096-row layout |
 | DR-11 | Sustained prefill derates after ~4.5 minutes (~140→119 W, ~2.66→2.53 GHz; no edge thermal throttle) | Prefer DPM `auto`; inhibit sleep/idle and keep the desktop idle during long loops |
 | DR-16 | Prefill of a long new prompt is SSD-bound (~15 MiB of expert reads per token when cold) | Warm cache/wide prefill help; the remaining limit is the per-token read volume, not compute |
+| DR-18 | Opt-in EXL3 lane is routed-experts only with a narrow quality win and ~14–16% slower prefill | Use `flash-exl3` only as an explicit quality option (§8.1); keep sidecar unset for the unchanged default lane |
 
 Also noted in `KNOWN_ISSUES.md`: decode throughput varies run to run with
 cache warmth and acceptance (DR-15), disk prompt cache writes ~12 MB per short
@@ -377,23 +407,63 @@ through 260K in the upstream record (DR-08).
 
 ## 8. Non-default profiles
 
-`flash` (embedded IQ4_NL Engram, no adapter) is the supported target profile
-and the one covered by the frozen benchmarks. Other profiles exist in the
-launcher/profile table from upstream:
+`flash` (embedded IQ4_NL Engram, no adapter) is the supported default target
+profile and the one covered by the headline frozen benchmarks. `flash-exl3` is
+the validated **opt-in** EXL3 routed-expert lane on the same backbone and host;
+other profiles exist in the launcher/profile table from upstream:
 
 | Profile(s) | Status in this fork release |
 | --- | --- |
-| `flash`, `flash-uncensored` | `flash` is the supported target; uncensored uses the optional AtomicChat rank-1 LoRA adapter (request-scoped LoRA runtime test passes; not benchmarked as a headline profile) |
+| `flash`, `flash-uncensored` | `flash` is the supported default; uncensored uses the optional AtomicChat rank-1 LoRA adapter (request-scoped LoRA runtime test passes; not benchmarked as a headline profile) |
+| `flash-exl3` | **Opt-in** EXL3 routed-expert lane: same GGUF dense/shared/router/head/embedded IQ4_NL Engram/DSpark/vision, routed experts from the Mia 1.55 bpw EXL3 sidecar. Requires `EXL3_EXPERT_SIDECAR` or `--exl3-expert-sidecar`; default `flash` lane is unchanged when unset. See §8.1 and [`docs/EXL3-PORT.md`](docs/EXL3-PORT.md) §16 |
 | `high`, `high-uncensored` | External MXFP8 Engram table required; lab/upstream-validated only, **not** part of the frozen benchmark or target validation here |
 | `native`, `native-256k`, `native-1m` (+ uncensored) | Upstream Native lossless MXFP4/MXFP8 profile requiring a separate native checkpoint; **not validated or released** in this fork's 128 GB IQ2_XXS target |
 | `turbo` | Upstream **experimental** quantized candidate requiring its own checkpoint; **not supported** in this release |
+
+### 8.1 EXL3 opt-in lane (`flash-exl3`)
+
+The lane reuses the same pinned IQ2_XXS GGUF dense/shared/router/head tensors,
+embedded IQ4_NL Engram, MRE IQ2_XXS padded DSpark and BF16 vision, and replaces
+the 40 × 384 routed experts with the Mia EXL3 `mul1` sidecar (98.72 GiB,
+15,360 records, 10 size classes). The sidecar is built offline from the Mia
+source pack; weights are not distributed here:
+
+```bash
+python3 tools/build_dsv41_expert_sidecar.py \
+  --root /path/to/mia-1214-exl3-pack --out /path/to/mia-exl3-expert-sidecar --layers 40
+python3 tools/verify_exl3_sidecar.py --sidecar /path/to/mia-exl3-expert-sidecar --root /path/to/mia-1214-exl3-pack
+```
+
+Selection is explicit: `--profile flash-exl3`, `--exl3-expert-sidecar PATH`,
+`EXTRA_ARGS="--exl3-expert-sidecar PATH"`, or `EXL3_EXPERT_SIDECAR` in the
+local overlay/environment (precedence CLI/EXTRA/flag over config/env; named
+non-EXL3 profiles stay on GGUF unless the sidecar flag is explicit; native/Turbo
+backbones reject it). The `flash-exl3` profile fails closed if no readable
+sidecar manifest is configured.
+
+Memory impact (measured planner): the 98.72 GiB record set replaces the
+123.00 GiB routed experts, plus EXL3 chunk scratch (2.585 GiB split-wide at the
+default 9216-row chunk; 0.574 GiB at 2048), 1 GiB serving headroom (3 GiB
+non-serving reserve), and a 512 MiB wide-prefill margin; the measured default
+resolved to an ~86–88 GiB expert cache. See `docs/MEMORY-BUDGET.md` §2.2.
+
+Known limits: routed experts only (no EXL3 dense/MTP/head; no `.bias`
+support), no TP2/tails/routing trace, no sub-expert overlap, quality win is
+narrow (~1 block SE with wiki-domain and low-K-token regressions), and EXL3
+prefill is ~14–16% slower than IQ2_XXS (still >2.6× the 500 tok/s gate). Frozen
+S9 results: held-out NLL/PPL 0.76145 / 2.141 vs IQ2_XXS 0.77617 / 2.173; warm
+DSpark decode 55.53 / 30.98 / 48.35 tok/s code/prose/reasoning; cold 16K fresh
+prefill 1,295 tok/s; greedy "The capital of France is" → `Paris`; default lane
+with sidecar unset unchanged. Full details in
+[`docs/EXL3-PORT.md`](docs/EXL3-PORT.md) §15–16 and
+[`reports/0029-exl3-session9-evaluation.md`](reports/0029-exl3-session9-evaluation.md).
 
 ---
 
 ## 9. Patches in this fork
 
 `scripts/prepare-source.sh` copies `vendor/gufo` (pinned v0.43.0) to
-`build/src` and applies every `patches/*.patch` in order (15 total):
+`build/src` and applies every `patches/*.patch` in order (24 total):
 
 | Patch | Purpose |
 | --- | --- |
@@ -412,49 +482,65 @@ launcher/profile table from upstream:
 | `zzzzzzzz-local-deepriver-aliased-wide-scratch.patch` | Lifetime-aliased wide tail buffers (`g6/u6/sg/su`, shared-expert `sm` in dead `h` tail); 2,126 MiB transient scratch, 0.297 MiB/extra row |
 | `zzzzzzzzz-local-deepriver-shadow-lookup.patch` | Greedy prompt-lookup JSON-escaped/`+`/space-prefixed shadow views on the 16-row verify path; sampled paths untouched (`DS41_LOOKUP_SHADOWS=0` disables) |
 | `zzzzzzzzzz-local-deepriver-review-fixes.patch` | Review fixes: wide replay temp buffer, Engram ticket drain, skipped-string bound, consistent Engram type allowlists, construct/hotness cache identity, MXFP8 scale conversion, GEMM stats validation, adaptive-draft baseline scaling |
+| `zzzzzzzzzzz-local-deepriver-exl3-format.patch` | EXL3 mul1 format oracle: host/device-safe constants, width codes, lane-window/state extraction, host WHT128/matvec reference, FP32/BF16 and split-K/dispatch oracles |
+| `zzzzzzzzzzzz-local-deepriver-exl3-manifest.patch` | Pure-host sidecar v3 manifest validator (`runtime/exl3_manifest.*`), pinned Mia checkpoint fingerprint/optional `sidecar_id`, record descriptors (`w1`→Gate, `w3`→Up, `w2`→Down) |
+| `zzzzzzzzzzzzz-local-deepriver-exl3-store.patch` | Gufo variable-record `expert_stream::Store` mode, EXL3 wrapper/descriptor table, `--exl3-expert-sidecar`/`DS41_EXL3_SIDECAR` plumbing, headroom |
+| `zzzzzzzzzzzzzz-local-deepriver-exl3-kernels.patch` | EXL3 device helpers (`exl3_common.h`) and decode/verify/multi-row kernels (`ds41_exl3_moe.hip.cpp`) with explicit FP32/BF16 epilogues and GPU parity test |
+| `zzzzzzzzzzzzzzz-local-deepriver-exl3-moe.patch` | `exl3_moe()` decode/verify/prefill fallback wiring in `v41_decode.cpp`, EXL3 FFN scratch, fused SwiGLU/verify and multi-row paths |
+| `zzzzzzzzzzzzzzzz-local-deepriver-exl3-prefill.patch` | Grouped WMMA EXL3 prefill (`ds41_exl3_routed.hip.cpp`): route grouping, pack up/down, route project, mixed-K tile heights 32/128, chunk task/order scratch |
+| `zzzzzzzzzzzzzzzzz-local-deepriver-exl3-tuning.patch` | EXL3 prefill chunk/height tuning: 9216-row chunk default, split-wide scratch accounting, non-serving reserve update |
+| `zzzzzzzzzzzzzzzzzz-local-deepriver-sessions1-8-review-fixes.patch` | EXL3 S1–S8 review fixes: base-checkpoint identity, immutable sidecar generations/`CURRENT`, strict env parsing, split-wide shared-down safety, store/overlap/kernel bounds hardening |
+| `zzzzzzzzzzzzzzzzzzzz-local-deepriver-exl3-quality.patch` | EXL3 quality harness: `ds41_load_probe --tokenize-raw --documents/--routes` per-document reset logits/routes and `compare_logits.py --panel` NLL/PPL/KL/top-1/K-slice analysis |
 
 The active manifest stays on the pinned AtomicChat IQ2_XXS + IQ4_NL Engram
 checkpoint. The IQ2_XS pack remains on disk in the lab for comparison but is
-not active.
+not active. The EXL3 routed-expert sidecar is an opt-in replacement selected
+only through the launcher/profile or sidecar flag/env described in §8.1; see
+[`docs/EXL3-PORT.md`](docs/EXL3-PORT.md) for the full S1–S10 record.
 
 ---
 
-## 10. Validation run (Session 15 release, clean tree)
+## 10. Validation run (Session 10 / v0.7.0 release, clean tree)
 
-- `scripts/prepare-source.sh`: 14 patches applied with no rejects to pinned
-  `vendor/gufo` (`b4ffa663…`).
-- `BUILD_TESTS=1 JOBS=8 scripts/build.sh`: pass from a fresh `build/out`;
-  `bin/gufo` SHA-256
-  `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`,
-  `bin/gufo --version` → `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
-  (`build.sh` now also builds `expert_stream_test` in `BUILD_TESTS=1` mode.)
-  The Session 14 frozen suite was measured on the same 14-patch clean build
-  `fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`; the two
-  clean builds differ in bytes but produced identical greedy output hashes in
-  the release smoke matrix.
-- Engine tests (all exit 0): `expert_stream_test`,
-  `deepseek41flash_expert_store_test`, `deepseek41flash_hc_state_pass_test`,
-  `deepseek41flash_attention_test`, `deepseek41flash_tp_dspark_test`,
-  `deepseek41flash_candidate_mask_test`, `deepseek41flash_gguf_loader_test`,
-  `deepseek41flash_text_contract_test`, `deepseek41flash_tokenizer_test`,
-  `deepseek41flash_mmq_typed_test`.
-- LoRA runtime test with the real first shard
-  (`deepseek41flash_text_lora_test`, `GUFO_DS41_MODEL` set): pass —
+- `scripts/prepare-source.sh`: 24 patches applied with no rejects to pinned
+  `vendor/gufo` (`b4ffa663…`); `patches/SHA256SUMS` and
+  `patches/patched-tree.sha256` verified.
+- `BUILD_TESTS=1 JOBS=8 scripts/build.sh`: pass from fresh `build/src` and
+  `build/out`; `bin/gufo` SHA-256
+  `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885`,
+  `bin/gufo --version` →
+  `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
+- CTest: 24 targets (22 passed in the clean run; `deepseek41flash.exl3_format`
+  and `deepseek41flash.text_lora` skip without local asset env, and both were
+  re-run with local assets and passed — real Mia layer-0 host hashes
+  `5ebd53835ef2b67f` / `f9637041398eeb1d` / `13497446f115f0d3`).
+- Python/tools: `tests/test_tools.py`, `tests/test_exl3_ref.py`,
+  `tests/test_exl3_sidecar.py`, `scripts/test-loader.sh` pass;
+  `deepseek41flash_text_lora_test` with the real first shard →
   `DeepSeek V4.1 Flash text LoRA: ok`.
-- `scripts/check-publication.sh`: **publication gate OK**.
-- `scripts/check-static.sh`: **static checks: OK** (`check-static.sh` now honors
-  `DSPARK_MODEL`/`MMPROJ_MODEL` from the local overlay instead of assuming the
-  older drafter filename).
-- Frozen greedy benchmarks: §5; recorded raw files are tracked under
-  `benchmarks/data/` and the Session 15 smoke matrix (§5.5) repeated the
-  fresh-install/sidecar checks on the release rebuild with identical greedy
-  hashes.
-- Live `flash-uncensored` LoRA profile via the `deepriver-run` launcher:
-  adapter listed by `/lora-adapters` and greedy chat HTTP 200 (`OK`).
-- Release published from this tree: tag `v0.6.0`, release notes at
-  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0>;
-  full Session 15 record:
-  [`docs/2026-12-22-deepriver-session15-release.md`](docs/2026-12-22-deepriver-session15-release.md).
+- Gates: `scripts/check-static.sh` OK; `scripts/check-publication.sh --history`
+  OK (24 patches, manifests, syntax/JSON, no personal paths/artefacts).
+- S9 frozen EXL3 evaluation (run on clean `049fa68`, same binary/config):
+  held-out 32-doc / 8,192-transition panel NLL/PPL 0.76145/2.141 vs IQ2_XXS
+  0.77617/2.173; warm DSpark decode 55.53/30.98/48.35 tok/s; cold 16K prefill
+  1,295.3 tok/s; greedy `Paris`; rows 17–63, features 10/10, LoRA coherent.
+  Record: `reports/0029-exl3-session9-evaluation.md` and
+  `docs/EXL3-PORT.md` §15.
+- Default lane with sidecar unset: dry-run reports
+  `routed experts GGUF (streamed IQ2_XXS)`; frozen default-lane numbers in §5
+  remain the release headline (Session 14/15 records).
+- Opt-in launcher smoke: `--profile flash-exl3 --exl3-expert-sidecar <sidecar>`
+  dry-run resolved the EXL3 budget (88.27 GiB cache = 89.4% of 98.72 GiB);
+  live start reached ready (`DeepRiver-V4.1-Flash-EXL3`, 40×384 experts /
+  sidecar `59d408df…`, seed 11,501/13,340 experts in 18.54 s, load 24.93 s),
+  two greedy requests returned identical `Paris`, `./stop.sh` stopped cleanly.
+  The `tools/verify_exl3_sidecar.py` concurrent-generation retry fix makes
+  `tests/test_exl3_sidecar.py` pass repeatedly while active-generation tamper
+  still fails closed.
+- Release published from this tree: tag `v0.7.0`; release notes at
+  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0>;
+  full Session 10 record:
+  [`docs/2026-12-23-deepriver-session-s10-exl3-release.md`](docs/2026-12-23-deepriver-session-s10-exl3-release.md).
 
 ---
 
@@ -462,7 +548,7 @@ not active.
 
 ```
 config/             server configs, model profiles and pinned model manifest
-patches/            base DeepRiver + local fork patch series (15 patches)
+patches/            base DeepRiver + local fork patch series (24 patches)
 scripts/            prepare-source, build, validation and helper scripts
 tools/              preflight, memory budget, compatibility and analysis tools
 bench/              HTTP benchmark harness
@@ -479,6 +565,9 @@ STRIX-HALO.md       fork-specific patch notes and optimization record
 This fork follows BlackRiver DeepRiver Flash Server (MIT) and upstream Gufo
 (MIT). Engine kernels, model architecture, DSpark drafter, vision tower and
 model weights are upstream/third-party work under their own licences; the local
-patch series and operational tooling are maintained in this fork. Model weights
-are not distributed here — obtain the pinned files from their publishers,
-verify them against `config/model-manifest.json`, and follow their terms.
+patch series and operational tooling are maintained in this fork. The EXL3
+routed-expert format oracle and kernels are adapted from Crucible v0.53.0
+(Apache-2.0; see `THIRD_PARTY_NOTICES.md` and `docs/EXL3-PORT.md`). Model
+weights and the optional EXL3 sidecar are not distributed here — obtain them
+from their publishers, verify them against `config/model-manifest.json` /
+`docs/EXL3-PORT.md`, and follow their terms.

@@ -61,6 +61,24 @@ on top of the pinned Gufo submodule (`vendor/gufo`, v0.43.0):
   +58.1% decode / −34.4% wall, diff edit +10.5% / −7.0%, raw/native/greenfield
   within ±0.6%, all outputs bit-identical.
 
+- `patches/zzzzzzzzzzzzzzzzzzzz-local-deepriver-exl3-quality.patch` — Session 9 quality harness:
+  `ds41_load_probe --tokenize-raw --documents/--routes` per-document reset
+  logits/routes plus `compare_logits.py --panel` per-domain/per-doc NLL/PPL,
+  block-SE dNLL, both-direction KL, top-1 and K/projection slices (panel
+  manifest frozen under `benchmarks/quality/panel/`).
+- **EXL3 routed-expert lane (opt-in, 9 patches):** `exl3-format` (mul1 format
+  oracle/descriptors/host reference), `exl3-manifest` (v3 sidecar manifest
+  validator and pinned Mia fingerprint), `exl3-store` (Gufo variable-record
+  store, EXL3 wrapper/options/load plumbing), `exl3-kernels` (`exl3_common.h`
+  + decode/verify/group-small-rows kernels and GPU parity test),
+  `exl3-moe` (`exl3_moe()` wiring, scratch/headroom, SwiGLU/verify paths),
+  `exl3-prefill` (grouped WMMA prefill + grouped task/order scratch),
+  `exl3-tuning` (chunk/height/headroom tuning), `sessions1-8-review-fixes`
+  and `exl3-quality` (Session 9 harness). See `docs/EXL3-PORT.md` and
+  `reports/0029-exl3-session9-evaluation.md`; the launcher opts in with
+  `--profile flash-exl3`, `--exl3-expert-sidecar PATH` or
+  `EXL3_EXPERT_SIDECAR`.
+
 Supporting changes outside the engine tree:
 
 - `config/model-manifest.json` pins the AtomicChat 1214 GSQ-RCO IQ2_XXS pack
@@ -82,10 +100,12 @@ scripts/build.sh
 
 `scripts/check-publication.sh` verifies the patch series, SHA-256 manifests, syntax and
 JSON validity. `deepseek41flash_mmq_typed_test` covers the added Q3_K decode, grouped,
-MMoE and FP16 routed-prefill kernels. The current fork series is 15 patches
-(`0001`–`0005` base DeepRiver plus ten local patches including the v0.6.2
-review-fixes patch); see `patches/SHA256SUMS` and
-`patches/patched-tree.sha256`.
+MMoE and FP16 routed-prefill kernels. The current fork series is 24 patches
+(`0001`–`0005` base DeepRiver plus nineteen local patches: the Strix Halo
+optimization/launcher fixes and the opt-in EXL3 lane patches including the
+v0.6.2 review-fixes, grouped prefill, tuning and Session 9 quality patches);
+see `patches/SHA256SUMS`, `patches/patched-tree.sha256` and
+[`docs/EXL3-PORT.md`](docs/EXL3-PORT.md).
 
 ## Optimization campaign record (Sessions 1–13)
 

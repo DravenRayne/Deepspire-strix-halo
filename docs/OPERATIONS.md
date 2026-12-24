@@ -46,6 +46,7 @@ stay quoted.
 | `STOP_TIMEOUT` | `120` | seconds before SIGKILL in `stop.sh` |
 | `LOAD_TIMEOUT` | `900` | `--wait` readiness timeout |
 | `EXTRA_ARGS` | empty | appended verbatim to the server command |
+| `EXL3_EXPERT_SIDECAR` | unset | optional EXL3 routed-expert sidecar directory; empty/unset keeps the default GGUF lane; `--profile flash-exl3` requires it (see `docs/EXL3-PORT.md` §16) |
 | `DEEPRIVER_CONSTRUCT` | empty | optional path to a text file read once per process and prepended to the initial system block by the chat formatter; unset uses the stock prompt; unreadable/empty fails with HTTP 400 |
 
 Configuration files are sourced in order: the optional base file named by
@@ -98,6 +99,7 @@ Change one axis per diagnosis. [VALIDATION.md](VALIDATION.md) lists the ladder.
 ./start.sh --yes --wait    # wait for GET /ready (the first load is SSD-bound)
 ./start.sh --yes --allow-coexist
 ./start.sh --config other.env
+./start.sh --profile flash-exl3 --exl3-expert-sidecar /path/to/sidecar --dry-run
 ```
 
 Preflight gates, in order, with their exit codes:
@@ -126,6 +128,7 @@ never duplicates a weight or reloads the backbone.
 | --- | --- | --- | --- | --- |
 | `flash` | mixed IQ2_XXS | embedded IQ4_NL | none | standard default |
 | `flash-uncensored` | mixed IQ2_XXS | embedded IQ4_NL | AtomicChat rank 1 | |
+| `flash-exl3` | mixed IQ2_XXS dense + EXL3 routed sidecar | embedded IQ4_NL | none | **opt-in** EXL3 lane; requires `EXL3_EXPERT_SIDECAR` or `--exl3-expert-sidecar`; see `docs/EXL3-PORT.md` §16 |
 | `high` | mixed IQ2_XXS | external MXFP8 | none | |
 | `high-uncensored` | mixed IQ2_XXS | external MXFP8 | AtomicChat rank 1 | |
 | `native-256k` | native lossless | external MXFP8 | none | fixed 262,144 context; compact DSpark |
@@ -140,8 +143,12 @@ The profile name is the primary served identifier and
 The table lives in `config/model-profiles.json` and names no file: the launcher
 resolves `external` to `ENGRAM_MXFP8_PATH` (or the table published beside the
 checkpoint) and the adapter to `ADAPTER_UNCENSORED_PATH` (or `lora/` inside the
-build directory), and refuses to start with an actionable message when a
-required file is missing. Nothing falls back to a different profile.
+build directory), and resolves `exl3=sidecar` to `EXL3_EXPERT_SIDECAR`
+(local overlay/environment) or `--exl3-expert-sidecar`, refusing to start with
+an actionable message when a required file is missing. Nothing falls back to a
+different profile. Named non-EXL3 profiles stay on the GGUF routed-expert lane
+even if `EXL3_EXPERT_SIDECAR` is set globally, unless the sidecar flag is passed
+explicitly; the default `flash` lane is unchanged when the sidecar is unset.
 
 The script never starts a second instance: a live pid in `run/deepriver.pid` is
 refused after its command line is checked. It writes

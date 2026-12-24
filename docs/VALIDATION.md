@@ -696,3 +696,22 @@ Frozen benchmark records remain the eight Session 14 raw files in
 `benchmarks/data/` (indexed in `benchmarks/data/index.csv`); the release
 rebuild `9298d820…` reproduced the same greedy output hashes. Session report:
 `docs/2026-12-22-deepriver-session15-release.md`.
+
+---
+
+## 22. Opt-in EXL3 lane and v0.7.0 release validation (Sessions 1–10, 2026-12-23)
+
+The EXL3 routed-expert lane is opt-in (`flash-exl3` / `--exl3-expert-sidecar` /
+`EXL3_EXPERT_SIDECAR`); the default `flash` IQ2_XXS lane is unchanged when the
+sidecar is unset. Full implementation/parity/benchmark/quality record:
+`docs/EXL3-PORT.md`; S9 report: `reports/0029-exl3-session9-evaluation.md`;
+S10 release report: `docs/2026-12-23-deepriver-session-s10-exl3-release.md`.
+
+| Check | Result |
+| --- | --- |
+| EXL3 CPU tests | **pass**: format oracle (all 65,536 codebook states, lane/state extraction, repack, WHT128/scales, FP32/BF16 and split-K policy, real Mia layer-0 host matvec hashes), manifest validator (synthetic + layer-0), sidecar builder/verifier round-trip and corruption/bias/marker checks |
+| EXL3 GPU tests | **pass** (S4–S8): `exl3_store` variable-record store/alignment/prefetch/seed/release, `exl3_moe` synthetic width/mixed-K/fused SwiGLU/verify/grouped WMMA parity and real Mia layer-0 experts; kernel metadata 0 spills |
+| S9 speed/quality | **pass / KEEP** (clean `049fa68`): cold 16K prefill 1,295.3 tok/s (gate ≥500), DSpark decode 55.53/30.98/48.35 tok/s code/prose/reasoning, panel NLL/PPL 0.76145/2.141 vs IQ2_XXS 0.77617/2.173; greedy `Paris`; rows 17–63, features 10/10, LoRA coherent |
+| S10 clean build | **pass**: 24 patches apply with no rejects; `BUILD_TESTS=1 JOBS=8 scripts/build.sh`; 24 ctest targets (22 passed clean; `exl3_format` and `text_lora` pass with local asset env); `bin/gufo` SHA-256 `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885` |
+| S10 launcher | **pass**: `--list-profiles` EXL3 column/availability, `--print-config` routed lane, `flash-exl3` fail-closed without sidecar; dry-run and live full-sidecar smoke via profile; default lane dry-run unchanged |
+| Gates | **pass**: `scripts/check-static.sh`; `scripts/check-publication.sh --history`; publication tree/patches/SHA manifests complete |

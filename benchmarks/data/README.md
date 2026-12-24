@@ -79,8 +79,11 @@ frozen quality panel is in `benchmarks/quality/panel/`; condensed reports:
 | `20261223-201500-s9-quality-bf16-vs-fp32.json` / `.txt` | BF16-toggle A/B delta and determinism |
 | `reports/0029-exl3-session9-evaluation.md` | full S9 report and keep/shelve decision (`KEEP` for S10 opt-in profile) |
 
-Raw logits (~12.6 GiB) are retained locally outside this tracked tree at
-`$HOME/Work/s9-quality/`.
+Raw logits (~12.6 GiB) are retained locally outside this tracked tree (lab
+workspace, not in the repository). The lane shipped as opt-in **v0.7.0**
+(`flash-exl3` / `--exl3-expert-sidecar` / `EXL3_EXPERT_SIDECAR`); see
+`docs/EXL3-PORT.md` §16 and
+`docs/2026-12-23-deepriver-session-s10-exl3-release.md`.
 
 ### Session 15 release-build smoke records (2026-12-22, v0.6.0)
 

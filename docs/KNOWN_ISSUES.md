@@ -27,6 +27,7 @@ a workflow or a number; **low** = cosmetic or bounded.
 | DR-15 | Decode throughput varies with cache warmth and draft acceptance | high | open, measured |
 | DR-16 | Prefill of a long new prompt is SSD-bound at about 15 MiB of expert reads per token | high | open, measured |
 | DR-17 | The launcher must provide the ROCm library path, or session creation fails | high | **fixed** in 0.3.2 |
+| DR-18 | Opt-in EXL3 lane is routed-experts only with a narrow quality win and ~14–16% slower prefill | medium | opt-in, measured; sidecar unset lane unchanged |
 
 ---
 
@@ -467,3 +468,24 @@ without the path, the large allocation fails.
 `ROCM_LIB_PATHS`) to `LD_LIBRARY_PATH` when they are missing, so the launcher no
 longer depends on who started it. Verified by starting with `env -i` and a
 minimal environment: the scratch allocation now happens and the model loads.
+
+## DR-18 — Opt-in EXL3 routed-expert lane scope and trade-offs
+
+**Property.** The `flash-exl3` / `--exl3-expert-sidecar` lane replaces only the
+40 × 384 routed experts with the Mia 1.55 bpw `mul1` sidecar. Dense attention,
+shared expert, router, head, embedded IQ4_NL Engram and DSpark remain the GGUF
+files (no EXL3 dense/MTP, no `.bias` packs, no TP2, no tails files, no routing
+trace, no sub-expert overlap). Held-out 32-document / 8,192-transition panel
+quality beats IQ2_XXS narrowly in mean NLL/PPL (0.76145 / 2.141 vs 0.77617 /
+2.173; −0.01472 ± 0.01413 block SE), carried by higher-K slots: wiki-domain
+(+0.0845 NLL) and low-K-heavy tokens (+0.07979) regress. Warm DSpark decode
+matches IQ2_XXS (55.53/30.98/48.35 vs 54.61/30.99/50.41 tok/s); prefill is
+~14–16% slower (cold 16K 1,295 vs 1,540 tok/s, still >2.6× the 500 tok/s gate).
+
+**Consequence.** Treat `flash-exl3` as an explicit quality option on the same
+backbone, not a default replacement; keep the sidecar unset for the unchanged
+default lane. The planner accounts for the 98.72 GiB record set, 2.585 GiB
+split-wide chunk scratch, 1 GiB serving headroom and 512 MiB wide margin, and
+the sidecar is not hashed per record on the hot load path (use
+`tools/verify_exl3_sidecar.py` offline). Details:
+`docs/EXL3-PORT.md` §15–16 and `reports/0029-exl3-session9-evaluation.md`.

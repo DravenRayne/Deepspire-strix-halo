@@ -656,6 +656,20 @@ def _verify_sidecar_resolved(
     manifest_path = side_dir / "manifest.tsv"
     json_path = side_dir / "manifest.json"
     bin_path = side_dir / "experts.bin"
+
+    def current_generation_changed() -> bool:
+        # A concurrent rebuild publishes the new CURRENT and then unlinks the
+        # old immutable generation.  Unlinking the open old file updates its
+        # ctime/link count, so a changed identity is a retryable generation
+        # change when CURRENT moved on, but tampering when it did not.
+        if not retryable or resolved["current_bytes"] is None:
+            return False
+        try:
+            current_bytes = read_regular_nofollow(
+                sidecar / CURRENT_FILE, CURRENT_FILE, max_bytes=4096)
+        except Exception:  # noqa: BLE001
+            return True
+        return current_bytes != resolved["current_bytes"]
     if retryable:
         require_sidecar_file(manifest_path, "manifest.tsv", True)
         require_sidecar_file(json_path, "manifest.json", True)
@@ -741,6 +755,19 @@ def _verify_sidecar_resolved(
         identity_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
         if any(getattr(initial_stat, k) != getattr(final_stat, k)
                for k in identity_keys):
+            if current_generation_changed():
+                raise VerifyRetry("sidecar generation changed during verification")
+            # A concurrent rebuild can rename/unlink legacy top-level hardlinks
+            # before CURRENT switches, changing only ctime/nlink on the
+            # immutable generation inode. If the content identity (inode,
+            # size, mtime) is unchanged, retry; real tampering changes it.
+            content_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
+            if retryable and all(
+                getattr(initial_stat, k) == getattr(final_stat, k)
+                for k in content_keys
+            ):
+                raise VerifyRetry(
+                    "sidecar generation link metadata changed during verification")
             raise VerifyError("experts.bin changed during verification")
         # Recheck the path still names the inode we verified (no rename swap).
         try:
@@ -752,6 +779,8 @@ def _verify_sidecar_resolved(
         if (path_stat.st_dev != final_stat.st_dev
                 or path_stat.st_ino != final_stat.st_ino
                 or path_stat.st_size != final_stat.st_size):
+            if current_generation_changed():
+                raise VerifyRetry("sidecar generation changed during verification")
             raise VerifyError("experts.bin path changed during verification")
         if resolved["current_bytes"] is not None:
             current_bytes = read_regular_nofollow(

@@ -1,9 +1,10 @@
 # Build
 
-DeepRiver builds upstream Gufo (pinned) patched by the 15-patch series
-(`patches/0001`–`0005` base DeepRiver patches plus ten local fork patches),
-for `gfx1151` by default, with only the `deepseek41flash` model extension
-enabled. The build is isolated in `build/`; nothing is installed system-wide.
+DeepRiver builds upstream Gufo (pinned) patched by the 24-patch series
+(`patches/0001`–`0005` base DeepRiver patches plus 19 local fork patches,
+including the opt-in EXL3 routed-expert lane), for `gfx1151` by default, with
+only the `deepseek41flash` model extension enabled. The build is isolated in
+`build/`; nothing is installed system-wide.
 
 The binary described here has been built, installed and run: see
 `build/BUILD-INFO` and [VALIDATION.md](VALIDATION.md). The end-to-end procedure

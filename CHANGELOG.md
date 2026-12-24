@@ -11,8 +11,119 @@ Scope note: the inference engine is upstream Gufo (MIT), pinned at commit
 `b4ffa663343bc76d565d554a91a4985e8fe005e7` (version 0.43.0). BlackRiver
 contributes the launcher, preflight, benchmark and validation tooling and the
 base four-patch series; the Deepspire fork adds patch `0005` (optional construct
-hook) and ten local Strix Halo patches for **15 patches total** in `patches/`.
-The checkpoint is AtomicChat's quantization of DeepSeek's model.
+hook), the local Strix Halo optimization/tooling patches and the opt-in EXL3
+routed-expert lane for **24 patches total** in `patches/`. The checkpoint is
+AtomicChat's quantization of DeepSeek's model; the optional EXL3 sidecar is
+built offline from the Mia EXL3 pack and is not redistributed.
+
+## [0.7.0] - 2026-12-23 (opt-in EXL3 routed-expert lane)
+
+Release: <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0>
+
+Feature release adding an **opt-in** EXL3 (`mul1`) routed-expert lane on the
+standard DeepSeek V4.1 Flash 1214 Strix Halo target. The default `flash` /
+IQ2_XXS GGUF lane is unchanged when the sidecar is unset. The engine pin stays
+at Gufo v0.43.0; the fork patch series grows from 15 to **24 patches**
+(`patches/zzzzzzzzzzzzzzzzzzzz-local-deepriver-exl3-quality.patch` is the last
+EXL3 patch; `patches/SHA256SUMS` and `patches/patched-tree.sha256` verify the
+complete set).
+
+### Added
+- **EXL3 format/manifest/store (S1–S3):** `tools/exl3_ref.py` NumPy/C++
+  host oracles (`runtime/exl3_format.h`), sidecar v3 builder
+  `tools/build_dsv41_expert_sidecar.py` and offline full verifier
+  `tools/verify_exl3_sidecar.py`, pure-host manifest validator
+  (`runtime/exl3_manifest.{h,cpp}`, pinned Mia checkpoint fingerprint and
+  optional `sidecar_id`, immutable `generations/`/`CURRENT`, fail-closed
+  `.bias`/marker/alignment/bounds checks), and a variable-record
+  `gufo::expert_stream::Store` mode with expert-aware size classes, 4 KiB
+  alignment, eager demand stride and no adjacent-record coalescing.
+- **EXL3 kernels and wiring (S4–S8):** `kernels/rocm/exl3_common.h` and
+  `ds41_exl3_moe.hip.cpp` (decode GEMV for width codes {1,15,2,25}, exact
+  generic GEMV, multi-row cap-8 kernel, verify cap-6 path, fused SwiGLU/down
+  input transform, FP32 epilogues plus `DS41_EXL3_ROUND_BF16=1` toggle) and
+  `ds41_exl3_routed.hip.cpp` (grouped WMMA prefill with height 32/128 tiles,
+  mixed-K per-workgroup dispatch, pack up/down, route grouping). `exl3_moe()`
+  is wired into `v41_decode.cpp` for single-row decode, n=2..16 verify, and
+  chunked grouped prefill (default `DS41_EXL3_CHUNK_ROWS=9216`, split-wide
+  chunk scratch accounted in the planner); GPU tests `exl3_store_test`,
+  `exl3_moe_test` (synthetic widths + real Mia layer-0 sidecar parity) and
+  CPU tests `exl3_format_test`, `exl3_manifest_test` pass with no kernel spills.
+- **Opt-in launcher and configuration (S10):** new `flash-exl3` profile in
+  `config/model-profiles.json` (`DeepRiver-V4.1-Flash-EXL3`), launcher flag
+  `start.sh --exl3-expert-sidecar PATH`, `EXL3_EXPERT_SIDECAR` config/env
+  (with `DS41_EXL3_SIDECAR` fallback), `--list-profiles` EXL3 availability
+  column, and `--print-config` routed-expert lane line. Named non-EXL3
+  profiles stay on GGUF when `EXL3_EXPERT_SIDECAR` is set globally; the
+  `flash-exl3` profile fails closed without a readable sidecar; native/Turbo
+  backbones reject it. `tools/preflight.py`, `tools/memory_budget.py` and
+  `benchmarks/campaign.py` recognize the sidecar; the planner validates the
+  sidecar manifest/bin and accounts for the 98.72 GiB record set, 2.585 GiB
+  split-wide chunk scratch, 1 GiB serving headroom (3 GiB non-serving reserve)
+  and 512 MiB wide-prefill margin. `docs/OPERATIONS.md`,
+  `docs/MEMORY-BUDGET.md`, `docs/EXL3-PORT.md` §16 and
+  `config/deepriver.local.env.example` document build/selection/memory/known
+  limitations.
+- **Quality harness and evaluation (S9):** `ds41_load_probe --tokenize-raw
+  --documents DIR [--routes]` per-document reset logits/routes and
+  `compare_logits.py --panel` (per-domain/per-document NLL/PPL, 100-token
+  block-SE dNLL, both-direction KL, top-1, K/projection slices); frozen
+  32-document / 8,192-transition held-out panel in
+  `benchmarks/quality/panel/` (manifest SHA-256 `5a2ee217…`), report
+  `reports/0029-exl3-session9-evaluation.md`.
+
+### Measured (same binary/config; clean S9 commit `049fa68`)
+- Held-out panel NLL/PPL: EXL3 FP32 **0.76145 / 2.141** vs IQ2_XXS
+  0.77617 / 2.173 (dNLL −0.01472, 100-token block SE 0.01413 = 1.04 SE; KL
+  top-1 87.23%); per-domain caveats: code/prose/reasoning better, wiki
+  +0.0845 NLL; low-K-heavy tokens +0.07979, high-K-heavy −0.03058. BF16 arm
+  0.75836 / 2.135 (finite, deterministic, vs FP32 dNLL −0.00308 SE 0.00391,
+  top-1 96.40%).
+- Warm decode DSpark on (median code/prose/reasoning): EXL3 **55.53 / 30.98 /
+  48.35** tok/s vs IQ2_XXS 54.61 / 30.99 / 50.41 (kill line 20/12 cleared);
+  DSpark off 22.78 / 22.79 / 22.60 vs 24.72 / 24.72 / 24.72.
+- Fresh prefill cold 4K/16K/32K **907.3 / 1,295.3 / 1,360.6** tok/s, warm
+  1,083.2 / 1,352.8 / 1,382.2 (16K gate 500 tok/s cleared ~2.6×; ~14–16%
+  slower than IQ2_XXS).
+- Load/seed: EXL3 20.50 s load; 11,414/13,082 experts (75.48 GiB) in 14.29 s,
+  86.67 GiB cache, 99.9% route hits, 0.52 MiB/token, 15.21 ms host wait/token.
+- Correctness: greedy "The capital of France is" → `Paris` (repeat identical);
+  rows 17–63 coherent; feature suite 10/10 both lanes; EXL3 + LoRA coherent;
+  sidecar-unset GGUF lane unchanged.
+
+### Fixed
+- `tools/verify_exl3_sidecar.py`: a concurrent sidecar generation rebuild can
+  rename/unlink legacy top-level hardlinks before/after the `CURRENT` switch,
+  changing only ctime/nlink on the old immutable generation; the verifier now
+  retries that metadata-only change (or a moved `CURRENT`) instead of
+  reporting tamper, while active-generation size/mtime/content mutation still
+  fails closed. `tests/test_exl3_sidecar.py` passes repeatedly (8/8 runs).
+
+### Validation
+- Clean-tree `scripts/prepare-source.sh` (24 patches, no rejects) +
+  `BUILD_TESTS=1 JOBS=8 scripts/build.sh` → pass; 24 ctest targets (22 passed
+  clean; `exl3_format` and `text_lora` skip without local asset env and pass
+  when asset env is set) including EXL3 format/manifest/store/moe plus
+  `expert_stream_test`; `bin/gufo` SHA-256
+  `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885`.
+- `python3 tests/test_tools.py`, `tests/test_exl3_ref.py`,
+  `tests/test_exl3_sidecar.py`, `scripts/test-loader.sh` pass; new launcher
+  profile/preflight/sidecar tests cover missing/global/explicit/duplicate
+  sidecar selection; concurrent-generation verifier retry fix passes 8/8 runs.
+- `scripts/check-static.sh` and `scripts/check-publication.sh` (including
+  `--history`) pass.
+- `start.sh --dry-run --profile flash-exl3 --exl3-expert-sidecar <sidecar>`
+  passes with EXL3 budget; live launcher smoke through `flash-exl3` reaches
+  ready with the full sidecar and returns coherent greedy output; server
+  stopped cleanly. Full S10 record:
+  [`docs/2026-12-23-deepriver-session-s10-exl3-release.md`](docs/2026-12-23-deepriver-session-s10-exl3-release.md).
+
+### Known limitations
+- Routed experts only (dense/shared/router/head/Engram/DSpark remain GGUF; no
+  EXL3 MTP); no `.bias` support (secondary packs fail closed); no TP2, expert
+  tails, routing trace or sub-expert overlap; quality win is narrow (~1 block
+  SE) with wiki-domain and low-K regressions; prefill ~14–16% slower than
+  IQ2_XXS; default lane with sidecar unset is unchanged.
 
 ## [0.6.2] - 2026-12-22 (bugfix update: engine review fixes)
 
