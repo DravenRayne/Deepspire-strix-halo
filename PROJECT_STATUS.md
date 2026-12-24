@@ -12,23 +12,28 @@ say so. Nothing here is a promise.
   (standalone project; upstream credits: <https://github.com/gufo-org/gufo>,
   <https://github.com/BlackRiver-AI/DeepRiver-Flash-Server>,
   <https://github.com/jaedync/crucible-strix-halo>).
-- **Release:** **v0.7.2** — cleanup update: sanitized git history and
-  publication history scan, rebuilt generation-layout EXL3 sidecar,
-  matched-cache S9b paired benchmark/report (80.00 GiB explicit cache both
-  lanes; engine binary unchanged from v0.7.1), 2026-12-24:
-  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.2>
-  (prior: bugfix `v0.7.1`; feature `v0.7.0`; bugfix `v0.6.2`; first release
-  `v0.6.0`).
-- **Supported target (default profile + opt-in quality profile, one hardware target):**
+- **Release:** **v0.8.0** — default EXL3 lane shift: `flash` is now the EXL3
+  routed-expert lane and fails closed without a verified sidecar; `flash-iq2`
+  is the explicit opt-in faster/lower-quality IQ2_XXS GGUF fallback
+  (`flash-exl3` kept as a legacy alias); one-command `scripts/setup-models.sh`
+  and README Getting Started flow; new Deepspire served names with legacy
+  aliases; engine binary/25-patch series unchanged from v0.7.2, 2026-12-24:
+  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.8.0>
+  (prior: cleanup `v0.7.2`; bugfix `v0.7.1`; feature `v0.7.0`; bugfix
+  `v0.6.2`; first release `v0.6.0`).
+- **Supported target (default EXL3 lane + opt-in GGUF fallback, one hardware target):**
   DeepSeek V4.1 Flash 1214 with the pinned AtomicChat IQ2_XXS backbone +
   embedded IQ4_NL Engram (revision `253fc5128d161f8824a2f3a52f7335dfdf71685f`),
-  MRE IQ2_XXS padded DSpark (3.98 GiB resident) and BF16 vision, on a 128 GB
-  unified-memory AMD Strix Halo (`gfx1151`) host. Default `flash` keeps the
-  IQ2_XXS GGUF routed-expert lane (unchanged when the sidecar is unset);
-  `flash-exl3` is the validated **opt-in** EXL3 routed-expert lane on the same
-  dense/Engram/DSpark/vision weights and requires `EXL3_EXPERT_SIDECAR` or
-  `--exl3-expert-sidecar`. Other non-default profiles (`high`, `native`,
-  `turbo`) are **not** part of this fork's validated target.
+  raw MicaQuant MRE IQ2_XXS DSpark (3.86 GiB file, ~3.98 GiB resident) and BF16
+  vision, on a 128 GB unified-memory AMD Strix Halo (`gfx1151`) host. Default
+  `flash` uses the Mia 1.55 bpw EXL3 routed-expert sidecar (98.72 GiB, 15,360
+  records) on the same GGUF dense/Engram/DSpark/vision weights and **requires**
+  `EXL3_EXPERT_SIDECAR` / `--exl3-expert-sidecar` (fails closed without it; no
+  silent GGUF fallback; legacy id `flash-exl3` remains an alias). `flash-iq2`
+  (and `flash-iq2-uncensored`) are the explicit **opt-in** faster/lower-quality
+  IQ2_XXS GGUF fallbacks and need no Mia pack or sidecar. Other non-default
+  profiles (`high`, `native`, `turbo`) are **not** part of this fork's
+  validated target.
 - **Engine:** upstream Gufo v0.43.0
   (`b4ffa663343bc76d565d554a91a4985e8fe005e7`), `bin/gufo` reports
   `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
@@ -39,14 +44,15 @@ say so. Nothing here is a promise.
   aliased wide scratch, greedy prompt-lookup shadow views, review fixes, nine
   EXL3 patches, and the v0.7.1 review-fixes patch). See `STRIX-HALO.md`,
   `docs/EXL3-PORT.md` and `patches/SHA256SUMS`.
-- **Release binary (v0.7.1 clean build, unchanged in v0.7.2):** SHA-256
+- **Release binary (v0.7.1 clean build, unchanged in v0.7.2/v0.8.0):** SHA-256
   `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`. Fresh clean `prepare-source.sh` (25 patches) +
   `BUILD_TESTS=1 JOBS=8 scripts/build.sh`; ctest clean run 22 passed + 2
   asset-gated skipped (`exl3_format` and `text_lora`, both pass with local
   assets) + real-model LoRA runtime test pass; `scripts/check-static.sh` OK;
   `scripts/check-publication.sh` and `--history` pass on the rewritten history;
-  launcher default/GGUF-suppression/`flash-exl3` dry-runs pass; v0.7.2 cleanup
-  record: `docs/2026-12-24-deepriver-v0.7.2-cleanup-release.md`.
+  v0.8.0 launcher/default-EXL3/fail-closed/`flash-iq2`/legacy-alias/history
+  matrix passes; v0.8.0 release record:
+  `docs/2026-12-24-deepriver-v0.8.0-default-exl3-release.md`.
 - **Session 13 outcome:** expert-GEMV profile produced; all bounded
   occupancy/register/tiling/hoist/U-sweep/IQ1 activation-sum variants failed
   the ≥2% paired-decode gate; **no engine change kept** (14 patches unchanged).
@@ -106,97 +112,92 @@ say so. Nothing here is a promise.
   server-bound `run_manifest`, 80.00 GiB explicit cache both lanes); engine
   binary unchanged; release record:
   `docs/2026-12-24-deepriver-v0.7.2-cleanup-release.md`.
+- **v0.8.0 default EXL3 shift outcome (2026-12-24):** profile table/config
+  default moved to EXL3 (`flash`, fail-closed without sidecar; legacy
+  `flash-exl3` alias), explicit opt-in `flash-iq2`/`flash-iq2-uncensored` GGUF
+  fallbacks, `DEEPRIVER_DEFAULT_PROFILE` resolution/opt-out, multi-alias served
+  names (`Deepspire-V4.1-Flash-EXL3` / `Deepspire-V4.1-Flash-IQ2XXS` plus both
+  legacy aliases), `scripts/setup-models.sh` + README Getting Started, raw
+  MicaQuant MRE drafter manifest/overlay (padding no longer required), updated
+  tests/docs/benchmark framing; 25-patch engine binary unchanged; final gates,
+  live default EXL3 smoke (`Paris` via primary and legacy alias), raw-drafter
+  load and helper verification recorded in `docs/VALIDATION.md` §25 and
+  `docs/2026-12-24-deepriver-v0.8.0-default-exl3-release.md`.
 
-## Frozen greedy benchmarks (2026-12-22)
+## Frozen greedy benchmarks (v0.8.0 default EXL3, 2026-12-24)
 
 Protocol: `temperature: 0`, `top_p: 1.0`, thinking disabled, fixed prompts in
 `benchmarks/campaign.py`, 128 generated tokens, 2 warm-up + 6 measured runs
-(medians with min–max), warm cache with fixed hotness snapshot
-`1893020f8cd67a98e82dd14c5ccd661a017b7bcd570170b8111fa50c3ed2cbe0`,
-DSpark on, `DS41_WIDE_SPLIT=1`, `DS41_WIDE_PREFILL_ROWS=9216`,
-`DS41_DS_EXPERT_TOPP=0.60`, `DS41_DS_EXPERT_MIN_K=2`, DPM `auto`, optional lab
-`DEEPRIVER_CONSTRUCT` block enabled (~393 prompt tokens). Raw records:
-`benchmarks/data/20261222-120645-s14-frozen-decode.json`,
-`20261222-120727-s14-frozen-prefill.json`,
-`20261222-120503-s14-cold-first-prefill.json`,
-`20261222-120732-s14-frozen-cache.json`,
-`20261222-120740-s14-frozen-agent.json`,
-`20261222-120356-s14-fresh-install-probe.json`,
-`20261222-120430-s14-sidecar-restart-probe.json`,
-`20261222-120845-s14-frozen-summary.json` (all eight tracked).
-The suite was measured on the Session 14 build `fa06c444…`; the Session 15
-release rebuild `9298d820…` of the same 14-patch source reproduced the same
-greedy output hashes in the release smoke matrix.
+(medians with min–max), DSpark on, `DS41_WIDE_SPLIT=1`,
+`DS41_WIDE_PREFILL_ROWS=9216`, `DS41_DS_EXPERT_TOPP=0.60`,
+`DS41_DS_EXPERT_MIN_K=2`, DPM `auto`, server-bound `run_manifest`
+(`provenance_complete=true`). Default `flash` EXL3 profile, served
+`Deepspire-V4.1-Flash-EXL3` (legacy aliases too), raw MicaQuant MRE IQ2_XXS
+drafter, sidecar `59d408df…`, automatic expert cache **84.84 GiB**, disk cache
+on, no construct block, persisted/blended hotness. Raw records:
+`benchmarks/data/20261224-161513..161820-v0.8-default-exl3-*.json`, summary
+`20261224-161842-v0.8-default-exl3-summary.json`, report
+`reports/0031-v0.8-default-exl3-frozen-benchmark.md`.
 
 ### Warm greedy decode (2 warm-up + 6 measured × 128 tokens)
 
-| Workload | Median tok/s | Min–max | Acceptance | Median TTFT | Greedy output SHA-256 prefix |
-| --- | ---: | ---: | ---: | ---: | --- |
-| code | **51.62** | 49.81–51.76 | 88.0% | 1.9 ms | `99f7730d509e…` |
-| prose | **31.60** | 31.17–31.81 | 68.4% | 2.0 ms | `d9f6289a5834…` |
-| reasoning | **44.23** | 42.50–44.98 | 84.1% | 2.2 ms | `44428c7eb02c…` |
+| Workload | Median tok/s | Min–max | Acceptance | Median TTFT | Cold first tok/s | Text hash count |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| code | **52.24** | 49.82–53.09 | 86.5% | 1.7 ms | 33.17 | 1 |
+| prose | **27.86** | 26.63–27.95 | 53.3% | 1.6 ms | 22.07 | **2** |
+| reasoning | **48.45** | 47.87–48.63 | 80.8% | 1.9 ms | 41.11 | 1 |
 
-Warm TTFT reflects component prompt-cache restore (`cached_tokens` 430 / 415 /
-431); cold-first decode in the same run was 37.96 / 25.70 / 35.90 tok/s. All
-measured runs produced identical greedy text hashes.
+Code/reasoning greedy hashes are identical across measured runs; prose shows
+the documented DR-18 EXL3 DSpark-on nondeterminism (2 distinct hashes across 6).
 
 ### Fresh prefill (unique UUID prompt, `cache_prompt: false`, cached_tokens 0)
 
 | Phase / requested content tokens | Actual prompt tokens | Prefill tok/s |
 | --- | ---: | ---: |
-| Cold first request after `/ready` — 8,192 | 8,563 | **1,249.44** |
-| Warm fresh — 4,096 | 4,490 | **1,172.94** |
-| Warm fresh — 8,192 | 8,557 | **1,326.37** |
-| Warm fresh — 16,384 | 16,701 | **1,558.01** |
-| Warm fresh — 32,768 | 32,982 | **1,594.13** |
+| Cold first request after `/ready` — 8,192 | 8,169 | **883.91** |
+| Warm fresh — 4,096 | 4,100 | **954.40** |
+| Warm fresh — 8,192 | 8,169 | **1,241.05** |
+| Warm fresh — 16,384 | 16,313 | **1,319.83** |
+| Warm fresh — 32,768 | 32,598 | **1,366.01** |
 
-Other probes: prompt-cache `repeat-4k` restored all 4,518 tokens (0 prefilled
-warm); 4-turn growing agent chat 1,998 prompt tokens / 143 generated tokens in
-7.95 s = 17.98 tok/s overall (per-turn decode 27.34 / 30.07 / 24.13 / 23.03
-tok/s).
+Other probes: prompt-cache `repeat-4k` restored all 4,127 tokens (0 prefilled
+warm); 4-turn growing agent 737 prompt / 349 generated tokens in 14.545 s =
+23.99 tok/s overall (per-turn decode 27.05 / 23.28 / 27.17 / 30.15 tok/s).
+Load: `load_completed` 22.31 s; expert seed 11,000 of 12,808 from 72.60 GiB in
+15.67 s; host `MemAvailable` 8,938 MiB at load; GTT 103,872/119,883 MiB;
+final 98.7% route hits / 0.92 MiB read per token / 1.88 ms host wait/token.
 
-### Load, memory and first-request behavior
+### Paired matched-cache comparison and IQ2_XXS fallback baseline
 
-- Frozen restart: `load_completed` **16.62 s**; expert seed 11,234 of 11,254
-  experts from 88.60 GiB in 14.25 s (`map=1.05 s`, `read=13.20 s`); host
-  `MemAvailable` 11,135 MiB at load (~11.2 GiB after suite); GTT used 105,152
-  MiB / 119,883 MiB (~14.7 GiB free); expert cache 88.79 GiB allocated, final
-  98.9% route hits / 1.45 MiB read per token / 1.62 ms host wait per token;
-  wide-prefill maps 0.85–2.23 GB transient, zero cache releases.
-- Fresh install without hotness sidecar: first greedy requests code / prose /
-  reasoning **44.20 / 28.45 / 38.85** tok/s = **83.1% / 88.6% / 86.1%** of warm
-  (warm medians 53.18 / 32.10 / 45.11, 3 measured runs, cache_prompt false).
-  Graceful stop wrote a 112,379-byte sidecar; restart first requests were
-  **50.50 / 31.47 / 42.64** tok/s = **95.0% / 98.1% / 94.5%** of those warm
-  medians (97.8% / 99.6% / 96.4% of the frozen warm medians), byte-identical
-  greedy output.
-- Session 15 release smoke on `9298d820…`: fresh-install first greedy requests
-  **44.87 / 29.26 / 40.20** tok/s vs warm medians **54.06 / 32.75 / 46.45**
-  (3 measured) = **83.0% / 89.3% / 86.5%** of warm; sidecar restart first
-  requests **50.97 / 32.63 / 43.45** tok/s = **94.3% / 99.6% / 93.5%** of
-  fresh warm (98.7% / 103.3% / 98.2% of the frozen medians). Health/ready/models/
-  slots, greedy chat (`Paris`), prompt-cache restore (2,506/2,506 cached, 0
-  prefilled), one sampled request, and a live `flash-uncensored` LoRA profile
-  (`/lora-adapters` + HTTP 200) all passed; final state ready via
-  `deepriver-run flash`.
+The S9b paired rerun (`reports/0030-exl3-matched-cache-speed.md`, explicit
+80.00 GiB cache both lanes) measured EXL3 5.2–9.7% slower DSpark-on decode,
+8.3–9.4% slower DSpark-off decode and 10.6–23.9% slower fresh prefill than
+IQ2_XXS; all speed gates still clear. The historical Session 14 frozen records
+(`benchmarks/data/20261222-*-s14-*`) are retained as the **opt-in IQ2_XXS GGUF
+fallback baseline**: code 51.62 / prose 31.60 / reasoning 44.23 tok/s decode;
+cold/warm prefill 1,249.44 / 1,172.94–1,594.13 tok/s; 88.79 GiB cache; 14-patch
+build `fa06c444…` (Session 15 rebuild reproduced hashes).
 
 ## Architecture in five lines
 
 1. Upstream Gufo v0.43.0 at a pinned commit plus the 25-patch fork series; the
    engine kernels and model architecture are upstream work, with local policy,
-   tooling and opt-in EXL3 routed-expert patches in `patches/`.
+   tooling and EXL3 routed-expert patches (default lane since v0.8.0) in
+   `patches/`.
 2. DeepSeek V4.1 Flash 1214: 40 layers, 384 routed experts per layer (all
    preserved, 6 routed + 1 shared per token), 1,048,576-token context.
 3. Embedded IQ4_NL Engram (103.00 GiB, 768,022,850 rows × 144 B) streams from
    the SSD through a persistent worker pool, 256 MiB row cache and read-ahead;
    the external MXFP8 Engram table is only for the non-default `high` profile.
-4. Routed experts stream through a bounded gfx1151 device-page cache (~88–90
-   GiB allocated) seeded by the built-in ranking blended with the persisted
-   routing-hotness sidecar, with 16-worker O_DIRECT burst reads, sub-expert
-   gate/up/down waves and deterministic/router-predicted lookahead.
+4. Routed experts stream through a bounded gfx1151 device-page cache (~84–88
+   GiB typical at 1M context with the EXL3 record set; host-dependent) from the
+   default Mia EXL3 sidecar (or GGUF on opt-in `flash-iq2`), seeded by the
+   built-in ranking blended with the persisted routing-hotness sidecar, with
+   16-worker O_DIRECT burst reads, sub-expert gate/up/down waves and
+   deterministic/router-predicted lookahead.
 5. One HTTP process serves OpenAI and Anthropic compatible APIs on loopback
-   with one session, optional DSpark (MRE IQ2_XXS padded), bounded aliased
-   wide prefill, component prompt cache, request-scoped LoRA and greedy
+   with one session, optional DSpark (raw MicaQuant MRE IQ2_XXS), bounded
+   aliased wide prefill, component prompt cache, request-scoped LoRA and greedy
    lookup shadow views.
 
 ## Optimization campaign outcome (Sessions 1–13)
@@ -210,9 +211,9 @@ Kept in the fork (part of the current 25-patch series):
   row);
 - greedy prompt-lookup shadow views (`zzzzzzzzz-...`);
 - review fixes (`zzzzzzzzzz-...`, see CHANGELOG v0.6.2);
-- opt-in EXL3 routed-expert lane (nine patches: format, manifest, store,
-  kernels, MoE wiring, grouped prefill, tuning, review fixes, quality harness;
-  see `docs/EXL3-PORT.md` and CHANGELOG v0.7.0).
+- EXL3 routed-expert lane, default since v0.8.0 (nine patches: format,
+  manifest, store, kernels, MoE wiring, grouped prefill, tuning, review fixes,
+  quality harness; see `docs/EXL3-PORT.md` and CHANGELOG v0.7.0/v0.8.0).
 
 Rejected after bounded measurement (no engine change kept): tail-balanced
 prefill chunks; Engram dedup; bare wide-cap increases; HC Q8 weight-only;
@@ -249,15 +250,17 @@ decode varies with cache warmth and acceptance.
 
 ## Non-default profiles
 
-`flash` (embedded IQ4_NL Engram) is the supported target and benchmarked
-default profile. `flash-exl3` is the validated **opt-in** EXL3 routed-expert
-lane on the same backbone/host (requires `EXL3_EXPERT_SIDECAR` or
-`--exl3-expert-sidecar`; default lane unchanged when unset). `flash-uncensored`
-adds the optional rank-1 LoRA adapter (runtime test passes; not
-headline-benchmarked). `high`/`high-uncensored` require the external MXFP8
-Engram and are lab/upstream-only. `native*` require a separate lossless Native
-checkpoint and are not validated in this fork release. `turbo` is an upstream
-experimental quantized candidate and is not supported here.
+`flash` is the default EXL3 routed-expert lane on the standard backbone/host
+and requires `EXL3_EXPERT_SIDECAR` or `--exl3-expert-sidecar` (fails closed
+without a verified sidecar); `flash-exl3` is its legacy alias. `flash-iq2`
+(and `flash-iq2-uncensored`) are the explicit opt-in faster/lower-quality
+IQ2_XXS GGUF fallbacks with no Mia pack/sidecar requirement.
+`flash-uncensored` adds the optional rank-1 LoRA adapter to the default EXL3
+lane (runtime LoRA test passes; not headline-benchmarked). `high`/
+`high-uncensored` require the external MXFP8 Engram and are lab/upstream-only.
+`native*` require a separate lossless Native checkpoint and are not validated
+in this fork release. `turbo` is an upstream experimental quantized candidate
+and is not supported here.
 
 ## Repository infrastructure
 

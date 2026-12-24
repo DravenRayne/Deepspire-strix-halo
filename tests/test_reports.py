@@ -17,6 +17,8 @@ REPORT = os.path.join(ROOT, "reports", "0029-exl3-session9-evaluation.md")
 SUMMARY = os.path.join(DATA, "20261223-201500-s9-summary.json")
 S9B_SUMMARY = os.path.join(DATA, "20261224-103114-s9b-summary.json")
 S9B_REPORT = os.path.join(ROOT, "reports", "0030-exl3-matched-cache-speed.md")
+V08_SUMMARY = os.path.join(DATA, "20261224-161842-v0.8-default-exl3-summary.json")
+V08_REPORT = os.path.join(ROOT, "reports", "0031-v0.8-default-exl3-frozen-benchmark.md")
 QUALITY = os.path.join(DATA, "20261223-201500-s9-quality-report.json")
 QUALITY_AB = os.path.join(DATA, "20261223-201500-s9-quality-bf16-vs-fp32.json")
 PANEL_MANIFEST = os.path.join(ROOT, "benchmarks", "quality", "panel", "manifest.json")
@@ -675,6 +677,82 @@ class S9bMatchedCacheTests(unittest.TestCase):
                               "/" + "home" + "/draven",
                               "framework" + "-node-1"):
                 self.assertNotIn(forbidden, text, tag)
+
+
+class V08DefaultExl3Tests(unittest.TestCase):
+    """Consistency checks for the v0.8.0 default EXL3 frozen benchmark."""
+
+    TAGS = (
+        "v0.8-default-exl3-cold-first-prefill",
+        "v0.8-default-exl3-decode",
+        "v0.8-default-exl3-prefill",
+        "v0.8-default-exl3-cache",
+        "v0.8-default-exl3-agent",
+    )
+    BINARY = "d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83"
+    SIDECAR_ID = "59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.summary = load(V08_SUMMARY)
+        with open(V08_REPORT, encoding="utf-8") as f:
+            cls.report = f.read()
+        cls.docs = {}
+        for tag in cls.TAGS:
+            cls.docs[tag] = load(os.path.join(DATA, cls.summary["files"][tag]))
+
+    def test_provenance_and_default_lane(self):
+        self.assertTrue(self.summary["validation"]["provenance_complete_all"])
+        self.assertTrue(self.summary["validation"]["provenance_errors_all_empty"])
+        self.assertTrue(self.summary["validation"]["exl3_sidecar_configured_all"])
+        self.assertEqual(self.summary["validation"]["same_server_pid"], 1)
+        for tag, doc in self.docs.items():
+            manifest = doc["run_manifest"]
+            self.assertEqual(manifest["tag"], tag)
+            self.assertTrue(manifest["provenance_complete"], tag)
+            self.assertEqual(manifest["provenance_errors"], [], tag)
+            self.assertEqual(manifest["server"]["executable_sha256"], self.BINARY)
+            self.assertEqual(manifest["artifacts"]["engine_binary_local_sha256"], self.BINARY)
+            self.assertEqual(manifest["sidecar"]["sidecar_id"], self.SIDECAR_ID)
+            argv = manifest["server"]["argv"]
+            self.assertIn("Deepspire-V4.1-Flash-EXL3", argv)
+            self.assertIn("blackriver-deepriver-flash-1214", argv)
+            self.assertIn("ds-v4.1-flash-1214", argv)
+            self.assertIn("--exl3-expert-sidecar", argv)
+            self.assertEqual(manifest["artifacts"]["model_manifest_sha256"],
+                             self.summary["artifacts"]["model_manifest_sha256"])
+        self.assertEqual(self.summary["frozen_decode"]["code-greedy"]["text_sha256_count"], 1)
+        self.assertEqual(self.summary["frozen_decode"]["reasoning-greedy"]["text_sha256_count"], 1)
+        self.assertEqual(self.summary["frozen_decode"]["prose-greedy"]["text_sha256_count"], 2)
+
+    def test_cache_and_report_numbers(self):
+        self.assertEqual(self.summary["cache"]["warm_cached_tokens"], 4127)
+        self.assertEqual(self.summary["cache"]["warm_prefill_tokens"], 0)
+        self.assertEqual(self.summary["cold_first_prefill"]["cached_tokens"], 0)
+        for rec in self.summary["frozen_prefill"]:
+            self.assertEqual(rec["cached_tokens"], 0)
+        for needle in ("52.24", "27.86", "48.45", "883.91", "954.40",
+                       "1,241.05", "1,319.83", "1,366.01", "84.84",
+                       "23.99", "59d408df"):
+            self.assertIn(needle, self.report)
+
+    def test_raw_records_indexed_and_sanitized(self):
+        index_path = os.path.join(DATA, "index.csv")
+        with open(index_path, newline="", encoding="utf-8") as f:
+            rows = [r for r in csv.DictReader(f)
+                    if r.get("tag", "").startswith("v0.8-default-exl3-")]
+        self.assertEqual({r["tag"] for r in rows}, set(self.TAGS))
+        for tag in self.TAGS:
+            self.assertEqual(sum(1 for r in rows if r["tag"] == tag),
+                             len(self.docs[tag]["records"]), tag)
+            text = json.dumps(self.docs[tag], ensure_ascii=False)
+            for forbidden in ("/" + "srv" + "/models",
+                              "/" + "home" + "/draven",
+                              "framework" + "-node-1"):
+                self.assertNotIn(forbidden, text, tag)
+        summary_text = json.dumps(self.summary, ensure_ascii=False)
+        for forbidden in ("/" + "srv" + "/models", "/" + "home" + "/draven"):
+            self.assertNotIn(forbidden, summary_text)
 
 
 if __name__ == "__main__":

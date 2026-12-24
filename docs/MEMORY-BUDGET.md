@@ -19,7 +19,7 @@ host's `/proc/meminfo`, and the server's own load log. None is a guess.
 | — dense + shared experts + head | 5.88 GiB | device, minus the embedding |
 | — token embedding (row-decoded) | 0.42 GiB | host mapping |
 | Engram table (IQ4_NL) | 103.00 GiB | **never** (row reads) |
-| DSpark drafter | 7.92 GiB | device |
+| DSpark drafter (default pinned MicaQuant MRE IQ2_XXS) | 3.86 GiB file; ~3.98 GiB device | device |
 | Vision projector | 927 MiB (0.91 GiB) | device, lazy |
 
 Expert granularity: 123.00 / (40 x 384) = about **8.2 MiB per expert per
@@ -114,9 +114,12 @@ Constants not derived from a model file:
 With `--exl3-expert-sidecar PATH` (or `DS41_EXL3_SIDECAR`, or
 `EXTRA_ARGS="--exl3-expert-sidecar PATH"`), `tools/memory_budget.py` parses
 and validates the sidecar manifest/bin (fail-closed; missing, malformed, or
-mismatched sidecars are rejected). The launcher also accepts the opt-in
-`EXL3_EXPERT_SIDECAR` config/environment variable and the `flash-exl3`
-profile (which requires the sidecar; see `docs/EXL3-PORT.md` §16). Reporting uses the sidecar's record bytes
+mismatched sidecars are rejected). The default `flash` profile (and legacy
+`flash-exl3` alias) requires `EXL3_EXPERT_SIDECAR` from the local
+overlay/environment or `--exl3-expert-sidecar` and fails closed without it; the
+explicit `flash-iq2` fallback profile suppresses both EXL3 environment
+variables and uses the GGUF routed-expert accounting instead (see
+`docs/EXL3-PORT.md` §16 and §19). Reporting uses the sidecar's record bytes
 (and `records / (layers * experts_per_layer)`) for `routed_experts_gib`,
 `share_of_experts_pct`, `per_expert_bytes`, and `experts_equivalent`, instead
 of the unused GGUF routed tensors.
@@ -158,6 +161,18 @@ The serving headroom
 serving sizes the cache after the sessions allocate it; the 1 GiB covers the
 130 MiB stage-stride delta, record tables and transient slack, and the 512 MiB
 `kExl3WidePrefillMarginBytes` margin is checked at `WidePrefill::Acquire`.
+
+With the default EXL3 lane at 1,048,576-token context on the 128 GB target, the
+resolved expert cache is host-dependent, typically ~84–88 GiB after the EXL3
+record set, chunk scratch, serving headroom and wide margin. The tracked lab
+overlay resolved **~84 GiB** (83.88–84.84 GiB across v0.8.0 dry-run/static
+checks/frozen benchmark, host-memory dependent; about 85% of the 98.72 GiB
+routed records) with a 1 GiB RAM prompt cache and 1 GiB disk-cache budget; a
+4 GiB RAM prompt cache resolves ~82–84 GiB. The S9b
+matched-cache study used an explicit **80.00 GiB** cap on both lanes for a
+paired comparison; treat that as an example cap, not the automatic default.
+The `flash-iq2` fallback computes its larger GGUF routed-expert pool from the
+same formula and typically resolves slightly more cache at the same host room.
 The non-serving `FitExpertCache` path sizes the cache before decoder creation,
 so `expert_store.cpp` reserves 3 GiB (`kExl3Reserve`) for the up-to-2.585 GiB
 scratch plus the stage delta; the planner counts the exact scratch separately

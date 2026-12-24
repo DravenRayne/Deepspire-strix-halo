@@ -11,11 +11,106 @@ Scope note: the inference engine is upstream Gufo (MIT), pinned at commit
 `b4ffa663343bc76d565d554a91a4985e8fe005e7` (version 0.43.0). BlackRiver
 contributes the launcher, preflight, benchmark and validation tooling and the
 base four-patch series; the Deepspire fork adds patch `0005` (optional construct
-hook), the local Strix Halo optimization/tooling patches, the opt-in EXL3
-routed-expert lane and the v0.7.1 review fixes for **25 patches total** in
-`patches/`. The checkpoint is
-AtomicChat's quantization of DeepSeek's model; the optional EXL3 sidecar is
-built offline from the Mia EXL3 pack and is not redistributed.
+hook), the local Strix Halo optimization/tooling patches, the EXL3
+routed-expert lane (default since v0.8.0) and the v0.7.1 review fixes for
+**25 patches total** in `patches/`. The checkpoint is AtomicChat's quantization
+of DeepSeek's model; the EXL3 sidecar is built offline from the Mia EXL3 pack
+and is not redistributed. Entries below v0.8.0 are historical release records
+and describe the opt-in/default semantics of their release.
+
+## [0.8.0] - 2026-12-24 (default EXL3 lane; opt-in IQ2_XXS GGUF fallback)
+
+Release: <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.8.0>
+
+Project focus and default configuration moved to the higher-quality Mia EXL3
+routed-expert lane after the Deepspire/DeepRiver split. The 25-patch engine
+series and `bin/gufo` binary are unchanged
+(`d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`).
+
+### Changed
+- **Default profile is EXL3 (`flash`):** `config/model-profiles.json` has
+  top-level `"default": "flash"` and `flash` now uses `exl3: "sidecar"`,
+  primary served name `Deepspire-V4.1-Flash-EXL3` with legacy aliases
+  `blackriver-deepriver-flash-1214` and `ds-v4.1-flash-1214`. `flash-exl3`
+  remains a hidden legacy compatibility alias. Default EXL3 fails closed with
+  actionable setup/fallback instructions when the sidecar is missing,
+  unreadable or invalid; there is no silent GGUF fallback.
+- **Opt-in GGUF fallback:** `flash-iq2` (`Deepspire-V4.1-Flash-IQ2XXS`, same
+  two legacy aliases, `exl3: "none"`) and `flash-iq2-uncensored` replace the
+  old IQ2_XXS primary role. `flash-uncensored` is now the EXL3 lane + LoRA.
+  Named `flash-iq2` profiles suppress global `EXL3_EXPERT_SIDECAR` /
+  `DS41_EXL3_SIDECAR` and pass preflight `--disable-exl3`; explicit
+  `--exl3-expert-sidecar` / `EXTRA_ARGS` still opts in.
+- **Deterministic default profile resolution:** bare `./start.sh` applies
+  `DEEPRIVER_DEFAULT_PROFILE` (tracked default `flash`, built-in fallback
+  `flash`); `none`/`off` disables implicit profile application for custom
+  configs; `--profile ID` always wins. `--list-profiles` adds a `default`
+  column; `--print-config` prints served aliases and the routed-expert lane.
+- **Served names/aliases:** profiles support multiple aliases; both target
+  profiles retain `blackriver-deepriver-flash-1214` and `ds-v4.1-flash-1214`.
+- **Getting Started / provisioning:** new `scripts/setup-models.sh` (pinned
+  AtomicChat IQ2_XXS base + vision, pinned raw MicaQuant MRE IQ2_XXS DSpark
+  drafter, Mia EXL3 source pack, local sidecar build + full verify, disk check,
+  idempotent skip, `--download-only`, `--skip-download`, `--skip-sidecar-build`,
+  `--keep-source`, `--write-config`, `--dry-run`); README §3 documents the
+  one-command and exact manual flows, overlay block, smoke test, disk plan
+  (~445 GiB peak / ~335 GiB steady / ~236 GiB fallback-only), and fallback.
+  README Getting Started is the node-zero entry point; INSTALLATION links to it.
+- **Drafter assets:** `config/model-manifest.json` pins the raw MicaQuant MRE
+  IQ2_XXS drafter (`DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf`,
+  4,139,505,728 B, SHA-256 `7e530a85…`) and records EXL3 source/sidecar
+  identity. The standalone engine needs no sparse padding (the old
+  8,506,279,680-byte padded copy was only for a retired external launcher size
+  guard). `config/deepriver.local.env.example` is EXL3-primary.
+- **Docs/tests:** README, OPERATIONS, INSTALLATION, MEMORY-BUDGET,
+  KNOWN_ISSUES (DR-18 rewrite + DR-21 provisioning), VALIDATION §25,
+  BENCHMARKING §0, EXL3-PORT §19, ARCHITECTURE, BUILD, STRIX-HALO,
+  PROJECT_STATUS, CHANGELOG, `benchmarks/data/README.md` reframed for default
+  EXL3 + opt-in IQ2_XXS; `tests/test_tools.py` adds default/explicit EXL3
+  fail-closed, default profile resolution/opt-out, served names/aliases,
+  `flash-iq2` suppression, legacy alias, `--list-profiles` marker and setup
+  helper tests. Historical S14 frozen records are relabelled as the opt-in
+  IQ2_XXS baseline; a fresh frozen default EXL3 suite/report was recorded at
+  the default resolved cache (see Measured and
+  `docs/2026-12-24-deepriver-v0.8.0-default-exl3-release.md`).
+
+### Measured (fresh default EXL3 frozen suite, 2026-12-24)
+- Default `flash` EXL3 lane on unchanged 25-patch binary `d85c720f…`, automatic
+  84.84 GiB cache, served `Deepspire-V4.1-Flash-EXL3`, no construct block:
+  warm DSpark decode medians **52.24 / 27.86 / 48.45 tok/s** code/prose/
+  reasoning (min–max 49.82–53.09 / 26.63–27.95 / 47.87–48.63; acceptance
+  86.5 / 53.3 / 80.8%); cold-first decode 33.17 / 22.07 / 41.11 tok/s.
+- Fresh prefill cold-first/warm: **883.91 / 954.40 / 1,241.05 / 1,319.83 /
+  1,366.01 tok/s** at 8K cold and 4K/8K/16K/32K warm (all cached=0).
+- Prompt cache `repeat-4k`: 4,127/4,127 warm cached; 4-turn agent 737 prompt /
+  349 generated in 14.545 s = 23.99 tok/s; load 22.31 s, seed 11,000/12,808
+  experts from 72.60 GiB in 15.67 s; 84.84 GiB allocated; 98.7% route hits.
+- Code/reasoning greedy hashes deterministic; prose produced 2 distinct greedy
+  text hashes across 6 measured runs (DR-18 EXL3 DSpark-on nondeterminism
+  remains; S9b saw 4). Raw records/summary in `benchmarks/data/20261224-*v0.8-default-exl3-*.json`;
+  report `reports/0031-v0.8-default-exl3-frozen-benchmark.md`.
+- Benchmark framing: Session 14 frozen records relabelled as the **opt-in
+  IQ2_XXS GGUF fallback baseline**; S9b matched-cache paired study remains the
+  paired speed comparison (EXL3 5.2–9.7% slower DSpark-on decode, 8.3–9.4%
+  slower DSpark-off, 10.6–23.9% slower prefill; all speed gates clear).
+
+### Validation
+- `scripts/check-static.sh`, `scripts/check-publication.sh`,
+  `scripts/check-publication.sh --history`; all Python/loader suites
+  (`tests/test_tools.py`, `test_benchmarks.py`, `test_reports.py`,
+  `test_exl3_ref.py`, `test_exl3_sidecar.py`, `test_quality_tools.py`).
+- Launcher matrix: default EXL3 dry-run/print-config -> `routed experts EXL3
+  sidecar ...`, served primary/aliases; missing/invalid sidecar fail-closed
+  with setup/fallback hint; `flash-iq2` dry-run GGUF with global EXL3 env
+  suppressed; legacy `flash-exl3`; default resolution via
+  `DEEPRIVER_DEFAULT_PROFILE` and `none` opt-out.
+- Live default EXL3 smoke on the lab host with raw MicaQuant drafter:
+  `/ready`, `/v1/models` lists `Deepspire-V4.1-Flash-EXL3` plus both aliases,
+  greedy `Paris` via primary and `ds-v4.1-flash-1214` alias, clean `./stop.sh`.
+- Setup helper run against lab assets (`--skip-download --keep-source`):
+  base/vision/drafter manifest sizes, drafter SHA-256, `model_compat_check.py`
+  and full 15,360-record sidecar verify passed; existing sidecar skipped build.
+- Release record: `docs/2026-12-24-deepriver-v0.8.0-default-exl3-release.md`.
 
 ## [0.7.2] - 2026-12-24 (cleanup: sanitized history, rebuilt sidecar, matched-cache S9b rerun)
 

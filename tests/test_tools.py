@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import types
+from pathlib import Path
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "tools"))
@@ -312,7 +313,16 @@ def test_list_profiles_no_spurious_errors():
               "--list-profiles emits no ERR-trap messages")
         check("flash" in result.stdout, "--list-profiles prints the profile table")
         check("flash-exl3" in result.stdout,
-              "--list-profiles includes the opt-in EXL3 profile")
+              "--list-profiles includes the legacy EXL3 alias")
+        flash_row = [line for line in result.stdout.splitlines()
+                     if line.startswith("flash ")]
+        check(flash_row and flash_row[0].split()[1] == "yes" and
+              "Deepspire-V4.1-Flash-EXL3" in flash_row[0],
+              "--list-profiles marks flash as the default EXL3 profile")
+        iq2_row = [line for line in result.stdout.splitlines()
+                   if line.startswith("flash-iq2 ")]
+        check(iq2_row and "Deepspire-V4.1-Flash-IQ2XXS" in iq2_row[0],
+              "--list-profiles names the flash-iq2 fallback")
 
 
 def test_exl3_launcher_profile_and_sidecar():
@@ -347,6 +357,8 @@ for i, token in enumerate(args):
         exl3 = token.split("=", 1)[1]
 with open(os.environ["STUB_PREFLIGHT_ARGS"], "w", encoding="utf-8") as f:
     f.write("\\n".join(args))
+    for key in ("EXL3_EXPERT_SIDECAR", "DS41_EXL3_SIDECAR"):
+        f.write(f"\\nenv:{key}={os.environ.get(key, '')}")
 print(json.dumps({
     "ok": True,
     "config": {
@@ -382,20 +394,22 @@ print(json.dumps({
                    'DSPARK_ENABLED=0\nVISION_ENABLED=0\n'
                    'MEMORY_PROFILE=maximum\n'
                    'CACHE_RAM_BYTES=1073741824\n'
-                   'CACHE_DISK_BYTES=34359738368\n')
+                   'CACHE_DISK_BYTES=34359738368\n'
+                   'SERVED_MODEL_NAME=raw-config-model\n')
         env = os.environ.copy()
         env["STUB_PREFLIGHT_ARGS"] = args_file
         env.pop("DS41_EXL3_SIDECAR", None)
         env.pop("EXL3_EXPERT_SIDECAR", None)
+        env.pop("DEEPRIVER_DEFAULT_PROFILE", None)
 
-        def run(*args, extra_env=None):
+        def run(*args, extra_env=None, cfg=config):
             run_env = dict(env)
             if extra_env:
                 run_env.update(extra_env)
             if os.path.exists(args_file):
                 os.unlink(args_file)
             result = subprocess.run(
-                ["bash", os.path.join(proj, "start.sh"), "--config", config,
+                ["bash", os.path.join(proj, "start.sh"), "--config", cfg,
                  "--print-config", *args],
                 capture_output=True, text=True, timeout=20, env=run_env)
             recorded = []
@@ -403,69 +417,144 @@ print(json.dumps({
                 recorded = open(args_file, encoding="utf-8").read().splitlines()
             return result, recorded
 
+        result, _ = run()
+        check(result.returncode != 0 and
+              "needs a verified EXL3 routed-expert sidecar" in result.stderr,
+              "bare default start fails closed without a sidecar")
+        check("scripts/setup-models.sh" in result.stderr and
+              "--profile flash-iq2" in result.stderr,
+              "missing-sidecar failure gives setup and fallback instructions")
+
+        result, _ = run("--profile", "flash")
+        check(result.returncode != 0 and
+              "needs a verified EXL3 routed-expert sidecar" in result.stderr,
+              "default flash EXL3 profile fails closed without a sidecar")
+
         result, _ = run("--profile", "flash-exl3")
         check(result.returncode != 0 and
-              "needs the EXL3 routed-expert sidecar" in result.stderr,
-              "flash-exl3 profile fails closed without a sidecar")
+              "needs a verified EXL3 routed-expert sidecar" in result.stderr,
+              "legacy flash-exl3 alias fails closed without a sidecar")
+
+        result, recorded = run(extra_env={"EXL3_EXPERT_SIDECAR": sidecar})
+        check(result.returncode == 0,
+              "bare default start launches EXL3 with a sidecar")
+        check(f"EXL3 sidecar {sidecar}" in result.stdout,
+              "print-config reports the default EXL3 lane")
+        check("served model      Deepspire-V4.1-Flash-EXL3" in result.stdout,
+              "default profile uses the new EXL3 served name")
+        check("blackriver-deepriver-flash-1214" in result.stdout and
+              "ds-v4.1-flash-1214" in result.stdout,
+              "default profile keeps both legacy served aliases")
+        check("--exl3-expert-sidecar" in recorded and sidecar in recorded,
+              "default launcher forwards the resolved sidecar to preflight")
+
+        result, recorded = run("--profile", "flash-iq2",
+                               extra_env={"EXL3_EXPERT_SIDECAR": sidecar,
+                                          "DS41_EXL3_SIDECAR": sidecar})
+        check(result.returncode == 0, "flash-iq2 fallback starts")
+        check("GGUF (streamed IQ2_XXS)" in result.stdout,
+              "flash-iq2 stays on the GGUF lane")
+        check("served model      Deepspire-V4.1-Flash-IQ2XXS" in result.stdout,
+              "flash-iq2 uses the new fallback served name")
+        check("--exl3-expert-sidecar" not in recorded,
+              "flash-iq2 omits the sidecar from preflight")
+        check("--disable-exl3" in recorded,
+              "flash-iq2 tells preflight to suppress global EXL3 env")
+        check(not any(line.startswith("env:EXL3_EXPERT_SIDECAR=") and
+                      line != "env:EXL3_EXPERT_SIDECAR=" for line in recorded) and
+              not any(line.startswith("env:DS41_EXL3_SIDECAR=") and
+                      line != "env:DS41_EXL3_SIDECAR=" for line in recorded),
+              "flash-iq2 scrubs both EXL3 sidecar env variables")
+
+        result, recorded = run("--profile", "flash-iq2",
+                               "--exl3-expert-sidecar", sidecar,
+                               extra_env={"EXL3_EXPERT_SIDECAR": sidecar})
+        check(result.returncode == 0 and
+              "EXL3 sidecar " + sidecar in result.stdout and
+              sidecar in recorded,
+              "explicit launcher flag opts flash-iq2 into EXL3")
+        check("--disable-exl3" not in recorded,
+              "explicit sidecar on flash-iq2 is not suppressed")
 
         result, recorded = run("--profile", "flash-exl3",
                                extra_env={"EXL3_EXPERT_SIDECAR": sidecar})
-        check(result.returncode == 0, "flash-exl3 profile launches with sidecar")
-        check(f"EXL3 sidecar {sidecar}" in result.stdout,
-              "print-config reports the EXL3 lane")
-        check("--exl3-expert-sidecar" in recorded and sidecar in recorded,
-              "launcher forwards the resolved sidecar to preflight")
+        check(result.returncode == 0 and
+              "EXL3 sidecar " + sidecar in result.stdout,
+              "legacy flash-exl3 profile launches with sidecar")
 
-        result, recorded = run("--profile", "flash",
+        # DEEPRIVER_DEFAULT_PROFILE can change or disable the implicit profile.
+        cfg_iq2 = os.path.join(proj, "config", "iq2-default.env")
+        write_file(cfg_iq2,
+                   Path(config).read_text(encoding="utf-8") +
+                   "DEEPRIVER_DEFAULT_PROFILE=flash-iq2\n")
+        result, recorded = run(cfg=cfg_iq2,
                                extra_env={"EXL3_EXPERT_SIDECAR": sidecar})
-        check(result.returncode == 0, "non-EXL3 profile still starts")
-        check("GGUF (streamed IQ2_XXS)" in result.stdout,
-              "non-EXL3 profile ignores a global EXL3 sidecar setting")
-        check("--exl3-expert-sidecar" not in recorded,
-              "non-EXL3 profile omits the sidecar from preflight")
+        check(result.returncode == 0 and
+              "GGUF (streamed IQ2_XXS)" in result.stdout and
+              "Deepspire-V4.1-Flash-IQ2XXS" in result.stdout,
+              "DEEPRIVER_DEFAULT_PROFILE=flash-iq2 changes the bare default")
+        check("--disable-exl3" in recorded,
+              "flash-iq2 default suppresses global EXL3 env")
 
-        result, recorded = run("--profile", "flash",
-                               "--exl3-expert-sidecar", sidecar)
-        check(result.returncode == 0,
-              "explicit launcher flag opts into EXL3 on any mixed profile")
-        check(sidecar in recorded,
-              "explicit launcher flag reaches preflight")
+        cfg_none = os.path.join(proj, "config", "raw-default.env")
+        write_file(cfg_none,
+                   Path(config).read_text(encoding="utf-8") +
+                   "DEEPRIVER_DEFAULT_PROFILE=none\n")
+        result, recorded = run(cfg=cfg_none)
+        check(result.returncode == 0 and
+              "served model      raw-config-model" in result.stdout and
+              "GGUF (streamed IQ2_XXS)" in result.stdout,
+              "DEEPRIVER_DEFAULT_PROFILE=none keeps the legacy raw config lane")
 
         # EXTRA_ARGS is read from configuration, not from this environment.
         with open(config, "a", encoding="utf-8") as f:
             f.write(f'EXTRA_ARGS=\'--exl3-expert-sidecar "{sidecar}"\'\n')
-        result, recorded = run("--profile", "flash-exl3",
-                               extra_env={"EXL3_EXPERT_SIDECAR": sidecar})
-        check(result.returncode == 0,
-              "EXTRA_ARGS sidecar works with the EXL3 profile")
-        check(sidecar in recorded,
-              "EXTRA_ARGS sidecar reaches preflight")
+        result, recorded = run(extra_env={"EXL3_EXPERT_SIDECAR": sidecar})
+        check(result.returncode == 0 and sidecar in recorded,
+              "EXTRA_ARGS sidecar works with the default EXL3 profile")
         result, _ = run("--exl3-expert-sidecar", sidecar)
         check(result.returncode != 0,
               "duplicate CLI and EXTRA_ARGS sidecar paths are rejected")
         check("both on the start.sh command line and in EXTRA_ARGS" in result.stderr,
               "duplicate sidecar error explains the conflict")
 
-        # --list-profiles marks flash-exl3 available only when the sidecar
-        # manifest exists.
+        # --list-profiles marks the default profile and EXL3 availability.
         env_with = dict(env)
         env_with["EXL3_EXPERT_SIDECAR"] = sidecar
         listed = subprocess.run(
             ["bash", os.path.join(proj, "start.sh"), "--list-profiles"],
             capture_output=True, text=True, timeout=20, env=env_with)
-        row = [line for line in listed.stdout.splitlines()
-               if line.startswith("flash-exl3 ")]
-        check(listed.returncode == 0 and row and " sidecar " in row[0] and " yes " in row[0],
-              "--list-profiles marks flash-exl3 available with a sidecar")
+        flash_rows = [line for line in listed.stdout.splitlines()
+                      if line.startswith("flash ")]
+        legacy_rows = [line for line in listed.stdout.splitlines()
+                       if line.startswith("flash-exl3 ")]
+        iq2_rows = [line for line in listed.stdout.splitlines()
+                    if line.startswith("flash-iq2 ")]
+        check(listed.returncode == 0 and flash_rows and
+              flash_rows[0].split()[1] == "yes" and
+              " sidecar " in flash_rows[0] and " yes " in flash_rows[0],
+              "--list-profiles marks flash default/EXL3 available with a sidecar")
+        check(legacy_rows and " sidecar " in legacy_rows[0] and
+              " yes " in legacy_rows[0],
+              "--list-profiles marks legacy flash-exl3 available with a sidecar")
+        check(iq2_rows and " yes " in iq2_rows[0],
+              "--list-profiles marks flash-iq2 available without EXL3")
         listed = subprocess.run(
             ["bash", os.path.join(proj, "start.sh"), "--list-profiles"],
             capture_output=True, text=True, timeout=20, env=env)
-        row = [line for line in listed.stdout.splitlines()
-               if line.startswith("flash-exl3 ")]
-        check(row and " NO " in row[0] and
+        flash_rows = [line for line in listed.stdout.splitlines()
+                      if line.startswith("flash ")]
+        legacy_rows = [line for line in listed.stdout.splitlines()
+                       if line.startswith("flash-exl3 ")]
+        iq2_rows = [line for line in listed.stdout.splitlines()
+                    if line.startswith("flash-iq2 ")]
+        check(flash_rows and " NO " in flash_rows[0] and
               "needs EXL3_EXPERT_SIDECAR" in listed.stdout,
-              "--list-profiles marks flash-exl3 unavailable without a sidecar")
-
+              "--list-profiles marks flash unavailable without a sidecar")
+        check(legacy_rows and " NO " in legacy_rows[0],
+              "--list-profiles marks legacy flash-exl3 unavailable without a sidecar")
+        check(iq2_rows and " yes " in iq2_rows[0],
+              "--list-profiles keeps flash-iq2 available without EXL3")
 
 def test_bench_stream_retains_reasoning():
     import bench as harness
@@ -1664,19 +1753,26 @@ def test_launcher_real_preflight_lane_selection():
             ("both", {"EXL3_EXPERT_SIDECAR": "/nonexistent/exl3-a",
                       "DS41_EXL3_SIDECAR": "/nonexistent/exl3-b"}),
         ]
+        result = subprocess.run(
+            ["bash", os.path.join(proj, "start.sh"), "--config", cfg,
+             "--print-config"],
+            capture_output=True, text=True, timeout=60, env=env)
+        check(result.returncode != 0 and
+              "needs a verified EXL3 routed-expert sidecar" in result.stderr,
+              "real preflight path fails closed for bare default without sidecar")
         for label, overrides in sidecar_combos:
             run_env = dict(env)
             run_env.update(overrides)
             result = subprocess.run(
                 ["bash", os.path.join(proj, "start.sh"), "--config", cfg,
-                 "--profile", "flash", "--print-config"],
+                 "--profile", "flash-iq2", "--print-config"],
                 capture_output=True, text=True, timeout=60, env=run_env)
             check(result.returncode == 0,
-                  f"named non-EXL3 profile passes real preflight ({label})")
+                  f"named non-EXL3 fallback profile passes real preflight ({label})")
             check("GGUF (streamed IQ2_XXS)" in result.stdout,
-                  f"named non-EXL3 profile stays on the GGUF lane ({label})")
+                  f"named non-EXL3 fallback stays on the GGUF lane ({label})")
             check("EXL3 sidecar" not in result.stdout,
-                  f"named non-EXL3 print-config has no EXL3 lane ({label})")
+                  f"named non-EXL3 fallback print-config has no EXL3 lane ({label})")
             pre_json = os.path.join(tmp, "run", "preflight.json")
             if os.path.exists(pre_json):
                 doc = json.load(open(pre_json, encoding="utf-8"))
@@ -1743,6 +1839,7 @@ def test_launcher_numeric_duplicates_and_validation():
         cfg = os.path.join(proj, "config", "deepriver.env")
         write_file(cfg,
                    f'MODEL_ROOT="{tmp}"\nFIRST_SHARD="{shard}"\n'
+                   'DEEPRIVER_DEFAULT_PROFILE=none\n'
                    'DSPARK_ENABLED=0\nVISION_ENABLED=0\n'
                    'MEMORY_PROFILE=maximum\n'
                    'CONTEXT=0512\nPREFILL_BATCH=0016\n'
@@ -1792,6 +1889,7 @@ def test_launcher_numeric_duplicates_and_validation():
         for bad in ("8", "15", "2050", "4095", "08"):
             bad_cfg = os.path.join(tmp, f"bad-pre-{bad}.env")
             write_file(bad_cfg, f'MODEL_ROOT="{tmp}"\nFIRST_SHARD="{shard}"\n'
+                       'DEEPRIVER_DEFAULT_PROFILE=none\n'
                        f'PREFILL_BATCH={bad}\n')
             result, recorded, _ = run(cfg_path=bad_cfg)
             check(result.returncode != 0 and not recorded and
@@ -1800,6 +1898,7 @@ def test_launcher_numeric_duplicates_and_validation():
         for bad in ("0", "000", "abc"):
             bad_cfg = os.path.join(tmp, f"bad-cache-{bad}.env")
             write_file(bad_cfg, f'MODEL_ROOT="{tmp}"\nFIRST_SHARD="{shard}"\n'
+                       'DEEPRIVER_DEFAULT_PROFILE=none\n'
                        f'EXPERT_CACHE_BYTES={bad}\n')
             result, recorded, _ = run(cfg_path=bad_cfg)
             check(result.returncode != 0 and not recorded and
@@ -1807,6 +1906,7 @@ def test_launcher_numeric_duplicates_and_validation():
                   f"EXPERT_CACHE_BYTES={bad} rejected before preflight")
         bad_cfg = os.path.join(tmp, "bad-ram.env")
         write_file(bad_cfg, f'MODEL_ROOT="{tmp}"\nFIRST_SHARD="{shard}"\n'
+                   'DEEPRIVER_DEFAULT_PROFILE=none\n'
                    'CACHE_RAM_BYTES=bogus\n')
         result, recorded, _ = run(cfg_path=bad_cfg)
         check(result.returncode != 0 and not recorded and
@@ -1815,6 +1915,7 @@ def test_launcher_numeric_duplicates_and_validation():
         for idx, disabled in enumerate(("off", "none", "0", "000")):
             dis_cfg = os.path.join(tmp, f"ram-{idx}.env")
             write_file(dis_cfg, f'MODEL_ROOT="{tmp}"\nFIRST_SHARD="{shard}"\n'
+                       'DEEPRIVER_DEFAULT_PROFILE=none\n'
                        f'CACHE_RAM_BYTES={disabled}\n')
             result, recorded, env_lines = run(cfg_path=dis_cfg)
             check(result.returncode == 0 and
@@ -1822,6 +1923,7 @@ def test_launcher_numeric_duplicates_and_validation():
                   f"CACHE_RAM_BYTES={disabled} normalized to off")
         dup_cfg = os.path.join(tmp, "dup-context.env")
         write_file(dup_cfg, f'MODEL_ROOT="{tmp}"\nFIRST_SHARD="{shard}"\n'
+                   'DEEPRIVER_DEFAULT_PROFILE=none\n'
                    "EXTRA_ARGS='--context 32768'\n")
         result, recorded, _ = run(cfg_path=dup_cfg)
         check(result.returncode != 0 and not recorded and
@@ -1830,11 +1932,77 @@ def test_launcher_numeric_duplicates_and_validation():
               "EXTRA_ARGS duplicate generated option rejected before preflight")
         dup2_cfg = os.path.join(tmp, "dup-extra.env")
         write_file(dup2_cfg, f'MODEL_ROOT="{tmp}"\nFIRST_SHARD="{shard}"\n'
+                   'DEEPRIVER_DEFAULT_PROFILE=none\n'
                    "EXTRA_ARGS='--temperature 1 --temperature 2'\n")
         result, recorded, _ = run(cfg_path=dup2_cfg)
         check(result.returncode != 0 and not recorded and
               "EXTRA_ARGS repeats option --temperature" in result.stderr,
               "duplicate options within EXTRA_ARGS rejected before preflight")
+
+
+def test_setup_models_script_help_dry_run_and_errors():
+    script = os.path.join(ROOT, "scripts", "setup-models.sh")
+    result = subprocess.run(["bash", script, "--help"],
+                            capture_output=True, text=True, timeout=20)
+    check(result.returncode == 0, "setup-models --help succeeds")
+    for flag in ("--models-dir", "--download-only", "--skip-download",
+                 "--skip-sidecar-build", "--keep-source", "--write-config",
+                 "--dry-run"):
+        check(flag in result.stdout, f"setup-models help documents {flag}")
+    with tempfile.TemporaryDirectory() as tmp:
+        models = os.path.join(tmp, "models")
+        result = subprocess.run(
+            ["bash", script, "--models-dir", models, "--dry-run"],
+            capture_output=True, text=True, timeout=20)
+        check(result.returncode == 0,
+              "setup-models --dry-run succeeds on an empty models root")
+        check(not os.path.exists(models),
+              "setup-models --dry-run creates nothing")
+        check("AtomicChat" in result.stdout and "MicaQuant" in result.stdout and
+              "Mia-AiLab" in result.stdout,
+              "setup-models plan names the pinned asset sources")
+        check("EXL3_EXPERT_SIDECAR=" in result.stdout and
+              "DSPARK_MODEL=" in result.stdout and
+              "DSpark-MRE-IQ2_XXS.gguf" in result.stdout,
+              "setup-models dry-run prints the raw-drafter overlay block")
+        result = subprocess.run(
+            ["bash", script, "--models-dir", models, "--skip-download",
+             "--download-only"],
+            capture_output=True, text=True, timeout=20)
+        check(result.returncode != 0 and "missing" in result.stderr,
+              "setup-models fails clearly when --skip-download has no assets")
+        result = subprocess.run(
+            ["bash", script, "--bogus-flag"],
+            capture_output=True, text=True, timeout=20)
+        check(result.returncode == 2, "setup-models rejects unknown options")
+
+
+def test_default_profile_help_and_docs_contract():
+    result = subprocess.run(
+        ["bash", os.path.join(ROOT, "start.sh"), "--help"],
+        capture_output=True, text=True, timeout=20)
+    check(result.returncode == 0, "start.sh --help succeeds")
+    check("Default profile: flash" in result.stdout and
+          "--profile flash-iq2" in result.stdout,
+          "start.sh help documents the default EXL3 lane and IQ2 fallback")
+    doc = json.load(open(os.path.join(ROOT, "config", "model-profiles.json"),
+                         encoding="utf-8"))
+    check(doc.get("default") == "flash", "profile table default is flash")
+    by_id = {p["id"]: p for p in doc["profiles"]}
+    check(by_id["flash"].get("exl3") == "sidecar",
+          "flash profile is the EXL3 sidecar lane")
+    check(by_id["flash-iq2"].get("exl3") == "none",
+          "flash-iq2 is the GGUF fallback lane")
+    check(by_id["flash-exl3"].get("legacy") is True,
+          "flash-exl3 is marked a legacy alias")
+    for ident in ("flash", "flash-iq2", "flash-uncensored", "flash-iq2-uncensored"):
+        aliases = by_id[ident].get("aliases", [])
+        check("blackriver-deepriver-flash-1214" in aliases and
+              "ds-v4.1-flash-1214" in aliases,
+              f"{ident} keeps both legacy served aliases")
+        check(by_id[ident]["name"].startswith("Deepspire-"),
+              f"{ident} uses the Deepspire served name prefix")
+
 
 
 def main():
@@ -1878,6 +2046,8 @@ def main():
         test_memory_budget_auto_ram_budget,
         test_launcher_real_preflight_lane_selection,
         test_launcher_numeric_duplicates_and_validation,
+        test_setup_models_script_help_dry_run_and_errors,
+        test_default_profile_help_and_docs_contract,
         test_quality_panel_manifest_frozen,
     ]
     for test in tests:

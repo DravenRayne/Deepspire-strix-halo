@@ -1,12 +1,18 @@
 {
   "schema": "deepriver-model-profiles-v1",
+  "default": "flash",
   "comment": [
     "Profiles are UI presets, not downloads: each names a backbone, an Engram table,",
     "an optional adapter, and a fixed context window where the profile is a distinct",
     "configuration. Nothing here names a file: the launcher resolves engram=external",
     "to ENGRAM_PATH and adapter=<id> to ADAPTER_<ID>_PATH, both of which the site",
     "configuration sets or the launcher derives from the checkpoint layout.",
-    "exl3=sidecar resolves EXL3_EXPERT_SIDECAR and fails closed when it is unset.",
+    "Default lane: flash is the EXL3 routed-expert lane (exl3=sidecar). It resolves",
+    "EXL3_EXPERT_SIDECAR and fails closed when the sidecar is missing or invalid; it",
+    "never falls back silently to GGUF. flash-exl3 is kept as a legacy alias.",
+    "flash-iq2 (and flash-iq2-uncensored) are the explicit opt-in IQ2_XXS GGUF",
+    "fallback: faster, lower quality, no Mia pack or sidecar required.",
+    "aliases are additional served model IDs accepted beside the primary name.",
     "'validated' states what has actually been measured, not what is intended.",
     "group/label/summary explain the choices in the Workspace card. Profiles marked",
     "legacy or experimental stay available to the CLI but are hidden from the picker."
@@ -14,51 +20,99 @@
   "profiles": [
     {
       "id": "flash",
-      "name": "DeepRiver-V4.1-Flash",
-      "alias": "blackriver-deepriver-flash-1214",
-      "engram": "embedded",
-      "adapter": "none",
-      "speculative": true,
-      "validated": "v0.5 Gufo 0.43.0: load and feature suite 10/10 (chat/stream/reasoning/tools/vision/Anthropic/cache); profile benchmark recorded 2026-12-18",
-      "notes": "The shipped configuration: the checkpoint's own IQ4_NL table.",
-      "backbone": "mixed",
-      "group": "Standard backbone (quantized, smaller)",
-      "label": "Flash — built-in IQ4_NL Engram",
-      "summary": "Standard quantized backbone with the built-in IQ4_NL Engram, no adapter. Choose 256K or 1M context below."
-    },
-    {
-      "id": "flash-uncensored",
-      "name": "DeepRiver-V4.1-Flash-Uncensored",
-      "alias": "blackriver-deepriver-flash-1214",
-      "engram": "embedded",
-      "adapter": "uncensored",
-      "speculative": true,
-      "validated": "v0.5: request-scoped LoRA validated on Native (multi-ID, scales, cache isolation, streaming, concurrency); start.sh passes the profile adapter via --lora",
-      "notes": "IQ4_NL Engram plus the rank-1 AtomicChat adapter at strength 1.",
-      "backbone": "mixed",
-      "group": "Standard backbone (quantized, smaller)",
-      "label": "Flash Uncensored — built-in Engram + LoRA",
-      "summary": "Standard quantized backbone with the built-in IQ4_NL Engram plus the AtomicChat LoRA adapter. Choose 256K or 1M context below."
-    },
-    {
-      "id": "flash-exl3",
-      "name": "DeepRiver-V4.1-Flash-EXL3",
-      "alias": "blackriver-deepriver-flash-1214",
+      "default": true,
+      "name": "Deepspire-V4.1-Flash-EXL3",
+      "aliases": [
+        "blackriver-deepriver-flash-1214",
+        "ds-v4.1-flash-1214"
+      ],
       "engram": "embedded",
       "adapter": "none",
       "speculative": true,
       "exl3": "sidecar",
-      "validated": "v0.7.1 EXL3 opt-in lane: clean S9 frozen panel 32 docs / 8,192 transitions NLL 0.76145 (PPL 2.141) vs IQ2_XXS 0.77617 (2.173), preliminary (1.16 block SE; document bootstrap 95% CI includes zero); warm DSpark decode 55.53/30.98/48.35 tok/s code/prose/reasoning (cache budgets differed between lanes; see S9 report); cold 16K prefill 1,295 tok/s; clean S10 launcher dry-run/smoke; ctest clean run 22 passed, 2 asset-gated skipped (both passed with local assets)",
-      "notes": "Opt-in EXL3 routed-expert lane on the standard quantized backbone: same GGUF dense/shared/router/head/embedded IQ4_NL Engram/DSpark/vision, but routed experts stream from the Mia 1.55 bpw mul1 sidecar (40 layers x 384 experts, 98.72 GiB, 10 record size classes, 4 KiB aligned). Requires EXL3_EXPERT_SIDECAR (or --exl3-expert-sidecar). No TP2, expert tails or routing trace; dense/MTP remain GGUF.",
+      "validated": "v0.7.1 EXL3 lane, now the default in v0.8.0: S9 frozen held-out panel 32 docs / 8,192 transitions NLL 0.76145 (PPL 2.141) vs IQ2_XXS 0.77617 (2.173), preliminary (1.16 block SE; document bootstrap 95% CI includes zero); S9b matched 80.00 GiB cache paired rerun: warm DSpark decode 51.92/26.90/49.25 tok/s code/prose/reasoning vs IQ2_XXS 57.48/28.37/52.12 (-5.2% to -9.7%), DSpark-off 22.36/22.62/22.47 (-8.3% to -9.4%), fresh prefill 1,226.96 cold / 1,330.41 warm tok/s at 16K (-10.6% to -23.9%); S10 launcher dry-run/smoke; greedy Paris smoke.",
+      "notes": "Default EXL3 routed-expert lane on the standard quantized backbone: same GGUF dense/shared/router/head/embedded IQ4_NL Engram/DSpark/vision, but routed experts stream from the Mia 1.55 bpw mul1 sidecar (40 layers x 384 experts, 98.72 GiB, 10 record size classes, 4 KiB aligned). Fails closed when EXL3_EXPERT_SIDECAR / --exl3-expert-sidecar is missing or invalid; no silent GGUF fallback. No TP2, expert tails or routing trace; dense/MTP remain GGUF; EXL3 DSpark-on prose greedy hash nondeterminism is tracked (DR-18).",
       "backbone": "mixed",
-      "group": "EXL3 quality lane (opt-in)",
-      "label": "Flash EXL3 — Mia 1.55 bpw routed experts (opt-in)",
-      "summary": "Opt-in EXL3 quality lane on the standard quantized backbone: same dense, Engram, DSpark and vision; routed experts come from the Mia 1.55 bpw EXL3 sidecar. Narrowly better held-out NLL/PPL than IQ2_XXS, ~14-16% slower prefill. Set EXL3_EXPERT_SIDECAR first."
+      "group": "Default (EXL3 routed experts)",
+      "label": "Flash EXL3 \u2014 Mia 1.55 bpw routed experts (default)",
+      "summary": "Default EXL3 quality lane on the standard quantized backbone: same dense, Engram, DSpark and vision; routed experts come from the Mia 1.55 bpw EXL3 sidecar (98.72 GiB). Narrowly better held-out NLL/PPL than IQ2_XXS, ~5-10% slower decode and ~11-24% slower prefill. Requires EXL3_EXPERT_SIDECAR."
+    },
+    {
+      "id": "flash-uncensored",
+      "name": "Deepspire-V4.1-Flash-EXL3-Uncensored",
+      "aliases": [
+        "blackriver-deepriver-flash-1214",
+        "ds-v4.1-flash-1214"
+      ],
+      "engram": "embedded",
+      "adapter": "uncensored",
+      "speculative": true,
+      "exl3": "sidecar",
+      "validated": "v0.7.x EXL3 + request-scoped uncensored LoRA coherent in S9 smoke; request-scoped LoRA itself validated on Native (multi-ID, scales, cache isolation, streaming, concurrency); default EXL3 lane validation is tracked under flash",
+      "notes": "Default EXL3 routed-expert lane plus the rank-1 AtomicChat uncensored adapter at strength 1; requires EXL3_EXPERT_SIDECAR (fails closed without it).",
+      "backbone": "mixed",
+      "group": "Default (EXL3 routed experts)",
+      "label": "Flash EXL3 Uncensored \u2014 Mia 1.55 bpw routed experts + LoRA",
+      "summary": "Default EXL3 routed-expert lane with embedded IQ4_NL Engram plus the AtomicChat rank-1 LoRA adapter. Requires EXL3_EXPERT_SIDECAR; choose 256K or 1M context below."
+    },
+    {
+      "id": "flash-iq2",
+      "name": "Deepspire-V4.1-Flash-IQ2XXS",
+      "aliases": [
+        "blackriver-deepriver-flash-1214",
+        "ds-v4.1-flash-1214"
+      ],
+      "engram": "embedded",
+      "adapter": "none",
+      "speculative": true,
+      "exl3": "none",
+      "validated": "v0.5 Gufo 0.43.0: load and feature suite 10/10 (chat/stream/reasoning/tools/vision/Anthropic/cache); profile benchmark recorded 2026-12-18; IQ2_XXS remains the faster fallback baseline and carries the frozen 2026-12-22 S14 greedy suite",
+      "notes": "Explicit opt-in IQ2_XXS GGUF routed-expert fallback on the standard quantized backbone with the checkpoint's own IQ4_NL table. No EXL3 sidecar or Mia pack required; global EXL3_EXPERT_SIDECAR/DS41_EXL3_SIDECAR is suppressed for this named profile unless explicitly overridden. Faster and lower quality than the default EXL3 lane.",
+      "backbone": "mixed",
+      "group": "Fallback (IQ2_XXS GGUF, opt-in)",
+      "label": "Flash IQ2_XXS \u2014 GGUF fallback (opt-in)",
+      "summary": "Opt-in faster, lower-quality IQ2_XXS GGUF fallback: streamed GGUF routed experts, no Mia pack or EXL3 sidecar required. Use --profile flash-iq2 when the default EXL3 sidecar is not available."
+    },
+    {
+      "id": "flash-iq2-uncensored",
+      "name": "Deepspire-V4.1-Flash-IQ2XXS-Uncensored",
+      "aliases": [
+        "blackriver-deepriver-flash-1214",
+        "ds-v4.1-flash-1214"
+      ],
+      "engram": "embedded",
+      "adapter": "uncensored",
+      "speculative": true,
+      "exl3": "none",
+      "validated": "v0.5: request-scoped LoRA validated on Native (multi-ID, scales, cache isolation, streaming, concurrency); start.sh passes the profile adapter via --lora",
+      "notes": "Explicit opt-in IQ2_XXS GGUF fallback plus the rank-1 AtomicChat uncensored adapter at strength 1; no EXL3 sidecar required.",
+      "backbone": "mixed",
+      "group": "Fallback (IQ2_XXS GGUF, opt-in)",
+      "label": "Flash IQ2_XXS Uncensored \u2014 GGUF fallback + LoRA",
+      "summary": "Opt-in faster, lower-quality IQ2_XXS GGUF fallback with the embedded IQ4_NL Engram plus the AtomicChat LoRA adapter. No EXL3 sidecar required."
+    },
+    {
+      "id": "flash-exl3",
+      "name": "Deepspire-V4.1-Flash-EXL3",
+      "aliases": [
+        "blackriver-deepriver-flash-1214",
+        "ds-v4.1-flash-1214"
+      ],
+      "engram": "embedded",
+      "adapter": "none",
+      "speculative": true,
+      "exl3": "sidecar",
+      "legacy": true,
+      "validated": "v0.7.1 EXL3 lane, now the default in v0.8.0: S9 frozen held-out panel 32 docs / 8,192 transitions NLL 0.76145 (PPL 2.141) vs IQ2_XXS 0.77617 (2.173), preliminary (1.16 block SE; document bootstrap 95% CI includes zero); S9b matched 80.00 GiB cache paired rerun: warm DSpark decode 51.92/26.90/49.25 tok/s code/prose/reasoning vs IQ2_XXS 57.48/28.37/52.12 (-5.2% to -9.7%), DSpark-off 22.36/22.62/22.47 (-8.3% to -9.4%), fresh prefill 1,226.96 cold / 1,330.41 warm tok/s at 16K (-10.6% to -23.9%); S10 launcher dry-run/smoke; greedy Paris smoke.",
+      "notes": "Legacy compatibility alias for the default EXL3 profile (formerly the opt-in id); behaves exactly like flash.",
+      "backbone": "mixed",
+      "group": "Legacy aliases",
+      "label": "Flash EXL3 (legacy alias of flash)",
+      "summary": "Legacy alias for the default flash EXL3 profile."
     },
     {
       "id": "high",
       "name": "DeepRiver-V4.1-Flash-High",
-      "alias": "blackriver-deepriver-flash-1214",
       "engram": "external",
       "adapter": "none",
       "speculative": true,
@@ -66,13 +120,15 @@
       "notes": "The external MXFP8 Engram table. Same backbone, no adapter.",
       "backbone": "mixed",
       "group": "Standard backbone (quantized, smaller)",
-      "label": "Flash High — external MXFP8 Engram",
-      "summary": "Standard quantized backbone with the external MXFP8 Engram, no adapter. Choose 256K or 1M context below."
+      "label": "Flash High \u2014 external MXFP8 Engram",
+      "summary": "Standard quantized backbone with the external MXFP8 Engram, no adapter. Choose 256K or 1M context below.",
+      "aliases": [
+        "blackriver-deepriver-flash-1214"
+      ]
     },
     {
       "id": "high-uncensored",
       "name": "DeepRiver-V4.1-Flash-High-Uncensored",
-      "alias": "blackriver-deepriver-flash-1214",
       "engram": "external",
       "adapter": "uncensored",
       "speculative": true,
@@ -80,13 +136,15 @@
       "notes": "MXFP8 Engram plus the adapter. Both features act on different tensors.",
       "backbone": "mixed",
       "group": "Standard backbone (quantized, smaller)",
-      "label": "Flash High Uncensored — MXFP8 Engram + LoRA",
-      "summary": "Standard quantized backbone with the external MXFP8 Engram plus the AtomicChat LoRA adapter. Choose 256K or 1M context below."
+      "label": "Flash High Uncensored \u2014 MXFP8 Engram + LoRA",
+      "summary": "Standard quantized backbone with the external MXFP8 Engram plus the AtomicChat LoRA adapter. Choose 256K or 1M context below.",
+      "aliases": [
+        "blackriver-deepriver-flash-1214"
+      ]
     },
     {
       "id": "native-256k",
-      "name": "DeepRiver-V4.1-Flash-Native — 256K",
-      "alias": "blackriver-deepriver-flash-1214",
+      "name": "DeepRiver-V4.1-Flash-Native \u2014 256K",
       "backbone": "native",
       "engram": "external",
       "adapter": "none",
@@ -100,13 +158,15 @@
       "validated": "v0.5: load, exact 262,144 context, Native feature suite 10/10, long-context needle 32K 3/3, 64K 3/3, 128K 1/1, 256K 1/1 (260,529 tokens, 297.2 s = 876.5 tok/s), disk cache restore 5.65 s, 4-turn 32K agent measured 2026-12-18",
       "notes": "Native MXFP4 routed / MXFP8 dense / BF16 embed-head / F32 router backbone, external MXFP8 Engram, compact IQ2_XS DSpark drafter; fixed 262,144-token context.",
       "group": "Native backbone (lossless, best quality)",
-      "label": "Native — 256K context",
-      "summary": "Lossless native MXFP4/MXFP8 backbone, external MXFP8 Engram, compact DSpark, no adapter. Fixed 262,144-token (256K) context."
+      "label": "Native \u2014 256K context",
+      "summary": "Lossless native MXFP4/MXFP8 backbone, external MXFP8 Engram, compact DSpark, no adapter. Fixed 262,144-token (256K) context.",
+      "aliases": [
+        "blackriver-deepriver-flash-1214"
+      ]
     },
     {
       "id": "native-1m",
-      "name": "DeepRiver-V4.1-Flash-Native — 1M",
-      "alias": "blackriver-deepriver-flash-1214",
+      "name": "DeepRiver-V4.1-Flash-Native \u2014 1M",
       "backbone": "native",
       "engram": "external",
       "adapter": "none",
@@ -120,13 +180,15 @@
       "validated": "v0.5: exact 1,048,576 context; 1M retrieval 1/1 at depth 0.5 (1,042,076 tokens, TTFT 1,653.9 s = 630.1 tok/s); Native feature suite 10/10; report 0028",
       "notes": "Native MXFP4 routed / MXFP8 dense / BF16 embed-head / F32 router backbone, external MXFP8 Engram, compact IQ2_XS DSpark drafter; fixed 1,048,576-token context.",
       "group": "Native backbone (lossless, best quality)",
-      "label": "Native — 1M context",
-      "summary": "Lossless native MXFP4/MXFP8 backbone, external MXFP8 Engram, compact DSpark, no adapter. Fixed 1,048,576-token (1M) context."
+      "label": "Native \u2014 1M context",
+      "summary": "Lossless native MXFP4/MXFP8 backbone, external MXFP8 Engram, compact DSpark, no adapter. Fixed 1,048,576-token (1M) context.",
+      "aliases": [
+        "blackriver-deepriver-flash-1214"
+      ]
     },
     {
       "id": "native-uncensored-256k",
-      "name": "DeepRiver-V4.1-Flash-Native-Uncensored — 256K",
-      "alias": "blackriver-deepriver-flash-1214",
+      "name": "DeepRiver-V4.1-Flash-Native-Uncensored \u2014 256K",
       "backbone": "native",
       "engram": "external",
       "adapter": "uncensored",
@@ -141,13 +203,15 @@
       "validated": "v0.5: request-scoped LoRA + external Engram validated on Native (scales/subsets/combined/streaming/cache isolation/concurrency); exact 262,144 context; full 256K+adapter retrieval not run as a suite",
       "notes": "Native backbone and external MXFP8 Engram plus the existing rank-1 AtomicChat uncensored adapter, compact IQ2_XS DSpark drafter; fixed 262,144-token context.",
       "group": "Native backbone (lossless, best quality)",
-      "label": "Native Uncensored — 256K context + LoRA",
-      "summary": "Lossless native MXFP4/MXFP8 backbone, external MXFP8 Engram, compact DSpark, plus the AtomicChat LoRA adapter. Fixed 262,144-token (256K) context."
+      "label": "Native Uncensored \u2014 256K context + LoRA",
+      "summary": "Lossless native MXFP4/MXFP8 backbone, external MXFP8 Engram, compact DSpark, plus the AtomicChat LoRA adapter. Fixed 262,144-token (256K) context.",
+      "aliases": [
+        "blackriver-deepriver-flash-1214"
+      ]
     },
     {
       "id": "native-uncensored-1m",
-      "name": "DeepRiver-V4.1-Flash-Native-Uncensored — 1M",
-      "alias": "blackriver-deepriver-flash-1214",
+      "name": "DeepRiver-V4.1-Flash-Native-Uncensored \u2014 1M",
       "backbone": "native",
       "engram": "external",
       "adapter": "uncensored",
@@ -162,13 +226,15 @@
       "validated": "v0.5: request-scoped LoRA + external Engram validated on Native; exact 1,048,576 context; full 1M+adapter retrieval not run as a suite",
       "notes": "Native backbone and external MXFP8 Engram plus the existing rank-1 AtomicChat uncensored adapter, compact IQ2_XS DSpark drafter; fixed 1,048,576-token context.",
       "group": "Native backbone (lossless, best quality)",
-      "label": "Native Uncensored — 1M context + LoRA",
-      "summary": "Lossless native MXFP4/MXFP8 backbone, external MXFP8 Engram, compact DSpark, plus the AtomicChat LoRA adapter. Fixed 1,048,576-token (1M) context."
+      "label": "Native Uncensored \u2014 1M context + LoRA",
+      "summary": "Lossless native MXFP4/MXFP8 backbone, external MXFP8 Engram, compact DSpark, plus the AtomicChat LoRA adapter. Fixed 1,048,576-token (1M) context.",
+      "aliases": [
+        "blackriver-deepriver-flash-1214"
+      ]
     },
     {
       "id": "native",
       "name": "DeepRiver-V4.1-Flash-Native",
-      "alias": "blackriver-deepriver-flash-1214",
       "backbone": "native",
       "engram": "external",
       "adapter": "none",
@@ -177,15 +243,17 @@
         "native-decode",
         "native-prefill"
       ],
-      "validated": "v0.5: native load, greedy answers, wide prefill, 32K–256K needle retrieval, request-scoped LoRA and feature suite; see report 0028",
+      "validated": "v0.5: native load, greedy answers, wide prefill, 32K\u2013256K needle retrieval, request-scoped LoRA and feature suite; see report 0028",
       "notes": "Original MXFP4 routed / MXFP8 dense / BF16 embed-head / F32 router backbone with the external MXFP8 Engram; uses the compact IQ2_XS DSpark drafter; legacy CLI profile, hidden from the Workspace picker because the fixed 256K/1M Native profiles supersede it.",
       "dspark": "compact",
-      "legacy": true
+      "legacy": true,
+      "aliases": [
+        "blackriver-deepriver-flash-1214"
+      ]
     },
     {
       "id": "native-uncensored",
       "name": "DeepRiver-V4.1-Flash-Native-Uncensored",
-      "alias": "blackriver-deepriver-flash-1214",
       "backbone": "native",
       "engram": "external",
       "adapter": "uncensored",
@@ -198,12 +266,14 @@
       "validated": "v0.5: native + request-scoped LoRA validated (two IDs, scales, subsets/combined, streaming, cache identity, concurrency), vision/tools/reasoning pass",
       "notes": "Native backbone and Engram plus the existing rank-1 adapter, only if validated on native weights; uses the compact IQ2_XS DSpark drafter; legacy CLI profile, hidden from the Workspace picker because the fixed 256K/1M Native profiles supersede it.",
       "dspark": "compact",
-      "legacy": true
+      "legacy": true,
+      "aliases": [
+        "blackriver-deepriver-flash-1214"
+      ]
     },
     {
       "id": "turbo",
       "name": "DeepRiver-V4.1-Flash-Turbo",
-      "alias": "blackriver-deepriver-flash-1214",
       "backbone": "turbo",
       "engram": "external",
       "adapter": "none",
@@ -212,9 +282,12 @@
       "validated": "v0.5 Gufo 0.43.0 experimental candidate measured 2026-12-18: zero-1-bit 139.91 GiB plan (IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/MXFP4 only, activation imatrix, 384 experts/layer, native dense hardlinked); 320-token PPL 8.556 vs Native 7.763 / Flash 8.307; v0.5 decode at 85 GiB cache: code 25.61, reasoning 17.60, ocean 15.44, prose 14.49 tok/s; agent 10.44, 4K prefill 534.4; tools.call failed on the zero-1-bit output; 30-40 tok/s target not reached, stays experimental",
       "notes": "Experimental BlackRiver hardware-aware candidate: native dense/router/norm/embed/head, 384 experts preserved, zero-1-bit brquant recipe with activation imatrix; external MXFP8 Engram shared; compact IQ2_XS DSpark and adaptive depth enabled. Visible in Workspace with an Experimental warning until promoted.",
       "experimental": true,
-      "label": "Turbo — experimental (zero-1-bit)",
+      "label": "Turbo \u2014 experimental (zero-1-bit)",
       "summary": "Experimental zero-1-bit Turbo candidate: native lossless dense backbone, all 384 experts, activation-imatrix brquant experts and compact DSpark. Not a stable release; slower than Flash.",
-      "group": "Experimental (not a stable release)"
+      "group": "Experimental (not a stable release)",
+      "aliases": [
+        "blackriver-deepriver-flash-1214"
+      ]
     }
   ]
 }

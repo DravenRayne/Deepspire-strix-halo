@@ -70,9 +70,11 @@ and shared libraries) without launching anything.
 ### Phase B: runtime, one stage at a time
 
 Use `config/deepriver.validation.env` for the first runtime pass (32K context,
-safe 32 GiB cache, DSpark and vision off). The default configuration is the
-full stack (1,048,576-token context, DSpark, vision, calculated maximum
-cache).
+safe 32 GiB cache, DSpark and vision off; it inherits the default `flash` EXL3
+profile and fails closed without `EXL3_EXPERT_SIDECAR` — add
+`--profile flash-iq2` for the conservative GGUF fallback shape). The default
+configuration is the full stack (default EXL3 lane, 1,048,576-token context,
+DSpark, vision, calculated maximum cache).
 
 1. Loader-only probe (`load_probe`, no GPU).
 2. Full-stack load and `GET /ready`.

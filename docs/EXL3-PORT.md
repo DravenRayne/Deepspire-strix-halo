@@ -12,8 +12,12 @@ benchmarks, the S7 grouped WMMA prefill kernels/pipeline with cold/warm
 tuning, the S9 clean-commit end-to-end speed protocol and frozen
 held-out teacher-forced quality panel against IQ2_XXS (§15), and the S10
 opt-in launcher profile/config/flag and release finalization (§16), and the
-v0.7.1 review-fixes hardening release (§17). The default GGUF lane is
-unchanged; the EXL3 lane is opt-in.
+v0.7.1 review-fixes hardening release (§17), and the v0.7.2 cleanup/S9b
+matched-cache rerun (§18). Since **v0.8.0** the EXL3 lane is the **default**
+(`flash` profile, fails closed without a verified sidecar; §19); the former
+default IQ2_XXS GGUF lane is the explicit opt-in fallback `flash-iq2`. Sections
+15–18 are the historical opt-in development record and retain their original
+context; §19 documents the default shift.
 
 ## 1. Scope and provenance
 
@@ -938,6 +942,11 @@ traces, and a same-panel higher-precision reference if available.
 
 ## 16. Opt-in launcher profile, finalization and release (S10 / M4b)
 
+> Historical S10 record (v0.7.0). The v0.8.0 default shift in §19 makes `flash`
+> the EXL3 profile, renames the IQ2_XXS profile to opt-in `flash-iq2`, keeps
+> `flash-exl3` as a legacy alias, and changes default profile resolution; the
+> descriptions below are the v0.7.x opt-in behavior at the time.
+
 ### 16.1 Launcher selection and precedence
 
 - `config/model-profiles.json` adds the opt-in `flash-exl3` profile
@@ -1193,3 +1202,94 @@ Raw records are `benchmarks/data/20261224-*-s9b-*.json`, condensed summary
 `benchmarks/data/20261224-103114-s9b-summary.json`, indexed in
 `benchmarks/data/index.csv`; consistency tests are in `tests/test_reports.py`
 (`S9bMatchedCacheTests`).
+
+## 19. v0.8.0 default shift: EXL3 is the default lane, IQ2_XXS is opt-in (2026-12-24)
+
+**Decision.** After the Deepspire/DeepRiver split, the project focus and default
+configuration moved to the higher-quality Mia EXL3 lane. No engine kernel,
+patch series (`25` patches) or binary rebuild changed: this is a
+launcher/config/UX/evidence shift.
+
+### 19.1 Profile and default semantics
+
+- `config/model-profiles.json` has top-level `"default": "flash"` and profile
+  metadata `"default": true` on `flash`.
+- `flash` is now the **default EXL3 lane**: primary served name
+  `Deepspire-V4.1-Flash-EXL3`, aliases `blackriver-deepriver-flash-1214` and
+  `ds-v4.1-flash-1214`, embedded IQ4_NL Engram, no adapter, `exl3: "sidecar"`.
+  It requires a readable/verified `EXL3_EXPERT_SIDECAR` or
+  `--exl3-expert-sidecar` and **fails closed** before loading when the sidecar
+  is missing, not a directory, its manifest is unreadable, or preflight/budget
+  rejects it (fingerprint/manifest/sidecar-id validity). There is no silent
+  GGUF fallback. The failure prints setup commands
+  (`scripts/setup-models.sh` / sidecar builder), the overlay variable and the
+  explicit fallback command.
+- `flash-exl3` remains a hidden/legacy compatibility profile id with the same
+  EXL3 lane and served names.
+- `flash-iq2` is the explicit **opt-in faster/lower-quality IQ2_XXS GGUF
+  fallback**: served name `Deepspire-V4.1-Flash-IQ2XXS` with the same two
+  legacy aliases, `exl3: "none"`. It requires only the shared GGUF base/drafter/
+  vision (no Mia pack or sidecar) and suppresses global `EXL3_EXPERT_SIDECAR` /
+  `DS41_EXL3_SIDECAR` and preflight `--disable-exl3`; an explicit
+  `--exl3-expert-sidecar` / `EXTRA_ARGS` still opts in.
+- `flash-uncensored` is now EXL3 primary (`Deepspire-V4.1-Flash-EXL3-Uncensored`)
+  and `flash-iq2-uncensored` is the opt-in GGUF fallback pair; both keep the
+  legacy aliases. `high`, `native*` and `turbo` are unchanged non-target
+  profiles.
+- Bare `./start.sh` (no `--profile`) resolves `DEEPRIVER_DEFAULT_PROFILE`
+  (tracked default `flash`, built-in fallback `flash`); `none`/`off` disables
+  implicit profile application for custom/validation configs. `--profile ID`
+  always wins. `--list-profiles` adds a `default` column plus availability
+  reasons; `--print-config` shows the served primary name and aliases and
+  `routed experts EXL3 sidecar ...` vs `GGUF (streamed IQ2_XXS)`.
+- Validation config `config/deepriver.validation.env` inherits the default
+  `flash` profile (so it also fails closed without a sidecar); use
+  `--profile flash-iq2` (or set `DEEPRIVER_DEFAULT_PROFILE=flash-iq2`) for the
+  conservative 32K/safe GGUF shape.
+
+### 19.2 Getting Started / provisioning (`scripts/setup-models.sh`)
+
+README §3 now gives the complete node-zero flow and the helper script
+implements the same steps:
+
+- Pinned assets: AtomicChat IQ2_XXS base + BF16 mmproj (only IQ2_XXS files via
+  `--include`), MicaQuant MRE IQ2_XXS DSpark drafter (raw pinned file, SHA-256
+  `7e530a85…`; no sparse padding needed by the standalone engine), Mia EXL3
+  source pack (`79cfc0c…`, ~108.5 GiB), local sidecar build (`--layers 40
+  --experts 384 --hidden 5120 --inter 2304`) and full verify (expected
+  `sidecar_id=59d408df…`, `bin_sha256=2e0b6f91…`, 106,005,135,360 B, 15,360
+  records, fingerprint `a889b310…`).
+- Disk: ~445 GiB peak from empty (232 base + 4 drafter + 109 Mia + 99 sidecar);
+  recommend ≥500 GiB free. By default the helper removes the Mia source pack
+  after successful verification (`--keep-source` keeps it) for ~335 GiB steady
+  state; `flash-iq2`-only needs ~236 GiB.
+- Helper flags: `--models-dir`, `--download-only`, `--skip-download`,
+  `--skip-sidecar-build` (base/drafter-only fallback prep, no Mia download),
+  `--keep-source`, `--write-config` (never overwrites an existing overlay),
+  `--dry-run`; idempotent, skips verified assets, verifies drafter SHA-256 and
+  `model_compat_check.py`, refuses to overwrite a corrupted existing sidecar.
+- `config/model-manifest.json` pins the raw MicaQuant drafter (path/size/
+  sha256) and records EXL3 source/sidecar identity; the old padded drafter is
+  not required.
+- The lab overlay switched to the raw drafter path and the default `flash`
+  lane; examples are generic (no private paths tracked).
+
+### 19.3 Caveats and evidence
+
+- The EXL3 quality win remains narrow/preliminary as recorded in DR-18
+  (1.16 block SE, document bootstrap CI includes zero, wiki/low-K regressions);
+  S9b matched-cache 80.00 GiB measured EXL3 5.2–9.7% slower DSpark-on decode,
+  8.3–9.4% slower DSpark-off decode and 10.6–23.9% slower fresh prefill, plus
+  EXL3 DSpark-on prose greedy hash nondeterminism (4 hashes across 6 runs).
+  These caveats are documented honestly in README/DR-18 and the explicit
+  `flash-iq2` fallback is the faster/lower-quality escape hatch.
+- Tests updated/added in `tests/test_tools.py` cover default/explicit EXL3
+  fail-closed, default profile resolution and opt-out, served names/aliases,
+  `flash-iq2` suppression, explicit opt-in on `flash-iq2`, legacy
+  `flash-exl3`, `--list-profiles` default/availability markers and the helper
+  script; the static/publication/history gates and live dry-run/smoke matrix
+  are recorded in `docs/VALIDATION.md` §25 and the v0.8.0 release doc. A fresh
+  frozen default EXL3 suite was recorded at the automatic 84.84 GiB lab cache
+  (code/prose/reasoning 52.24/27.86/48.45 tok/s decode; cold/warm prefill
+  883.91/954.40–1,366.01 tok/s; prose greedy still nondeterministic with 2
+  hashes across 6 runs): `reports/0031-v0.8-default-exl3-frozen-benchmark.md`.

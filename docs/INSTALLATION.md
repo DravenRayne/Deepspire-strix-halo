@@ -5,8 +5,10 @@ first start. Paths use `/opt/deepriver`; substitute your own location but keep
 the layout, because several scripts assume it.
 
 Assumptions: x86-64, an AMD unified-memory APU/GPU with `gfx1151`, at least
-128 GB of unified memory, an NVMe drive with 300 GB free, and no other GPU
-workload while validating.
+128 GB of unified memory, an NVMe drive with enough room for the default EXL3
+setup (~445 GiB peak, ≥ 500 GiB free recommended; ~335 GiB steady state after
+the Mia source pack is removed; the `flash-iq2` GGUF fallback needs ~236 GiB),
+and no other GPU workload while validating.
 
 ---
 
@@ -94,68 +96,98 @@ commit.
 
 ---
 
-## 5. Model download
+## 5. Model assets and EXL3 sidecar
 
-The checkpoint is `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` at revision
-`253fc5128d161f8824a2f3a52f7335dfdf71685f`. It must be that revision: the
-publisher moved the IQ2_XXS + IQ4_NL variant off the main branch, and the
-replacement uses a different Engram quantization.
+The default `flash` lane needs the pinned hybrid GGUF base + embedded IQ4_NL
+Engram + BF16 vision (`AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` @
+`253fc5128d161f8824a2f3a52f7335dfdf71685f`), the raw pinned MicaQuant MRE
+IQ2_XXS DSpark drafter (`MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE` @
+`c9247319d815e366b5ee1ac0a9a9650350c8e113`, file SHA-256
+`7e530a859c04fc5bbfd2854034a78b083ff289bc47fad6045c04cd7323318942`), and a
+locally built + verified Mia EXL3 sidecar. The sidecar is built from
+`Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark` @
+`79cfc0c795b7a4035e0ea4f74bc79d8fd47cb7a0` (~108.5 GiB source pack; removed
+after verification to reclaim space).
 
-```sh
-sudo mkdir -p /models/deepseek-v4.1-flash-1214
-sudo chown "$USER":"$USER" /models/deepseek-v4.1-flash-1214
-
-python3 -m venv ~/.venvs/hf && . ~/.venvs/hf/bin/activate
-pip install -U "huggingface_hub[cli]"
-
-hf download AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF \
-  --revision 253fc5128d161f8824a2f3a52f7335dfdf71685f \
-  --local-dir /models/deepseek-v4.1-flash-1214
-```
-
-Expected layout after download:
-
-```
-/models/deepseek-v4.1-flash-1214/
-├── IQ2_XXS/
-│   ├── DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf    5,779,232 B
-│   ├── DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00002-of-00007.gguf      455,086,304 B
-│   ├── DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00003-of-00007.gguf  110,595,290,592 B
-│   ├── DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00004-of-00007.gguf   37,857,465,952 B
-│   ├── DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00005-of-00007.gguf   37,282,531,776 B
-│   ├── DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00006-of-00007.gguf   36,755,743,168 B
-│   └── DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00007-of-00007.gguf   26,039,645,760 B
-├── DeepSeek-V4.1-Flash-1214-DSpark.gguf                                8,506,279,680 B
-├── mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf                             972,208,064 B
-├── chat_template.jinja
-├── metrics.json
-├── examples.md
-└── README.md
-```
-
-Total: the seven shards are the whole checkpoint; the pinned sizes above sum to
-248,991,542,784 B (231.9 GiB).
-
-### 5.1 Verify against the manifest
-
-`config/model-manifest.json` is the pinned record: path, role, exact size and
-SHA-256 for every GGUF. Sizes are checked on every start; hashes are checked
-only when asked.
+The shortest path is the one-command helper; exact manual download/build/verify
+commands, disk planning, the overlay block and the smoke test are in
+[`README.md` §3 Getting Started](../README.md#3-getting-started-default-exl3-lane).
 
 ```sh
 cd /opt/deepriver
-python3 tools/preflight.py --model-root /models/deepseek-v4.1-flash-1214/IQ2_XXS \
+python3 -m venv ~/.venvs/hf && . ~/.venvs/hf/bin/activate
+pip install -U "huggingface_hub[cli]" numpy
+export MODELS=/opt/models/deepriver
+export HF_HOME="$MODELS/.hf"
+./scripts/setup-models.sh --models-dir "$MODELS" --write-config
+```
+
+The helper downloads only the needed IQ2_XXS AtomicChat files, verifies the
+drafter SHA-256 and checkpoint compatibility, builds and fully verifies the
+EXL3 sidecar, and removes the Mia source pack after verification unless
+`--keep-source` is passed. It never overwrites an existing local overlay and is
+idempotent.
+
+Expected layout under `$MODELS` (default `/opt/models/deepriver`):
+
+```
+$MODELS/
+├── 1214/
+│   ├── IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001..00007-of-00007.gguf
+│   ├── mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf
+│   ├── chat_template.jinja, metrics.json, examples.md, README.md, LICENSE
+├── dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf
+├── mia-1214-exl3-155/                 # optional source pack (deleted after verify by default)
+└── mia-1214-exl3-155-expert-sidecar-v071/
+    ├── CURRENT
+    ├── manifest.tsv, manifest.json
+    └── experts.bin                     # 106,005,135,360 B (98.72 GiB), 15,360 records
+```
+
+Deepspire's standalone engine accepts the raw pinned MicaQuant drafter directly;
+the old 8,506,279,680-byte sparse-padded copy is **not** required (it was only
+for a retired external launcher size guard).
+
+### 5.1 Verify against the manifest and sidecar identity
+
+`config/model-manifest.json` pins the base/drafter/vision files and records the
+EXL3 source/sidecar identity. Sizes are checked on every start; hashes are
+checked when asked. The full sidecar verifier checks every record and the
+source fingerprint/bias scan:
+
+```sh
+cd /opt/deepriver
+python3 tools/verify_exl3_sidecar.py \
+  --sidecar "$MODELS/mia-1214-exl3-155-expert-sidecar-v071" \
+  --root "$MODELS/mia-1214-exl3-155" --workers 8
+# expected deterministic identity: sidecar_id=59d408df…, bin_sha256=2e0b6f91…,
+# bin_bytes=106,005,135,360, checkpoint fingerprint a889b310…
+```
+
+Optional heavier checks:
+
+```sh
+python3 tools/preflight.py --model-root "$MODELS/1214/IQ2_XXS" \
+  --exl3-expert-sidecar "$MODELS/mia-1214-exl3-155-expert-sidecar-v071" \
   --hash-mode full --skip-compat
 ```
 
-Expected: every file reports `sha256 matches the pinned revision`. This reads
-every byte of the checkpoint (about 249 GB); run it on an idle machine. The fast
-equivalent during normal use is the default size check plus
-`--hash-mode sample`, which prints head/tail digests.
+This reads every byte of the checkpoint (~249 GB); `--hash-mode sample` prints
+head/tail digests. A size mismatch is a hard failure (`preflight` exit 3). Do
+not repack, merge or convert the files: the loader validates the published
+layout and the Engram discovery expects a table-only shard.
 
-A size mismatch is a hard failure (`preflight` exit 3). Do not repack, merge or
-convert the files: the loader validates the published layout, and the Engram
-discovery expects a table-only shard.
+If disk is tight or the Mia sidecar is not available, prepare only the shared
+GGUF base/drafter and run the explicit fallback:
+
+```sh
+./scripts/setup-models.sh --models-dir "$MODELS" --skip-sidecar-build --write-config
+./start.sh --profile flash-iq2 --dry-run
+./start.sh --profile flash-iq2 --yes --wait
+```
+
+The bare default still fails closed without a sidecar; it never silently falls
+back to GGUF.
 
 ---
 
@@ -165,12 +197,13 @@ discovery expects a table-only shard.
 /opt/deepriver/
 ├── start.sh  stop.sh
 ├── config/
-│   ├── deepriver.env              reviewed defaults, full stack
-│   ├── deepriver.validation.env   32K / safe / DSpark+vision off
-│   └── model-manifest.json        pinned files, sizes, sha256
+│   ├── deepriver.env              reviewed defaults, full stack, default EXL3 profile
+│   ├── deepriver.validation.env   32K / safe / DSpark+vision off (inherits default flash)
+│   ├── deepriver.local.env.example primary EXL3 overlay example (copy to deepriver.local.env)
+│   └── model-manifest.json        pinned files, drafter, EXL3 sidecar identity, sizes, sha256
 ├── patches/0001..0004
 ├── scripts/                       bootstrap-deps, prepare-source, build,
-│                                  build-watch, check-static, test-loader
+│                                  build-watch, check-static, test-loader, setup-models
 ├── tools/                         preflight, memory_budget, model_compat_check,
 │                                  gguf_inspect, stats
 ├── bench/                         bench.py, bench.sh
@@ -257,20 +290,27 @@ scripts/check-static.sh
 
 ## 8. Configure
 
-Edit `config/deepriver.env`. The minimum set:
+Copy `config/deepriver.local.env.example` to the untracked
+`config/deepriver.local.env` (or let `scripts/setup-models.sh --write-config`
+create it) and edit the paths. The tracked `config/deepriver.env` keeps the
+machine-independent defaults, including `DEEPRIVER_DEFAULT_PROFILE=flash`.
+Minimum local overlay for the default EXL3 lane:
 
-| Key | Set to |
-| --- | --- |
-| `MODEL_ROOT` | `/models/deepseek-v4.1-flash-1214/IQ2_XXS` |
-| `MODEL_HOME` | `/models/deepseek-v4.1-flash-1214` |
-| `DSPARK_MODEL` | `<MODEL_HOME>/DeepSeek-V4.1-Flash-1214-DSpark.gguf` |
-| `MMPROJ_MODEL` | `<MODEL_HOME>/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf` |
-| `CACHE_DISK` | `/opt/deepriver/cache` |
-| `SERVER_BINARY` | `/opt/deepriver/bin/gufo` |
-| `LOG_DIR`, `RUN_DIR` | `/opt/deepriver/logs`, `/opt/deepriver/run` |
+```ini
+MODEL_HOME="/opt/models/deepriver/1214"
+MODEL_ROOT="/opt/models/deepriver/1214/IQ2_XXS"
+MMPROJ_MODEL="/opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
+DSPARK_MODEL="/opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf"
+EXL3_EXPERT_SIDECAR="/opt/models/deepriver/mia-1214-exl3-155-expert-sidecar-v071"
+```
 
-Quote values that contain spaces. The file is sourced by `start.sh` and parsed
-(not executed) by the preflight, so keep paths absolute.
+Quote values that contain spaces. The overlay is sourced by `start.sh` and
+parsed (not executed) by the preflight, so keep paths absolute. The default
+`flash` profile sets the served name/aliases (legacy `blackriver-deepriver-flash-1214`
+and `ds-v4.1-flash-1214` remain aliases). Set
+`DEEPRIVER_DEFAULT_PROFILE=flash-iq2` in the overlay to make the faster/lower-quality
+IQ2_XXS GGUF fallback the bare default; set `none` to disable implicit profile
+application.
 
 ---
 
@@ -292,9 +332,14 @@ Check what you will get before loading anything:
 ./start.sh --print-config
 ```
 
-On the measured machine with the full stack (1M context, DSpark, vision) the
-resolved cache is 95,907,853,231 B (89.3 GiB). On a machine with less free
-memory, expect less and read the printed `limited by` field.
+On the measured machine with the full stack (1M context, DSpark, vision, default
+EXL3 lane) the resolved cache is host-dependent, typically ~84–88 GiB with the
+EXL3 record set and chunk scratch accounted; the tracked lab overlay resolved
+83.9–84.8 GiB across v0.8.0 checks with a 1 GiB RAM prompt cache. On a machine with
+less free memory, expect less and read the printed `limited by` field; the S9b
+matched-cache study used an explicit 80.00 GiB cap for both lanes. The
+`flash-iq2` fallback resolves its own (GGUF) budget, typically slightly higher
+at the same host room.
 
 ---
 

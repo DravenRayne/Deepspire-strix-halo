@@ -10,8 +10,10 @@ repeats, sampling, thinking mode).
 
 `index.csv` is an append-only index of the tracked records in this directory;
 the JSON files are the source of truth. Session 1–13 exploratory optimization
-records were archived locally and are not tracked; the Session 14 frozen
-release suite below is tracked and indexed.
+records were archived locally and are not tracked. The current default-lane
+headline suite is the v0.8.0 default EXL3 frozen suite below; the Session 14
+frozen suite is retained as the opt-in IQ2_XXS GGUF fallback baseline and S9b
+as the matched-cache paired comparison.
 
 ## Which file answers which question
 
@@ -29,9 +31,34 @@ release suite below is tracked and indexed.
 | `features.json` | - | features | the capability verification matrix |
 | `20261215-025726-v0.2-dspark-on.json`, `20261215-030013-v0.2-dspark-on.json` | `v0.2-dspark-on` | calibration | nothing: superseded calibration runs from before the phase split. They interleaved prefill and decode in one session, so their decode figures are cold. Kept for completeness, never cited. |
 
-### Deepspire fork frozen greedy records (2026-12-22, Session 14; released in v0.6.0)
+### Deepspire v0.8.0 default EXL3 frozen suite (2026-12-24)
 
-These are the current headline records for the 14-patch clean build
+Fresh frozen default-lane records on the unchanged 25-patch v0.7.1 binary
+`d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`
+(`gufo version 0.43.0-deepriver (b4ffa66…)`) on base `86cfc67` plus the
+v0.8.0 default-shift working tree, default `flash` EXL3 profile, served
+`Deepspire-V4.1-Flash-EXL3` (aliases `blackriver-deepriver-flash-1214` and
+`ds-v4.1-flash-1214`), resolved automatic expert cache 84.84 GiB, disk cache
+on, persisted/blended hotness, no construct block. Greedy protocol in
+`docs/BENCHMARKING.md` §0 / `README.md` §5; report
+`reports/0031-v0.8-default-exl3-frozen-benchmark.md`.
+
+| file | tag | authoritative for |
+| --- | --- | --- |
+| `20261224-161513-v0.8-default-exl3-cold-first-prefill.json` | `v0.8-default-exl3-cold-first-prefill` | cold first 8,192-token request after `/ready` |
+| `20261224-161711-v0.8-default-exl3-decode.json` | `v0.8-default-exl3-decode` | warm greedy decode code/prose/reasoning (2 warm-up + 6 measured × 128 tokens; medians, ranges, acceptance, TTFT, hashes) |
+| `20261224-161759-v0.8-default-exl3-prefill.json` | `v0.8-default-exl3-prefill` | warm fresh prefill at 4,096 / 8,192 / 16,384 / 32,768 requested tokens (one sample/size, unique prompt, cached=0) |
+| `20261224-161805-v0.8-default-exl3-cache.json` | `v0.8-default-exl3-cache` | prompt-cache restore (`repeat-4k`, 4,127 tokens) |
+| `20261224-161820-v0.8-default-exl3-agent.json` | `v0.8-default-exl3-agent` | 4-turn growing agent chat probe |
+| `20261224-161842-v0.8-default-exl3-summary.json` | summary | consolidated provenance/config/load/decode/prefill/cache/agent aggregates and validation |
+
+All 31 rows were appended to `index.csv`; every raw record has server-bound
+`run_manifest` provenance (`provenance_complete=true`).
+
+### Session 14 frozen greedy records — opt-in IQ2_XXS GGUF fallback baseline (2026-12-22)
+
+These are the retained **opt-in IQ2_XXS GGUF fallback baseline** records (they
+were the default lane before v0.8.0) for the 14-patch clean build
 `fa06c444736f1df9a7754472fa5ef8491036d1a7ae2cc04e00961ffb62b01d87`
 (`gufo version 0.43.0-deepriver (b4ffa66…)`); the Session 15 release rebuild of
 the same source is `9298d82045dd119f9048e3c0a68c2bfac4fdfe2fefe4f87002fd4641095ee730`

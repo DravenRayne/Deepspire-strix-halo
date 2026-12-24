@@ -2,7 +2,7 @@
 
 DeepRiver builds upstream Gufo (pinned) patched by the 25-patch series
 (`patches/0001`–`0005` base DeepRiver patches plus 20 local fork patches,
-including the opt-in EXL3 routed-expert lane), for `gfx1151` by default, with
+including the EXL3 routed-expert lane (default since v0.8.0)), for `gfx1151` by default, with
 only the `deepseek41flash` model extension enabled. The build is isolated in
 `build/`; nothing is installed system-wide.
 

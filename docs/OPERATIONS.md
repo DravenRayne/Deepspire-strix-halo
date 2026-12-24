@@ -20,12 +20,13 @@ stay quoted.
 | `MODEL_ROOT` | IQ2_XXS directory | backbone shards |
 | `MODEL_HOME` | model root | drafter, projector, documents |
 | `FIRST_SHARD` | auto | first shard; empty finds `*-00001-of-*.gguf` |
-| `DSPARK_MODEL` | 1214 DSpark | drafter path |
+| `DSPARK_MODEL` | MicaQuant MRE IQ2_XXS (local overlay) | drafter path; raw pinned file, no padding needed |
 | `DSPARK_ENABLED` | `1` | enable `--speculative dspark` |
 | `MMPROJ_MODEL` | 1214 BF16 mmproj | vision projector |
 | `VISION_ENABLED` | `1` | enable `--mmproj` (uploaded lazily) |
 | `HOST` / `PORT` | `127.0.0.1` / `8091` | bind address |
-| `SERVED_MODEL_NAME` | `blackriver-deepriver-flash-1214` | API model id |
+| `DEEPRIVER_DEFAULT_PROFILE` | `flash` | profile applied when `--profile` is omitted (`none`/`off` disables implicit profile application) |
+| `SERVED_MODEL_NAME` | `blackriver-deepriver-flash-1214` | fallback API model id when no profile is applied; profiles set their own primary name and aliases |
 | `CONTEXT` | `1048576` | tokens per request (native maximum) |
 | `SESSIONS` | `1` | concurrent requests |
 | `PREFILL_BATCH` | `2048` | prefill batch and memory planning |
@@ -46,7 +47,7 @@ stay quoted.
 | `STOP_TIMEOUT` | `120` | seconds before SIGKILL in `stop.sh` |
 | `LOAD_TIMEOUT` | `900` | `--wait` readiness timeout |
 | `EXTRA_ARGS` | empty | appended verbatim to the server command |
-| `EXL3_EXPERT_SIDECAR` | unset | optional EXL3 routed-expert sidecar directory; empty/unset keeps the default GGUF lane; `--profile flash-exl3` requires it (see `docs/EXL3-PORT.md` §16) |
+| `EXL3_EXPERT_SIDECAR` | unset in tracked config; set by local overlay | EXL3 routed-expert sidecar directory; the default `flash` lane requires a readable/verified sidecar and fails closed without it; `--profile flash-iq2` suppresses it (see `docs/EXL3-PORT.md` §16 and §19) |
 | `DEEPRIVER_CONSTRUCT` | empty | optional path to a text file read once per process and prepended to the initial system block by the chat formatter; unset uses the stock prompt; unreadable/empty fails with HTTP 400 |
 
 Configuration files are sourced in order: the optional base file named by
@@ -57,16 +58,30 @@ environment; variables not set by any file keep the caller's value (CLI flags
 such as `--context` and `--allow-coexist`, and `DEEPRIVER_MEMORY_PROFILE`, are
 applied after configuration). `start.sh` and `stop.sh` share this loader. A
 role file can set `DEEPRIVER_BASE_CONFIG` to inherit the reviewed defaults and
-override a few keys; `config/deepriver.validation.env` does exactly that.
+override a few keys; `config/deepriver.validation.env` does exactly that. The
+default profile is resolved after configuration: `--profile ID` wins, otherwise
+`DEEPRIVER_DEFAULT_PROFILE` (tracked default `flash`, built-in fallback `flash`)
+is applied; set it to `none`/`off` to keep the legacy raw config/env lane for
+custom role files or tests.
 
 ---
 
 ## 2. Default and fallback configurations
 
-`config/deepriver.env` is the default and the full stack: 1,048,576-token
-context, one session, DSpark, BF16 vision, streamed experts, `maximum` profile,
-disk + RAM prompt caching, loopback only. `start.sh` prints the resolved
-allocations and the actual cache size before asking for confirmation.
+`config/deepriver.env` is the default and the full stack: default profile
+`flash` (EXL3 routed experts; fails closed without a verified sidecar),
+1,048,576-token context, one session, DSpark, BF16 vision, streamed experts,
+`maximum` memory profile, disk + RAM prompt caching, loopback only. `start.sh`
+prints the resolved allocations and the actual cache size before asking for
+confirmation.
+
+Provision the assets and sidecar once with `scripts/setup-models.sh` (or the
+manual README Getting Started commands). The explicit faster/lower-quality
+fallback is `./start.sh --profile flash-iq2 ...`; it needs no Mia pack or
+sidecar and suppresses a globally set `EXL3_EXPERT_SIDECAR`. Set
+`DEEPRIVER_DEFAULT_PROFILE=flash-iq2` in the local overlay to make that the
+bare default; set `DEEPRIVER_DEFAULT_PROFILE=none` to disable implicit profile
+application.
 
 Historical v0.2 measurement: expert cache 95,907,853,231 B (89.3 GiB), device
 used 107,494 MiB of 114,688 MiB after load, host `MemAvailable` 4,872 MiB.
@@ -99,7 +114,10 @@ Change one axis per diagnosis. [VALIDATION.md](VALIDATION.md) lists the ladder.
 ./start.sh --yes --wait    # wait for GET /ready (the first load is SSD-bound)
 ./start.sh --yes --allow-coexist
 ./start.sh --config other.env
+./start.sh --dry-run                         # default flash EXL3 ; needs sidecar
+./start.sh --profile flash-iq2 --dry-run     # opt-in faster/lower-quality IQ2_XXS GGUF fallback
 ./start.sh --profile flash-exl3 --exl3-expert-sidecar /path/to/sidecar --dry-run
+./start.sh --profile flash-uncensored --dry-run
 ```
 
 Preflight gates, in order, with their exit codes:
@@ -120,15 +138,17 @@ an optional adapter, an optional fixed context and a DSpark drafter. A profile
 never duplicates a weight or reloads the backbone.
 
 ```
-./start.sh --list-profiles            # id, engram, adapter, availability
+./start.sh --list-profiles            # id, default marker, backbone, engram, adapter, exl3, availability
 ./start.sh --profile high-uncensored --yes --wait
 ```
 
 | id | backbone | Engram | adapter | notes |
 | --- | --- | --- | --- | --- |
-| `flash` | mixed IQ2_XXS | embedded IQ4_NL | none | standard default |
-| `flash-uncensored` | mixed IQ2_XXS | embedded IQ4_NL | AtomicChat rank 1 | |
-| `flash-exl3` | mixed IQ2_XXS dense + EXL3 routed sidecar | embedded IQ4_NL | none | **opt-in** EXL3 lane; requires `EXL3_EXPERT_SIDECAR` or `--exl3-expert-sidecar`; see `docs/EXL3-PORT.md` §16 |
+| `flash` | mixed IQ2_XXS dense + EXL3 routed sidecar | embedded IQ4_NL | none | **default** EXL3 lane; requires `EXL3_EXPERT_SIDECAR` or `--exl3-expert-sidecar`; fails closed without a readable/verified sidecar |
+| `flash-uncensored` | mixed IQ2_XXS dense + EXL3 routed sidecar | embedded IQ4_NL | AtomicChat rank 1 | default EXL3 lane + LoRA; requires sidecar |
+| `flash-iq2` | mixed IQ2_XXS GGUF routed experts | embedded IQ4_NL | none | **opt-in** faster/lower-quality fallback; no Mia pack/sidecar; suppresses global EXL3 env |
+| `flash-iq2-uncensored` | mixed IQ2_XXS GGUF routed experts | embedded IQ4_NL | AtomicChat rank 1 | opt-in fallback + LoRA |
+| `flash-exl3` | mixed IQ2_XXS dense + EXL3 routed sidecar | embedded IQ4_NL | none | legacy alias for `flash` |
 | `high` | mixed IQ2_XXS | external MXFP8 | none | |
 | `high-uncensored` | mixed IQ2_XXS | external MXFP8 | AtomicChat rank 1 | |
 | `native-256k` | native lossless | external MXFP8 | none | fixed 262,144 context; compact DSpark |
@@ -138,17 +158,23 @@ never duplicates a weight or reloads the backbone.
 | `native` / `native-uncensored` | native lossless | external MXFP8 | none / AtomicChat | legacy CLI profiles, arbitrary context; compact DSpark |
 | `turbo` | Turbo candidate | external MXFP8 | none | **experimental, shown in Workspace 6.13.135 under an Experimental group; compact DSpark |
 
-The profile name is the primary served identifier and
-`blackriver-deepriver-flash-1214` stays a working alias for existing clients.
-The table lives in `config/model-profiles.json` and names no file: the launcher
-resolves `external` to `ENGRAM_MXFP8_PATH` (or the table published beside the
-checkpoint) and the adapter to `ADAPTER_UNCENSORED_PATH` (or `lora/` inside the
-build directory), and resolves `exl3=sidecar` to `EXL3_EXPERT_SIDECAR`
-(local overlay/environment) or `--exl3-expert-sidecar`, refusing to start with
-an actionable message when a required file is missing. Nothing falls back to a
-different profile. Named non-EXL3 profiles stay on the GGUF routed-expert lane
-even if `EXL3_EXPERT_SIDECAR` is set globally, unless the sidecar flag is passed
-explicitly; the default `flash` lane is unchanged when the sidecar is unset.
+The profile name is the primary served identifier: default `flash` serves
+`Deepspire-V4.1-Flash-EXL3` and `flash-iq2` serves
+`Deepspire-V4.1-Flash-IQ2XXS`; both keep `blackriver-deepriver-flash-1214` and
+`ds-v4.1-flash-1214` as working aliases for existing clients.
+`./start.sh --list-profiles` prints a `default` column plus availability
+reasons. The table lives in `config/model-profiles.json` and names no file: the
+launcher resolves `external` to `ENGRAM_MXFP8_PATH` (or the table published
+beside the checkpoint) and the adapter to `ADAPTER_UNCENSORED_PATH` (or `lora/`
+inside the build directory), and resolves `exl3=sidecar` to
+`EXL3_EXPERT_SIDECAR` (local overlay/environment) or `--exl3-expert-sidecar`,
+refusing to start with an actionable setup/fallback message when a required
+file is missing. Nothing falls back to a different profile or silently to GGUF.
+Bare `./start.sh` applies `DEEPRIVER_DEFAULT_PROFILE` (default `flash`); named
+non-EXL3 profiles (`flash-iq2`, `high`, native, Turbo) stay on their GGUF lane
+even if `EXL3_EXPERT_SIDECAR` is set globally, unless the sidecar flag is
+passed explicitly, and named non-EXL3 profiles scrub both sidecar env variables
+for preflight/server.
 
 The script never starts a second instance: a live pid in `run/deepriver.pid` is
 refused after its command line is checked. It writes
@@ -208,7 +234,7 @@ Example:
 ```sh
 curl -sS http://127.0.0.1:8091/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"blackriver-deepriver-flash-1214",
+  -d '{"model":"Deepspire-V4.1-Flash-EXL3",
        "messages":[{"role":"user","content":"What is the capital of France? Give only the city name."}],
        "temperature":0,"max_tokens":64}'
 ```

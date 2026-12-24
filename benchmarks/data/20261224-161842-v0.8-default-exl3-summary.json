@@ -1,0 +1,261 @@
+{
+  "schema": "deepspire-v08-default-exl3-frozen-summary-v1",
+  "date": "2026-12-24",
+  "session": "v0.8.0 default EXL3 lane freeze",
+  "scope": "fresh default-lane EXL3 frozen greedy suite on the unchanged 25-patch binary; historical S14 records relabelled opt-in IQ2_XXS baseline",
+  "binary": {
+    "sha256": "d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83",
+    "version": "gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)",
+    "patches": 25
+  },
+  "git": {
+    "base_commit": "86cfc67ad6d32fe4c52950a66c20a03750ef4f68",
+    "describe": "v0.7.2-1-g86cfc67-dirty",
+    "note": "v0.8.0 working tree on base 86cfc67; engine binary and 25 patches unchanged from v0.7.2"
+  },
+  "artifacts": {
+    "engine_binary_local_sha256": "d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83",
+    "model_manifest_sha256": "c48cc4000e7f7e3a63657b0a4a95e5339eb88e2ffcafdf2b00d864bb832fbe3a",
+    "patches_sha256sums_sha256": "406d744160360c5eb86911403374f294c99b4e5f573c8aca451ad75b75f16f87",
+    "patched_tree_manifest_sha256": "edfc9c66b92c49246647a91821e71f41bfe2844479fd577e9d8294b48b652c1f",
+    "build_info_sha256": "6b5bd90e2e262c4582298cce4b09640931be98a875afd0d29b09fe3233348aaa"
+  },
+  "sidecar": {
+    "configured": true,
+    "path": "/opt/models/deepriver/mia-1214-exl3-155-expert-sidecar-v071",
+    "sidecar_id": "59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71",
+    "current_sha256": "e7135af5d87c5699218312563b23d989a27bdb18d6fa76a8be1550d9ec54dab2",
+    "manifest_json_sha256": "82712ce78ecb0b6b1ca5051f1fe78b82ca6227ba47cc8fc6102b8f2de5dd1a8b"
+  },
+  "config": {
+    "profile": "flash (default EXL3)",
+    "served_model": "Deepspire-V4.1-Flash-EXL3",
+    "served_aliases": [
+      "blackriver-deepriver-flash-1214",
+      "ds-v4.1-flash-1214"
+    ],
+    "server": "127.0.0.1:13305",
+    "context": 1048576,
+    "sessions": 1,
+    "memory_profile": "maximum",
+    "expert_cache_bytes_arg": 91097635952,
+    "expert_cache_gib": 84.84128485620022,
+    "cache_ram_bytes": 1073741824,
+    "cache_disk_bytes": 34359738368,
+    "cache_disk_enabled": true,
+    "dspark_enabled": true,
+    "dspark_model": "MicaQuant MRE IQ2_XXS raw (4,139,505,728 B)",
+    "vision_enabled": true,
+    "engram": "embedded IQ4_NL",
+    "exl3_sidecar_id": "59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71",
+    "DS41_WIDE_SPLIT": "1",
+    "DS41_WIDE_PREFILL_ROWS": "9216",
+    "DS41_DS_EXPERT_TOPP": "0.60",
+    "DS41_DS_EXPERT_MIN_K": "2",
+    "DS41_PREFILL_BATCH": "2048",
+    "PREFILL_BATCH": "2048",
+    "DEEPRIVER_CONSTRUCT": "unset/disabled",
+    "protocol": "greedy temperature 0, top_p 1.0, thinking disabled, 128 output tokens; decode 2 warm-up + 6 measured; fresh prefill unique UUID prefix cache_prompt=false, one sample per warm size; cold-first one request after /ready",
+    "difference_from_s14": "default EXL3 lane (sidecar) vs S14 IQ2_XXS fallback baseline; 25-patch binary vs 14; automatic 84.84 GiB cache vs explicit 88.79 GiB; disk cache on vs on; hotness persisted/blended; construct block disabled; warm prefill 1 sample/size"
+  },
+  "files": {
+    "v0.8-default-exl3-cold-first-prefill": "20261224-161513-v0.8-default-exl3-cold-first-prefill.json",
+    "v0.8-default-exl3-decode": "20261224-161711-v0.8-default-exl3-decode.json",
+    "v0.8-default-exl3-prefill": "20261224-161759-v0.8-default-exl3-prefill.json",
+    "v0.8-default-exl3-cache": "20261224-161805-v0.8-default-exl3-cache.json",
+    "v0.8-default-exl3-agent": "20261224-161820-v0.8-default-exl3-agent.json"
+  },
+  "raw_records": {},
+  "cold_first_prefill": {
+    "workload": "prefill",
+    "name": "fresh-8192",
+    "requested_tokens": 8192,
+    "prompt_tokens": 8169,
+    "ttft_s": 9.241867681004805,
+    "total_s": 9.244037983007729,
+    "prefill_tok_s": 883.9122439277165,
+    "cached_tokens": 0,
+    "route_hits_pct": 99.4,
+    "read_mib_per_token": 0.64,
+    "repeat": 0,
+    "phase": "measured"
+  },
+  "frozen_decode": {
+    "code-greedy": {
+      "n": 6,
+      "median_tok_s": 52.23606160869448,
+      "min_tok_s": 49.816842055753575,
+      "max_tok_s": 53.092963920904005,
+      "median_acceptance_pct": 86.52173913043478,
+      "median_ttft_s": 0.0016992680029943585,
+      "cold_first_tok_s": 33.16782049323511,
+      "cold_first_acceptance_pct": 85.21739130434783,
+      "cold_first_ttft_s": 1.1071149400086142,
+      "text_sha256": "a6ba254ad87e247b5ccb9e220a8bc9068f836e8cfe9133d9240c9f344224b081",
+      "text_sha256_count": 1,
+      "text_sha256_values": [
+        "a6ba254ad87e247b5ccb9e220a8bc9068f836e8cfe9133d9240c9f344224b081"
+      ],
+      "output_sha256_count": 1,
+      "output_sha256_values": [
+        "e7aea7d01f4f57931926ca5c8528d99f3638e8a268309afef7a26dd68efa47af"
+      ]
+    },
+    "prose-greedy": {
+      "n": 6,
+      "median_tok_s": 27.855138316704668,
+      "min_tok_s": 26.632855673777613,
+      "max_tok_s": 27.954989802794557,
+      "median_acceptance_pct": 53.27612509534706,
+      "median_ttft_s": 0.0016019399918150157,
+      "cold_first_tok_s": 22.067526908608112,
+      "cold_first_acceptance_pct": 52.12765957446808,
+      "cold_first_ttft_s": 0.6427688320109155,
+      "text_sha256": null,
+      "text_sha256_count": 2,
+      "text_sha256_values": [
+        "087e61830b3abd39b46d45bb4723232857ff62104e9c340dd0f9c50c68493113",
+        "1c07535e563fb4ab17b9c14fa4346628b8220da8327d9a5c12e8894e6fc62141"
+      ],
+      "output_sha256_count": 2,
+      "output_sha256_values": [
+        "2dcb59a6a334f8c82177a17e38f64c53849dd8b01441c7144381721189267bcf",
+        "7e07faa1a7a7c13911f0a2a054704fb688502c2392a9c33097c61946767729e5"
+      ]
+    },
+    "reasoning-greedy": {
+      "n": 6,
+      "median_tok_s": 48.45471156828149,
+      "min_tok_s": 47.86589796673443,
+      "max_tok_s": 48.625795122478124,
+      "median_acceptance_pct": 80.83333333333333,
+      "median_ttft_s": 0.0018513850081944838,
+      "cold_first_tok_s": 41.11134430340923,
+      "cold_first_acceptance_pct": 85.84070796460178,
+      "cold_first_ttft_s": 0.6511586029955652,
+      "text_sha256": "9c1fb3819c8037d448deeaba9a513ea217867fbc52c63ad4a0bf17ea5e15d758",
+      "text_sha256_count": 1,
+      "text_sha256_values": [
+        "9c1fb3819c8037d448deeaba9a513ea217867fbc52c63ad4a0bf17ea5e15d758"
+      ],
+      "output_sha256_count": 1,
+      "output_sha256_values": [
+        "0ea2fa92bff0e65a20f16e0e30789476e3b2677e9cabe3712deaedf8735dc868"
+      ]
+    }
+  },
+  "frozen_prefill": [
+    {
+      "name": "fresh-4096",
+      "requested_tokens": 4096,
+      "prompt_tokens": 4100,
+      "ttft_s": 4.295882338978117,
+      "total_s": 4.297306975000538,
+      "prefill_tok_s": 954.4023035266108,
+      "cached_tokens": 0,
+      "read_mib_per_token": 1.38,
+      "route_hits_pct": 87.2
+    },
+    {
+      "name": "fresh-8192",
+      "requested_tokens": 8192,
+      "prompt_tokens": 8169,
+      "ttft_s": 6.5823144289897755,
+      "total_s": 6.584540555981221,
+      "prefill_tok_s": 1241.0528375888816,
+      "cached_tokens": 0,
+      "read_mib_per_token": 0.53,
+      "route_hits_pct": 99.0
+    },
+    {
+      "name": "fresh-16384",
+      "requested_tokens": 16384,
+      "prompt_tokens": 16313,
+      "ttft_s": 12.359971848985879,
+      "total_s": 12.362634989985963,
+      "prefill_tok_s": 1319.825012492926,
+      "cached_tokens": 0,
+      "read_mib_per_token": 0.36,
+      "route_hits_pct": 99.2
+    },
+    {
+      "name": "fresh-32768",
+      "requested_tokens": 32768,
+      "prompt_tokens": 32598,
+      "ttft_s": 23.863584954000544,
+      "total_s": 23.865211700991495,
+      "prefill_tok_s": 1366.0143713878665,
+      "cached_tokens": 0,
+      "read_mib_per_token": 0.24,
+      "route_hits_pct": 99.7
+    }
+  ],
+  "cache": {
+    "workload": "prompt-cache",
+    "name": "repeat-4k",
+    "prompt_tokens": 4127,
+    "cold_prefill_tokens": 4127,
+    "warm_cached_tokens": 4127,
+    "warm_prefill_tokens": 0
+  },
+  "agent": {
+    "workload": "agent",
+    "name": "4-turn-growing-chat",
+    "turns": 4,
+    "prompt_tokens": 737,
+    "generated_tokens": 349,
+    "total_s": 14.544727758009685,
+    "agent_tok_s": 23.994948946899882,
+    "per_turn": [
+      {
+        "turn": 0,
+        "prompt_tokens": 31,
+        "cached_tokens": 0,
+        "generated_tokens": 75,
+        "turn_s": 3.321716848993674,
+        "decode_tok_s": 27.05250814027013
+      },
+      {
+        "turn": 1,
+        "prompt_tokens": 125,
+        "cached_tokens": 106,
+        "generated_tokens": 96,
+        "turn_s": 4.453375921992119,
+        "decode_tok_s": 23.27954738437364
+      },
+      {
+        "turn": 2,
+        "prompt_tokens": 240,
+        "cached_tokens": 220,
+        "generated_tokens": 82,
+        "turn_s": 3.3267455509922,
+        "decode_tok_s": 27.16785297189476
+      },
+      {
+        "turn": 3,
+        "prompt_tokens": 341,
+        "cached_tokens": 322,
+        "generated_tokens": 96,
+        "turn_s": 3.4428115889895707,
+        "decode_tok_s": 30.147890145365544
+      }
+    ]
+  },
+  "load": {
+    "load_completed_line": "2026-12-24 16:15:45 [INFO] [loader] event=load_completed kind=text elapsed_ms=22308 monotonic_us=174520456613 model=Deepspire-V4.1-Flash-EXL3 sessions=1 context_tokens=1048576 speculative=dspark draft_limit=7 disk_cache=enabled served_names=Deepspire-V4.1-Flash-EXL3,blackriver-deepriver-flash-1214,ds-v4.1-flash-1214 rss_mib=8082 host_available_mib=8938 gpu_device_used_mib=103872 gpu_device_total_mib=119883",
+    "expert_seed_line": "2026-12-24 16:15:45 [INFO] [ds41] expert seed (/opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf.expert-hotness (blended)): cached 11000 of 12808 experts (12808 ranked) from 72.60 GiB in 15.67 s (map=4.89s read=10.78s)",
+    "sidecar_line": "ds41: EXL3 expert sidecar /opt/models/deepriver/mia-1214-exl3-155-expert-sidecar-v071: 40 layers x 384 experts, 98.72 GiB records, sidecar_id=59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71",
+    "cache_total_line": "2026-12-24 16:18:26 [INFO] [ds41] expert cache total: 98.7% route hits, 0.92 MiB read/token, 1.88 ms host wait/token (1.71 routes, 0.13 reads), 84.84 GiB allocated, 23.84 GiB prefetched (0.11 GiB dropped)",
+    "load_completed_elapsed_ms": "22308",
+    "host_available_mib": "8938",
+    "gpu_device_used_mib": "103872",
+    "gpu_device_total_mib": "119883"
+  },
+  "validation": {
+    "provenance_complete_all": true,
+    "provenance_errors_all_empty": true,
+    "same_server_pid": 1,
+    "cache_bytes_arg": 91097635952,
+    "exl3_sidecar_configured_all": true
+  }
+}

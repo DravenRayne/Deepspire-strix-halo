@@ -3,7 +3,7 @@
   "variant": "IQ2_XXS + IQ4_NL Engram",
   "repo": "AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF",
   "revision": "253fc5128d161f8824a2f3a52f7335dfdf71685f",
-  "note": "Original IQ2_XXS backbone with the IQ4_NL Engram. AtomicChat moved this build off the main branch; this is the pinned historical revision. Do not replace with the Q3_K Engram release. Local dspark entry points at the MRE IQ2_XXS padded drafter.",
+  "note": "Original IQ2_XXS backbone with the IQ4_NL Engram. AtomicChat moved this build off the main branch; this is the pinned historical revision. Do not replace with the Q3_K Engram release. Both the default EXL3 lane (flash) and the opt-in IQ2_XXS fallback (flash-iq2) share these GGUF base files, the MRE IQ2_XXS DSpark drafter, and the BF16 vision projector; the EXL3 lane adds the Mia EXL3 routed-expert sidecar.",
   "immutable": true,
   "files": [
     {
@@ -49,10 +49,10 @@
       "sha256": "5b00bbff550918c9e641b0260678b601293c1c344ab7e3bb3cc1fe261d45f50e"
     },
     {
-      "path": "../dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf",
+      "path": "../dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf",
       "role": "dspark",
-      "size": 8506279680,
-      "sha256": null
+      "size": 4139505728,
+      "sha256": "7e530a859c04fc5bbfd2854034a78b083ff289bc47fad6045c04cd7323318942"
     },
     {
       "path": "mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
@@ -90,5 +90,23 @@
       "size": 1084,
       "sha256": null
     }
-  ]
+  ],
+  "drafter": {
+    "repo": "MicaQuant/DeepSeek-V4.1-Flash-1214-DSpark-MRE",
+    "revision": "c9247319d815e366b5ee1ac0a9a9650350c8e113",
+    "path": "DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.gguf",
+    "size": 4139505728,
+    "sha256": "7e530a859c04fc5bbfd2854034a78b083ff289bc47fad6045c04cd7323318942",
+    "note": "Raw pinned file; Deepspire does not require the old 8,506,279,680-byte sparse padding used by the retired external launcher size guard."
+  },
+  "exl3_sidecar": {
+    "source_repo": "Mia-AiLab/DeepSeek-V4.1-Flash-1214-One-DGX-Spark",
+    "source_revision": "79cfc0c795b7a4035e0ea4f74bc79d8fd47cb7a0",
+    "builder": "tools/build_dsv41_expert_sidecar.py",
+    "sidecar_id": "59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71",
+    "bin_sha256": "2e0b6f91a83cba266875381513884d850ba65ccab6412cccfbc484b1429a7f0c",
+    "bin_bytes": 106005135360,
+    "records": 15360,
+    "note": "Not redistributed; build/verify locally from the pinned Mia source pack."
+  }
 }

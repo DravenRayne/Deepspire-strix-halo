@@ -6,9 +6,12 @@ engine's route table actually registers, verified against
 `build/src/src/serving/api/api_routes.cpp` and the response encoders in
 `build/src/src/protocol/chat_response/`.
 
-Base URL: `http://127.0.0.1:8091`. Served model id:
-`blackriver-deepriver-flash-1214`. No authentication; the server binds loopback
-by default.
+Base URL: `http://127.0.0.1:8091`. Default profile served model ids:
+`Deepspire-V4.1-Flash-EXL3` (default `flash` EXL3 lane) or
+`Deepspire-V4.1-Flash-IQ2XXS` (opt-in `flash-iq2` GGUF fallback), with legacy
+working aliases `blackriver-deepriver-flash-1214` and `ds-v4.1-flash-1214`.
+Examples below use the legacy alias, which remains accepted. No authentication;
+the server binds loopback by default.
 
 ---
 

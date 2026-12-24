@@ -1,11 +1,98 @@
 # Benchmarking
 
-> **Current fork benchmarks (2026-12-22, Session 14; released as v0.6.0).**
-> The Deepspire Strix Halo fork's frozen greedy results are in §0 below and in
-> `README.md` §5. The v0.5 note and the v0.2/v0.3 material that follow are
-> historical upstream protocol/records, not current fork headline numbers.
+> **Current fork benchmarks (v0.8.0, 2026-12-24).** The default EXL3 lane's
+> frozen greedy results are in §0.1 below and in `README.md` §5. §0.2 retains
+> the Session 14 frozen suite as the opt-in **IQ2_XXS GGUF fallback baseline**;
+> the S9b matched-cache paired comparison is report 0030. The v0.5 note and the
+> v0.2/v0.3 material that follow are historical upstream protocol/records, not
+> current fork headline numbers.
 
-## 0. Deepspire fork frozen greedy benchmark (2026-12-22)
+## 0. Deepspire fork frozen greedy benchmarks
+
+### 0.1 Default EXL3 lane frozen suite (v0.8.0, 2026-12-24)
+
+**Protocol.** `temperature: 0`, `top_p: 1.0`, thinking disabled, fixed prompts
+in `benchmarks/campaign.py`, **128 generated tokens**; decode uses 2 warm-up
+runs discarded + **6 measured** runs per workload (median, min–max); fresh
+prefill uses a unique UUID prefix and `cache_prompt: false` (cached tokens must
+be 0), one warm sample per size; one cold-first request after `/ready`; prompt
+cache `repeat-4k`; 4-turn growing agent. Measured on base commit `86cfc67`
+plus the v0.8.0 default-shift working tree with the unchanged 25-patch binary
+`d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`
+(`gufo version 0.43.0-deepriver (b4ffa663…)`), server `127.0.0.1:13305`,
+default `flash` EXL3 profile, served model
+`Deepspire-V4.1-Flash-EXL3` (aliases `blackriver-deepriver-flash-1214`,
+`ds-v4.1-flash-1214`).
+
+**Environment.** `EXL3_EXPERT_SIDECAR` resolved to the Mia 1.55 bpw sidecar
+(`sidecar_id=59d408df…`, 98.72 GiB / 15,360 records), raw MicaQuant MRE IQ2_XXS
+DSpark enabled, context 1,048,576, one session, `maximum` memory profile,
+automatic expert cache resolved to **91,097,635,952 B (84.84 GiB)**, 1 GiB RAM
+prompt cache, 32 GiB disk-cache budget enabled, `DS41_WIDE_SPLIT=1`,
+`DS41_WIDE_PREFILL_ROWS=9216`, `DS41_DS_EXPERT_TOPP=0.60`,
+`DS41_DS_EXPERT_MIN_K=2`, `PREFILL_BATCH=2048`. `DEEPRIVER_CONSTRUCT` was
+unset; persisted/blended hotness sidecar was active. Differences from S14 are
+the EXL3 lane, 25-patch binary, automatic 84.84 vs explicit 88.79 GiB cache,
+no construct block, and one warm prefill sample per size.
+
+**Results (raw records `benchmarks/data/20261224-161513..161820-v0.8-default-exl3-*.json`
+and summary `20261224-161842-v0.8-default-exl3-summary.json`, report 0031):**
+
+| Workload | Median tok/s | Min–max | Acceptance | Median TTFT | Cold first tok/s | Text hashes |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| code-greedy | **52.24** | 49.82–53.09 | 86.5% | 1.7 ms | 33.17 | 1 |
+| prose-greedy | **27.86** | 26.63–27.95 | 53.3% | 1.6 ms | 22.07 | **2** |
+| reasoning-greedy | **48.45** | 47.87–48.63 | 80.8% | 1.9 ms | 41.11 | 1 |
+
+Greedy prose produced two distinct text hashes across six measured runs
+(code/reasoning deterministic), consistent with the DR-18 S9b EXL3 DSpark-on
+prose nondeterminism caveat.
+
+| Fresh prefill (unique prompt, cached=0) | Actual prompt tokens | TTFT | Prefill tok/s |
+| --- | ---: | ---: | ---: |
+| Cold first request after `/ready`, requested 8,192 | 8,169 | 9.242 s | **883.91** |
+| Warm fresh, requested 4,096 | 4,100 | 4.296 s | **954.40** |
+| Warm fresh, requested 8,192 | 8,169 | 6.582 s | **1,241.05** |
+| Warm fresh, requested 16,384 | 16,313 | 12.360 s | **1,319.83** |
+| Warm fresh, requested 32,768 | 32,598 | 23.864 s | **1,366.01** |
+
+Prompt cache `repeat-4k`: 4,127/4,127 warm cached tokens, 0 prefilled. 4-turn
+growing agent: 737 prompt / 349 generated in 14.545 s = 23.99 tok/s overall
+(per-turn decode 27.05 / 23.28 / 27.17 / 30.15 tok/s; cached 0/106/220/322).
+Load: `load_completed` 22.31 s; seed 11,000 / 12,808 experts from 72.60 GiB in
+15.67 s (`map=4.89 s`, `read=10.78 s`); host `MemAvailable` 8,938 MiB at load;
+GTT used 103,872/119,883 MiB; final 98.7% route hits, 0.92 MiB read/token,
+1.88 ms host wait/token.
+
+**Reproduce** (server already running with the default EXL3 profile above):
+
+```bash
+python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
+  --model Deepspire-V4.1-Flash-EXL3 --tag v0.8-default-exl3-decode --phase decode \
+  --repeats 6 --warmup 2
+python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
+  --model Deepspire-V4.1-Flash-EXL3 --tag v0.8-default-exl3-prefill --phase prefill \
+  --prompt-tokens 4096,8192,16384,32768 --prefill-repeats 1 --prefill-warmup 0
+python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
+  --model Deepspire-V4.1-Flash-EXL3 --tag v0.8-default-exl3-cache --phase cache
+python3 benchmarks/campaign.py --base http://127.0.0.1:13305 \
+  --model Deepspire-V4.1-Flash-EXL3 --tag v0.8-default-exl3-agent --phase agent --agent-turns 4
+```
+
+Cold-first prefill is one request on a fresh start:
+`--phase prefill --prompt-tokens 8192 --prefill-repeats 1 --prefill-warmup 0`.
+
+**Caveat.** This is a fresh default-config suite, not a paired A/B
+replacement. Use report 0030 / `20261224-103114-s9b-summary.json` for matched
+80.00 GiB paired EXL3 vs IQ2_XXS deltas (EXL3 −5.2% to −9.7% DSpark-on decode,
+−8.3% to −9.4% DSpark-off decode, −10.6% to −23.9% prefill) and DR-18 for the
+quality caveats.
+
+### 0.2 Opt-in IQ2_XXS GGUF fallback baseline (Session 14, 2026-12-22; released as v0.6.0)
+
+These are the historical Session 14 frozen records for the IQ2_XXS GGUF lane,
+retained unchanged and relabelled as the opt-in `flash-iq2` fallback baseline
+after v0.8.0 made EXL3 the default.
 
 **Protocol.** `temperature: 0`, `top_p: 1.0`, thinking disabled, fixed prompts
 in `benchmarks/campaign.py`, **128 generated tokens**; decode uses 2 warm-up

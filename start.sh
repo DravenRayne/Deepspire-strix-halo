@@ -26,6 +26,8 @@ PROFILE_ID=""
 PROFILE_CONTEXT=""
 PROFILE_BACKBONE="mixed"
 PROFILE_EXL3="none"
+PROFILE_DEFAULTED=0
+PROFILE_ALIASES=()
 LIST_PROFILES=0
 CONTEXT_CLI=""
 EXL3_SIDECAR_CLI=""
@@ -44,13 +46,18 @@ Options:
   --allow-coexist    Allow launching beside ComfyUI/other GPU workloads.
   --config PATH      Use another configuration file.
   --profile ID       Start one of config/model-profiles.json's profiles.
+                     Without --profile the default profile is used
+                     (DEEPRIVER_DEFAULT_PROFILE, built-in default: flash).
   --exl3-expert-sidecar PATH
-                     Use an EXL3 routed-expert sidecar instead of the GGUF
-                     routed experts (also EXL3_EXPERT_SIDECAR or the
-                     flash-exl3 profile).
+                     Use an EXL3 routed-expert sidecar (the default flash lane;
+                     also EXL3_EXPERT_SIDECAR or DS41_EXL3_SIDECAR).
   --context N        Context tokens for this start (default: the configured value).
-  --list-profiles    Print the profile table with availability and exit.
+  --list-profiles    Print the profile table with the default marker and
+                     availability and exit.
   -h, --help         This text.
+
+Default profile: flash (EXL3 routed experts; fails closed without a verified
+sidecar). The opt-in IQ2_XXS GGUF fallback is --profile flash-iq2.
 EOF
 }
 
@@ -81,6 +88,27 @@ done
 trap 'rc=$?; echo "start.sh: failed at line $LINENO (exit $rc)" >&2' ERR
 
 fail() { printf 'start.sh: %s\n' "$*" >&2; exit 1; }
+
+exl3_setup_hint() {
+  cat >&2 <<'EOF'
+Deepspire's default EXL3 lane requires a verified routed-expert sidecar and
+fails closed; it never silently falls back to GGUF.
+  Set one up from the README Getting Started flow:
+    ./scripts/setup-models.sh --models-dir /path/to/deepriver --write-config
+    # or build/verify from a Mia EXL3 pack with tools/build_dsv41_expert_sidecar.py
+  Then set EXL3_EXPERT_SIDECAR in config/deepriver.local.env.
+  For the faster, lower-quality IQ2_XXS GGUF fallback:
+    ./start.sh --profile flash-iq2 ...
+EOF
+}
+
+exl3_fail() {
+  printf 'start.sh: %s\n' "$*" >&2
+  if [[ "$PROFILE_EXL3" == sidecar ]]; then
+    exl3_setup_hint
+  fi
+  exit 1
+}
 
 # Normalize a decimal-only string to base 10 without Bash's octal rules
 # (08 would otherwise be an arithmetic error and 0010 would be octal 8).
@@ -151,11 +179,12 @@ esac
 : "${THINK:=auto}"
 : "${REASONING_EFFORT:=auto}"
 : "${PREFILL_BATCH:=2048}"
-# Optional EXL3 routed-expert sidecar directory (empty keeps the default GGUF
-# lane). Not assigned by the tracked config, so either the local overlay or the
-# caller's environment can opt in; --exl3-expert-sidecar / profile flash-exl3
-# resolve it explicitly.
+# EXL3 routed-expert sidecar directory (the default flash lane requires it;
+# flash-iq2 suppresses it). Not assigned by the tracked config, so the local
+# overlay or the caller's environment supplies it; --exl3-expert-sidecar and
+# the flash/flash-exl3 profile resolve it explicitly.
 : "${EXL3_EXPERT_SIDECAR:=}"
+: "${DEEPRIVER_DEFAULT_PROFILE:=flash}"
 
 # Normalize and validate numeric configuration before any arithmetic or
 # child process sees it. Empty optional byte budgets keep their meaning.
@@ -223,6 +252,24 @@ doc = json.load(open(sys.argv[1]))
 for p in doc["profiles"]:
     if p["id"] == sys.argv[2]:
         print(" ".join(p.get("capabilities", [])))
+        raise SystemExit(0)
+raise SystemExit(3)
+PYEOF
+}
+profile_aliases() {
+  "$PYTHON3" - "$PROFILES_FILE" "$1" <<'PYEOF'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+for p in doc["profiles"]:
+    if p["id"] == sys.argv[2]:
+        names = []
+        if p.get("alias"):
+            names.append(p["alias"])
+        for name in p.get("aliases") or []:
+            if name and name not in names:
+                names.append(name)
+        for name in names:
+            print(name)
         raise SystemExit(0)
 raise SystemExit(3)
 PYEOF
@@ -332,19 +379,31 @@ def availability(p):
             reasons.append(f"needs runtime capability {cap}")
     return reasons
 
-print(f"{'id':17s} {'backbone':8s} {'engram':9s} {'adapter':11s} {'exl3':8s} {'available':9s} name")
+default_id = doc.get("default") or next(
+    (p["id"] for p in doc["profiles"] if p.get("default") is True), "")
+print(f"{'id':24s} {'default':7s} {'backbone':8s} {'engram':9s} {'adapter':11s} {'exl3':8s} {'available':9s} name")
 for p in doc["profiles"]:
     reasons = availability(p)
-    print(f"{p['id']:17s} {p.get('backbone','mixed'):8s} {p['engram']:9s} "
+    is_default = "yes" if p["id"] == default_id else ""
+    print(f"{p['id']:24s} {is_default:7s} {p.get('backbone','mixed'):8s} {p['engram']:9s} "
           f"{p['adapter']:11s} {p.get('exl3','none'):8s} "
           f"{'yes' if not reasons else 'NO':9s} {p['name']}")
     for r in reasons:
-        print(f"{'':17s} {r}")
+        print(f"{'':24s} {r}")
 PYEOF
 }
 if [[ "$LIST_PROFILES" == 1 ]]; then
   print_profiles
   exit 0
+fi
+if [[ -z "$PROFILE_ID" ]]; then
+  case "${DEEPRIVER_DEFAULT_PROFILE,,}" in
+    ""|none|off|no|0) ;;
+    *)
+      PROFILE_ID="$DEEPRIVER_DEFAULT_PROFILE"
+      PROFILE_DEFAULTED=1
+      ;;
+  esac
 fi
 if [[ -n "$PROFILE_ID" ]]; then
   if [[ ! -r "$PROFILES_FILE" ]]; then
@@ -352,10 +411,15 @@ if [[ -n "$PROFILE_ID" ]]; then
   fi
   p_name="$(profile_field "$PROFILE_ID" name || true)"
   if [[ -z "$p_name" ]]; then
-    echo "start.sh: unknown profile '$PROFILE_ID' (see ./start.sh --list-profiles)" >&2
+    if [[ "$PROFILE_DEFAULTED" == 1 ]]; then
+      echo "start.sh: unknown default profile '$PROFILE_ID' (from DEEPRIVER_DEFAULT_PROFILE; see ./start.sh --list-profiles)" >&2
+    else
+      echo "start.sh: unknown profile '$PROFILE_ID' (see ./start.sh --list-profiles)" >&2
+    fi
     exit 2
   fi
-  p_alias="$(profile_field "$PROFILE_ID" alias || true)"
+  PROFILE_ALIASES=()
+  mapfile -t PROFILE_ALIASES < <(profile_aliases "$PROFILE_ID" || true)
   p_backbone="$(profile_field "$PROFILE_ID" backbone || true)"
   : "${p_backbone:=mixed}"
   p_engram="$(profile_field "$PROFILE_ID" engram)"
@@ -491,10 +555,22 @@ if [[ -n "$PROFILE_ID" ]]; then
       exit 2
       ;;
   esac
-  # The published profile name is primary; the v0.2 identifier stays a working
-  # alias so existing clients keep resolving.
+  # The published profile name is primary; legacy identifiers stay working
+  # aliases so existing clients keep resolving.
   SERVED_MODEL_NAME="$p_name"
-  SERVED_MODEL_ALIAS="$p_alias"
+  SERVED_MODEL_ALIAS=""
+  _filtered_aliases=()
+  for _profile_alias in "${PROFILE_ALIASES[@]}"; do
+    if [[ -n "$_profile_alias" && "$_profile_alias" != "$SERVED_MODEL_NAME" ]]; then
+      _filtered_aliases+=("$_profile_alias")
+    fi
+  done
+  if (( ${#_filtered_aliases[@]} )); then
+    PROFILE_ALIASES=("${_filtered_aliases[@]}")
+  else
+    PROFILE_ALIASES=()
+  fi
+  unset _profile_alias _filtered_aliases
   export DEEPRIVER_PROFILE="$PROFILE_ID"
 fi
 
@@ -640,10 +716,10 @@ export DS41_PREFILL_BATCH="$PREFILL_BATCH"
 # Resolve the EXL3 sidecar path once so preflight budgets the same model the
 # server will load: start.sh --exl3-expert-sidecar wins, then EXTRA_ARGS, then
 # EXL3_EXPERT_SIDECAR (local overlay or environment), then the engine's
-# DS41_EXL3_SIDECAR fallback. Named non-EXL3 profiles stay on their GGUF lane
-# even when EXL3_EXPERT_SIDECAR is set globally; an explicit flag/EXTRA_ARGS
-# still overrides. The flash-exl3 profile requires the sidecar and fails
-# closed without it.
+# DS41_EXL3_SIDECAR fallback. The default flash (and legacy flash-exl3) profile
+# requires the sidecar and fails closed without it. Opt-in non-EXL3 profiles
+# such as flash-iq2 stay on their GGUF lane even when EXL3_EXPERT_SIDECAR is
+# set globally; an explicit flag/EXTRA_ARGS still overrides.
 EXL3_SIDECAR="$(exl3_sidecar_setting)"
 EXL3_EXTRA_PRESENT=0
 EXL3_SIDECAR_FROM_EXTRA=0
@@ -688,11 +764,11 @@ if [[ -n "$PROFILE_ID" && "$PROFILE_EXL3" != sidecar ]] \
   unset EXL3_EXPERT_SIDECAR DS41_EXL3_SIDECAR
 fi
 if [[ -n "$PROFILE_ID" && "$PROFILE_EXL3" == sidecar && -z "$EXL3_SIDECAR" ]]; then
-  fail "profile '$PROFILE_ID' needs the EXL3 routed-expert sidecar; set EXL3_EXPERT_SIDECAR or pass --exl3-expert-sidecar"
+  exl3_fail "profile '$PROFILE_ID' needs a verified EXL3 routed-expert sidecar, but none is configured"
 fi
 if [[ -n "$EXL3_SIDECAR" ]]; then
-  [[ -d "$EXL3_SIDECAR" ]] || fail "EXL3 sidecar directory not found: $EXL3_SIDECAR"
-  [[ -r "$EXL3_SIDECAR/manifest.tsv" ]] || fail "EXL3 sidecar manifest not readable: $EXL3_SIDECAR/manifest.tsv"
+  [[ -d "$EXL3_SIDECAR" ]] || exl3_fail "EXL3 sidecar directory not found: $EXL3_SIDECAR"
+  [[ -r "$EXL3_SIDECAR/manifest.tsv" ]] || exl3_fail "EXL3 sidecar manifest not readable: $EXL3_SIDECAR/manifest.tsv"
   if [[ "$PROFILE_BACKBONE" != mixed || "${DS41_NATIVE_BACKBONE:-}" == 1 ]]; then
     fail "--exl3-expert-sidecar is only supported with the mixed GGUF backbone"
   fi
@@ -773,6 +849,10 @@ for problem in d.get("problems", []):
     print(f"  BLOCK {problem}")
 PY
   say ""
+  if [[ "$PROFILE_EXL3" == sidecar ]] && grep -qiE 'exl3|sidecar' "$PRE_JSON" 2>/dev/null; then
+    exl3_setup_hint
+    say ""
+  fi
   if [[ "$PRE_RC" == 6 ]]; then
     say "DeepRiver did not start. To proceed:"
     say "  1) stop ComfyUI or the other GPU job yourself, then rerun:"
@@ -802,10 +882,22 @@ if [[ -n "${DS41_LORA:-}" ]]; then
   fi
 fi
 
+served_aliases_display=""
+if [[ -n "${SERVED_MODEL_ALIAS:-}" ]]; then served_aliases_display="$SERVED_MODEL_ALIAS"; fi
+if (( ${#PROFILE_ALIASES[@]} )); then
+  for _served_alias in "${PROFILE_ALIASES[@]}"; do
+    if [[ -z "$served_aliases_display" ]]; then
+      served_aliases_display="$_served_alias"
+    else
+      served_aliases_display+=", $_served_alias"
+    fi
+  done
+fi
+
 print_config() {
-  "$PYTHON3" - "$PRE_JSON" "$SERVED_MODEL_NAME" "${CACHE_DISK_DIR:-off}" "$THINK" "$REASONING_EFFORT" "$CACHE_BYTES" "${DS41_LORA:-}" <<'PYEOF'
+  "$PYTHON3" - "$PRE_JSON" "$SERVED_MODEL_NAME" "${CACHE_DISK_DIR:-off}" "$THINK" "$REASONING_EFFORT" "$CACHE_BYTES" "${DS41_LORA:-}" "$served_aliases_display" <<'PYEOF'
 import json, sys
-path, served, cache_disk, think, effort, cache_bytes_arg, adapter = sys.argv[1:]
+path, served, cache_disk, think, effort, cache_bytes_arg, adapter, served_aliases = sys.argv[1:]
 d = json.load(open(path))
 cfg = d["config"]
 mb = d["budget"]
@@ -820,6 +912,8 @@ cache_equiv = int(cache_bytes) // int(m["per_expert_bytes"]) if m.get("per_exper
 print("BlackRiver DeepRiver Flash Server -- resolved configuration")
 print(f"  binary            {cfg['binary']}")
 print(f"  served model      {served}")
+if served_aliases:
+    print(f"  served aliases    {served_aliases}")
 print(f"  bind              {cfg['host']}:{cfg['port']}")
 print(f"  context           {cfg['context']:,} tokens x {cfg['sessions']} session")
 print(f"  memory profile    {cfg['profile']}")
@@ -894,6 +988,11 @@ if [[ "$STREAM_EXPERTS" == 1 ]]; then CMD+=(--stream-experts); fi
 if [[ -n "$CACHE_BYTES" && "$CACHE_BYTES" != 0 ]]; then CMD+=(--expert-cache-bytes "$CACHE_BYTES"); fi
 if [[ -n "${SERVED_MODEL_ALIAS:-}" ]]; then
   CMD+=(--served-model-name "$SERVED_MODEL_ALIAS")
+fi
+if (( ${#PROFILE_ALIASES[@]} )); then
+  for _served_alias in "${PROFILE_ALIASES[@]}"; do
+    CMD+=(--served-model-name "$_served_alias")
+  done
 fi
 if [[ -n "$CACHE_DISK_DIR" ]]; then
   CMD+=(--cache-disk "$CACHE_DISK_DIR")

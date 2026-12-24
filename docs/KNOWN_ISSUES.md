@@ -27,8 +27,9 @@ a workflow or a number; **low** = cosmetic or bounded.
 | DR-15 | Decode throughput varies with cache warmth and draft acceptance | high | open, measured |
 | DR-16 | Prefill of a long new prompt is SSD-bound at about 15 MiB of expert reads per token | high | open, measured |
 | DR-17 | The launcher must provide the ROCm library path, or session creation fails | high | **fixed** in 0.3.2 |
-| DR-18 | Opt-in EXL3 lane is routed-experts only with a narrow/preliminary quality win, ~5–10% slower decode and ~10.6–23.9% slower prefill at matched cache | medium | opt-in, measured; sidecar unset lane unchanged |
+| DR-18 | Default EXL3 lane is routed-experts only with a narrow/preliminary quality win, ~5–10% slower decode and ~10.6–23.9% slower prefill at matched cache; EXL3 DSpark-on prose greedy hashes were nondeterministic | medium | default with documented caveats; `flash-iq2` is the opt-in faster/lower-quality GGUF fallback; default fails closed without a sidecar |
 | DR-19 | GPU/EXL3 integration tests are local asset-gated, not in hosted CI | medium | local validation required; opt-in `gpu-exl3` job |
+| DR-21 | Default EXL3 setup needs ~445 GiB peak disk, a ~109 GiB Mia download and sidecar build/verify time | medium | plan ≥500 GiB free; `scripts/setup-models.sh` removes the source pack after verify (~335 GiB steady); use `flash-iq2` (~236 GiB) when disk is tight |
 | DR-20 | Historical commit blobs contained pre-review hostname/private model paths; strict history scan failed | medium | **resolved**: history rewritten/sanitized; fork deleted and recreated as standalone repo; old SHAs no longer resolve |
 
 ---
@@ -471,9 +472,10 @@ without the path, the large allocation fails.
 longer depends on who started it. Verified by starting with `env -i` and a
 minimal environment: the scratch allocation now happens and the model loads.
 
-## DR-18 — Opt-in EXL3 routed-expert lane scope and trade-offs
+## DR-18 — Default EXL3 routed-expert lane scope and trade-offs
 
-**Property.** The `flash-exl3` / `--exl3-expert-sidecar` lane replaces only the
+**Property.** Since v0.8.0 the default profile `flash` uses the
+`--exl3-expert-sidecar` lane (legacy alias `flash-exl3`). It replaces only the
 40 × 384 routed experts with the Mia 1.55 bpw `mul1` sidecar. Dense attention,
 shared expert, router, head, embedded IQ4_NL Engram and DSpark remain the GGUF
 files (no EXL3 dense/MTP, no `.bias` packs, no TP2, no tails files, no routing
@@ -506,18 +508,21 @@ JSON lacks per-lane commit/binary/model/sidecar/env/probe provenance; the
 current campaign harness fixes server binding and emits a `run_manifest`, and
 future quality runs must do the same.
 
-**Consequence.** Treat `flash-exl3` as an explicit experimental-quality option
-on the same backbone, not a default replacement; keep the sidecar unset for
-the unchanged default lane. The planner accounts for the 98.72 GiB record set,
-2.585 GiB split-wide chunk scratch, 1 GiB serving headroom and 512 MiB wide
-margin, and the sidecar is not hashed per record on the hot load path (use
-`tools/verify_exl3_sidecar.py` offline). Before promoting to default, expand
-the quality panel with document-level confidence intervals, capture per-lane
-route traces, use a same-panel higher-precision reference if available, and
-investigate the S9b EXL3 DSpark-on prose determinism observation; the
-matched-cache paired speed run is now in report 0030. Details:
-`docs/EXL3-PORT.md` §15–16, §18,
-`reports/0029-exl3-session9-evaluation.md` and
+**Consequence.** EXL3 is the default lane because its narrow quality win is
+preferred for the project target, with these trade-offs made explicit; it is
+not a claim of a broad quality win. The launcher fails closed when the sidecar
+is missing, unreadable or invalid and prints setup/fallback instructions; there
+is no silent GGUF fallback. `flash-iq2` / `flash-iq2-uncensored` are the
+explicit opt-in faster/lower-quality IQ2_XXS GGUF fallbacks (no Mia pack or
+sidecar; global EXL3 env suppressed by the named profile). The planner accounts
+for the 98.72 GiB record set, 2.585 GiB split-wide chunk scratch, 1 GiB serving
+headroom and 512 MiB wide margin, and the sidecar is not hashed per record on
+the hot load path (use `tools/verify_exl3_sidecar.py` offline; full verification
+is still required during setup). Before expanding quality claims, expand the
+quality panel with document-level confidence intervals, capture per-lane route
+traces, use a same-panel higher-precision reference if available, and
+investigate the S9b EXL3 DSpark-on prose determinism observation. Details:
+`docs/EXL3-PORT.md` §15–19, `reports/0029-exl3-session9-evaluation.md` and
 `reports/0030-exl3-matched-cache-speed.md`.
 
 ## DR-19 — GPU/EXL3 integration tests are local asset-gated, not in hosted CI
@@ -569,3 +574,21 @@ pre-sanitize fork commit (`39cb6cd…`) no longer resolve on the new repository,
 and the private pre-sanitize backup mirror was removed after verification. The
 README now explicitly credits Gufo (MIT), BlackRiver DeepRiver Flash Server
 (MIT) and Crucible (Apache-2.0) as the project's upstream foundations.
+
+## DR-21 — Default EXL3 provisioning disk/time cost
+
+**Property.** A fresh default EXL3 setup needs the ~232 GiB AtomicChat GGUF
+base, the ~4 GiB MicaQuant MRE drafter, the ~109 GiB Mia EXL3 source pack, and
+the locally built ~99 GiB sidecar: ~445 GiB peak (~500 GiB recommended plus
+build/cache headroom). The Mia download, sidecar build and full verification
+(~15,360 records plus source hashing) take materially more time than the
+GGUF-only path.
+
+**Consequence.** Provisioning requirements are stated up front in README §3
+and the helper checks free disk before downloading. `scripts/setup-models.sh`
+is idempotent, verifies the drafter and sidecar, and removes the Mia source
+pack after successful verification unless `--keep-source` is passed (~335 GiB
+steady state for base + drafter + sidecar). `--skip-sidecar-build` prepares
+only the shared GGUF base/drafter (~236 GiB) for the opt-in `flash-iq2`
+fallback. Users who skip the sidecar get a clear fail-closed message pointing
+to setup or fallback rather than a broken default start.
