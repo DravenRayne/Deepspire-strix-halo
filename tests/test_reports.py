@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Consistency checks for the tracked Session 9 records and report."""
 
+import csv
 import glob
 import hashlib
 import json
@@ -14,6 +15,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA = os.path.join(ROOT, "benchmarks", "data")
 REPORT = os.path.join(ROOT, "reports", "0029-exl3-session9-evaluation.md")
 SUMMARY = os.path.join(DATA, "20261223-201500-s9-summary.json")
+S9B_SUMMARY = os.path.join(DATA, "20261224-103114-s9b-summary.json")
+S9B_REPORT = os.path.join(ROOT, "reports", "0030-exl3-matched-cache-speed.md")
 QUALITY = os.path.join(DATA, "20261223-201500-s9-quality-report.json")
 QUALITY_AB = os.path.join(DATA, "20261223-201500-s9-quality-bf16-vs-fp32.json")
 PANEL_MANIFEST = os.path.join(ROOT, "benchmarks", "quality", "panel", "manifest.json")
@@ -360,6 +363,318 @@ class S9ReportTests(unittest.TestCase):
             self.assertIn(phrase, self.flat_report, phrase)
         self.assertNotIn("thresholds are complementary on this panel",
                          self.flat_report)
+
+
+class S9bMatchedCacheTests(unittest.TestCase):
+    """Consistency checks for the S9b matched-cache paired benchmark."""
+
+    TAGS = (
+        "s9b-exl3-cold-first-prefill", "s9b-exl3-prefill",
+        "s9b-exl3-decode-dspark", "s9b-exl3-cache", "s9b-exl3-agent",
+        "s9b-exl3-decode-nodspark",
+        "s9b-iq2-cold-first-prefill", "s9b-iq2-prefill",
+        "s9b-iq2-decode-dspark", "s9b-iq2-cache", "s9b-iq2-agent",
+        "s9b-iq2-decode-nodspark",
+    )
+    BUDGET = 85899345920
+    BINARY = "d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83"
+    SIDECAR_ID = "59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.summary = load(S9B_SUMMARY)
+        with open(S9B_REPORT, encoding="utf-8") as f:
+            cls.report = f.read()
+        cls.flat_report = re.sub(r"\s+", " ", cls.report)
+        cls.docs = {}
+        cls.files = {}
+        for tag in cls.TAGS:
+            name = cls.summary["files"][tag]
+            cls.files[tag] = name
+            cls.docs[tag] = load(os.path.join(DATA, name))
+
+    def test_raw_records_provenance_and_matched_cache(self):
+        environments = {}
+        for tag, doc in self.docs.items():
+            prov = doc["provenance"]
+            manifest = doc["run_manifest"]
+            self.assertEqual(prov["tag"], tag)
+            self.assertEqual(manifest["schema"], "deepriver-benchmark-run-manifest-v1")
+            self.assertTrue(manifest["provenance_complete"], tag)
+            self.assertEqual(manifest["provenance_errors"], [], tag)
+            self.assertEqual(manifest["git"]["commit"],
+                             "e91c5beaf601025195f004b92b05955a1b732a67")
+            self.assertEqual(len(manifest["server"]["argv"]) > 0, True)
+            self.assertTrue(isinstance(manifest["server"]["pid"], int))
+            self.assertEqual(manifest["server"]["executable_sha256"], self.BINARY)
+            self.assertEqual(manifest["artifacts"]["engine_binary_local_sha256"], self.BINARY)
+            self.assertEqual(
+                self.summary["provenance"]["model_manifest_sha256"],
+                manifest["artifacts"]["model_manifest_sha256"])
+            self.assertEqual(
+                manifest["artifacts"]["patches_sha256sums_sha256"],
+                "406d744160360c5eb86911403374f294c99b4e5f573c8aca451ad75b75f16f87")
+            self.assertEqual(
+                manifest["artifacts"]["patched_tree_manifest_sha256"],
+                "edfc9c66b92c49246647a91821e71f41bfe2844479fd577e9d8294b48b652c1f")
+            self.assertEqual(
+                manifest["artifacts"]["build_info_sha256"],
+                "6b5bd90e2e262c4582298cce4b09640931be98a875afd0d29b09fe3233348aaa")
+
+            # Identical explicit cache budget on both lanes, in both cmdline and env.
+            cmd = manifest["server"]["cmdline"]
+            match = re.search(r"--expert-cache-bytes (\d+)", cmd)
+            self.assertIsNotNone(match, tag)
+            self.assertEqual(int(match.group(1)), self.BUDGET, tag)
+            self.assertEqual(
+                manifest["server"]["environment"]["EXPERT_CACHE_BYTES"],
+                str(self.BUDGET), tag)
+            self.assertEqual(self.summary["provenance"]["cache_budgets_by_tag"][tag],
+                             self.BUDGET)
+            self.assertEqual(self.summary["provenance"]["cache_budget_gib"], 80.0)
+
+            # Lane selection is the only sidecar difference.
+            env = manifest["server"]["environment"]
+            sidecar = manifest["sidecar"]
+            if tag.startswith("s9b-exl3"):
+                self.assertTrue(sidecar["configured"], tag)
+                self.assertEqual(sidecar["sidecar_id"], self.SIDECAR_ID)
+                self.assertEqual(
+                    sidecar["path"],
+                    "/opt/models/deepriver/mia-1214-exl3-155-expert-sidecar-v071")
+                self.assertEqual(
+                    sidecar["current_sha256"],
+                    "e7135af5d87c5699218312563b23d989a27bdb18d6fa76a8be1550d9ec54dab2")
+                self.assertEqual(
+                    sidecar["manifest_json_sha256"],
+                    "82712ce78ecb0b6b1ca5051f1fe78b82ca6227ba47cc8fc6102b8f2de5dd1a8b")
+                self.assertIn("--exl3-expert-sidecar", cmd)
+                self.assertEqual(env["DS41_EXL3_CHUNK_ROWS"], "9216")
+                self.assertEqual(env["DS41_EXL3_GROUPED"], "1")
+                self.assertEqual(env["DS41_EXL3_ROUND_BF16"], "0")
+                self.assertIn("DS41_EXL3_SIDECAR", env)
+            else:
+                self.assertFalse(sidecar["configured"], tag)
+                self.assertIsNone(sidecar["sidecar_id"])
+                self.assertNotIn("--exl3-expert-sidecar", cmd)
+                for key in ("DS41_EXL3_SIDECAR", "DS41_EXL3_CHUNK_ROWS",
+                            "DS41_EXL3_GROUPED", "DS41_EXL3_ROUND_BF16"):
+                    self.assertNotIn(key, env, tag)
+            expected_dspark = "0" if "nodspark" in tag else "1"
+            self.assertEqual(env["DSPARK_ENABLED"], expected_dspark, tag)
+            self.assertEqual(env["DS41_WIDE_SPLIT"], "1")
+            self.assertEqual(env["DS41_WIDE_PREFILL_ROWS"], "9216")
+            self.assertEqual(env["DS41_DS_EXPERT_TOPP"], "0.60")
+            self.assertEqual(env["DS41_DS_EXPERT_MIN_K"], "2")
+            self.assertEqual(env["DS41_EXPERT_HOTNESS"], "0")
+            self.assertEqual(env["DS41_PREFILL_BATCH"], "2048")
+            self.assertEqual(env["PREFILL_BATCH"], "2048")
+            self.assertEqual(env["CONTEXT"], "1048576")
+            self.assertEqual(env["SESSIONS"], "1")
+            self.assertEqual(env["MEMORY_PROFILE"], "maximum")
+            self.assertEqual(env["VISION_ENABLED"], "1")
+            self.assertEqual(self.summary["provenance"]["environment_by_tag"][tag], env)
+            environments[tag] = env
+
+        common = self.summary["common_environment"]
+        for key, value in common.items():
+            for tag, env in environments.items():
+                self.assertEqual(env.get(key), value, (tag, key))
+        self.assertEqual(common["DS41_DS_EXPERT_TOPP"], "0.60")
+        self.assertEqual(common["DS41_DS_EXPERT_MIN_K"], "2")
+        self.assertEqual(common["DS41_EXPERT_HOTNESS"], "0")
+        self.assertFalse(any("exl3" in tag and not doc["run_manifest"]["sidecar"]["configured"]
+                             for tag, doc in self.docs.items()))
+
+    def test_decode_pair_aggregates_and_report_numbers(self):
+        expected = {
+            ("exl3", "decode_dspark", "code-greedy"):
+                (51.9164, 49.8837, 52.6038, 86.9565, 32.5860),
+            ("exl3", "decode_dspark", "prose-greedy"):
+                (26.8979, 25.3627, 27.6830, 52.3570, 21.6371),
+            ("exl3", "decode_dspark", "reasoning-greedy"):
+                (49.2457, 49.1853, 49.5358, 84.3542, 39.2502),
+            ("iq2", "decode_dspark", "code-greedy"):
+                (57.4797, 56.4333, 57.6745, 90.5848, 38.9533),
+            ("iq2", "decode_dspark", "prose-greedy"):
+                (28.3736, 27.3891, 28.6437, 50.4673, 21.7595),
+            ("iq2", "decode_dspark", "reasoning-greedy"):
+                (52.1210, 51.3291, 52.7455, 85.3982, 40.4202),
+            ("exl3", "decode_nodspark", "code-greedy"):
+                (22.3616, 22.2037, 22.4874, None, 18.4213),
+            ("exl3", "decode_nodspark", "prose-greedy"):
+                (22.6216, 22.4168, 22.6879, None, 19.7055),
+            ("exl3", "decode_nodspark", "reasoning-greedy"):
+                (22.4656, 22.3405, 22.4897, None, 20.1495),
+            ("iq2", "decode_nodspark", "code-greedy"):
+                (24.6852, 23.7394, 24.6959, None, 20.2204),
+            ("iq2", "decode_nodspark", "prose-greedy"):
+                (24.6712, 24.6041, 24.7043, None, 19.9273),
+            ("iq2", "decode_nodspark", "reasoning-greedy"):
+                (24.5843, 24.5665, 24.6047, None, 20.9125),
+        }
+        # Recompute every aggregate directly from the raw records.
+        for lane in ("exl3", "iq2"):
+            for arm in ("decode_dspark", "decode_nodspark"):
+                name = self.files[f"s9b-{lane}-{'decode-dspark' if arm == 'decode_dspark' else 'decode-nodspark'}"]
+                raw = self.docs[f"s9b-{lane}-{'decode-dspark' if arm == 'decode_dspark' else 'decode-nodspark'}"]
+                for workload in ("code-greedy", "prose-greedy", "reasoning-greedy"):
+                    measured = [r for r in raw["records"]
+                                if r.get("workload") == "decode"
+                                and r["name"] == workload
+                                and r.get("phase") == "measured"]
+                    cold = [r for r in raw["records"]
+                            if r.get("workload") == "decode"
+                            and r["name"] == workload
+                            and r.get("phase") == "warmup"]
+                    values = [r["decode_tok_s"] for r in measured]
+                    accs = [r["draft_acceptance_pct"] for r in measured
+                            if isinstance(r.get("draft_acceptance_pct"), (int, float))]
+                    entry = self.summary[lane][arm][workload]
+                    self.assertEqual(entry["n"], 6)
+                    self.assertEqual(entry["source"], name)
+                    self.assertAlmostEqual(entry["median_tok_s"], statistics.median(values), places=12)
+                    self.assertAlmostEqual(entry["min_tok_s"], min(values), places=12)
+                    self.assertAlmostEqual(entry["max_tok_s"], max(values), places=12)
+                    self.assertAlmostEqual(entry["cold_first_tok_s"], cold[0]["decode_tok_s"], places=12)
+                    if accs:
+                        self.assertAlmostEqual(
+                            entry["median_acceptance_pct"], statistics.median(accs), places=12)
+                    else:
+                        self.assertIsNone(entry["median_acceptance_pct"])
+                    med, lo, hi, acc, cold_first = expected[(lane, arm, workload)]
+                    self.assertAlmostEqual(entry["median_tok_s"], med, places=3)
+                    self.assertAlmostEqual(entry["min_tok_s"], lo, places=3)
+                    self.assertAlmostEqual(entry["max_tok_s"], hi, places=3)
+                    self.assertAlmostEqual(entry["cold_first_tok_s"], cold_first, places=3)
+                    if acc is not None:
+                        self.assertAlmostEqual(entry["median_acceptance_pct"], acc, places=3)
+
+        # Determinism anomaly: EXL3 DSpark-on prose has 4 hashes, all else 1.
+        for key, entry in self.summary["determinism"].items():
+            expected_count = 4 if key == "exl3/decode_dspark/prose-greedy" else 1
+            self.assertEqual(entry["text_sha256_count"], expected_count, key)
+            self.assertEqual(entry["output_sha256_count"], expected_count, key)
+
+        # Paired comparisons are derived exactly from the lane medians.
+        for key, comp in self.summary["comparisons"]["decode"].items():
+            arm, workload = key.split("/", 1)
+            e = self.summary["exl3"][f"decode_{arm}"][workload]["median_tok_s"]
+            i = self.summary["iq2"][f"decode_{arm}"][workload]["median_tok_s"]
+            self.assertAlmostEqual(comp["exl3_median_tok_s"], e, places=12)
+            self.assertAlmostEqual(comp["iq2_median_tok_s"], i, places=12)
+            self.assertAlmostEqual(comp["delta_tok_s"], e - i, places=12)
+            self.assertAlmostEqual(comp["delta_pct"], 100.0 * (e / i - 1.0), places=12)
+        for key in ("dspark/code-greedy", "dspark/prose-greedy",
+                    "dspark/reasoning-greedy", "nodspark/code-greedy",
+                    "nodspark/prose-greedy", "nodspark/reasoning-greedy"):
+            comp = self.summary["comparisons"]["decode"][key]
+            self.assertLess(comp["delta_tok_s"], 0)
+            self.assertLess(comp["delta_pct"], 0)
+
+        for text in ("51.92", "49.88–52.60", "57.48", "56.43–57.67",
+                     "26.90", "25.36–27.68", "28.37", "27.39–28.64",
+                     "49.25", "49.19–49.54", "52.12", "51.33–52.75",
+                     "22.36", "24.69", "22.62", "24.67", "22.47", "24.58",
+                     "−9.7%", "−5.2%", "−5.5%", "−9.4%", "−8.3%", "−8.6%",
+                     "85,899,345,920", "80.00", "not text-deterministic",
+                     "four distinct text/output hashes",
+                     "supersedes **only** the S9 speed-cache-budget caveat"):
+            self.assertIn(text, self.report, text)
+        self.assertIn("matched", self.flat_report)
+
+    def test_prefill_cache_agent_and_log_summary(self):
+        # Recompute fresh-prefill aggregates from raw records.
+        prefill_expected = {
+            ("exl3", "prefill_cold", "4096"): (796.1975, 1),
+            ("exl3", "prefill_cold", "16384"): (1226.9556, 1),
+            ("exl3", "prefill_cold", "32768"): (1366.9884, 1),
+            ("iq2", "prefill_cold", "4096"): (1046.1672, 1),
+            ("iq2", "prefill_cold", "16384"): (1469.7056, 1),
+            ("iq2", "prefill_cold", "32768"): (1587.6900, 1),
+            ("exl3", "prefill_warm", "4096"): (1033.9073, 3),
+            ("exl3", "prefill_warm", "16384"): (1330.4083, 3),
+            ("exl3", "prefill_warm", "32768"): (1369.1055, 3),
+            ("iq2", "prefill_warm", "4096"): (1288.5448, 3),
+            ("iq2", "prefill_warm", "16384"): (1550.3245, 3),
+            ("iq2", "prefill_warm", "32768"): (1531.1032, 3),
+        }
+        for lane in ("exl3", "iq2"):
+            for phase, tag in (
+                ("prefill_cold", f"s9b-{lane}-cold-first-prefill"),
+                ("prefill_warm", f"s9b-{lane}-prefill"),
+            ):
+                doc = self.docs[tag]
+                for size in ("4096", "16384", "32768"):
+                    recs = [r for r in doc["records"]
+                            if r.get("workload") == "prefill"
+                            and r.get("requested_tokens") == int(size)]
+                    measured = [r for r in recs if r.get("phase", "measured") == "measured"]
+                    vals = [r["prefill_tok_s"] for r in measured]
+                    entry = self.summary[lane][phase][size]
+                    self.assertEqual(entry["n"], len(vals))
+                    self.assertAlmostEqual(entry["median_tok_s"], statistics.median(vals), places=12)
+                    self.assertAlmostEqual(entry["min_tok_s"], min(vals), places=12)
+                    self.assertAlmostEqual(entry["max_tok_s"], max(vals), places=12)
+                    self.assertTrue(all(r.get("cached_tokens") == 0 for r in recs))
+                    med, n = prefill_expected[(lane, phase, size)]
+                    self.assertEqual(entry["n"], n)
+                    self.assertAlmostEqual(entry["median_tok_s"], med, places=3)
+        for key, comp in self.summary["comparisons"]["prefill"].items():
+            phase, size = key.split("/")
+            e = self.summary["exl3"][phase][size]["median_tok_s"]
+            i = self.summary["iq2"][phase][size]["median_tok_s"]
+            self.assertAlmostEqual(comp["delta_tok_s"], e - i, places=12)
+            self.assertAlmostEqual(comp["delta_pct"], 100.0 * (e / i - 1.0), places=12)
+            self.assertLess(comp["delta_tok_s"], 0)
+
+        for text in ("796.20", "1,046.17", "1,226.96", "1,469.71",
+                     "1,366.99", "1,587.69", "1,033.91", "1,288.54",
+                     "1,330.41", "1,550.32", "1,369.11", "1,531.10",
+                     "−23.9%", "−16.5%", "−13.9%", "−19.8%", "−14.2%", "−10.6%"):
+            self.assertIn(text, self.report, text)
+
+        # Cache/agent blocks are copied from the raw records; log extracts show
+        # 80.00 GiB allocated and all wide acquires mapped with no releases.
+        for lane in ("exl3", "iq2"):
+            cache_doc = self.docs[f"s9b-{lane}-cache"]
+            agent_doc = self.docs[f"s9b-{lane}-agent"]
+            self.assertEqual(self.summary[lane]["cache"], cache_doc["records"][0])
+            self.assertEqual(self.summary[lane]["agent"], agent_doc["records"][0])
+            for arm in ("log", "log_nodspark"):
+                log = self.summary[lane][arm]
+                self.assertEqual(log.get("expert_cache_allocated_gib_values"), [80.0])
+                self.assertTrue(log.get("expert_seed"))
+                self.assertTrue(log.get("expert_cache_intervals"))
+                self.assertTrue(log.get("load_completed"))
+            # Only the DSpark-on process also ran the prefill campaigns.
+            log = self.summary[lane]["log"]
+            self.assertEqual(len(log.get("wide_prefill_acquires", [])), 16)
+            for line in log["wide_prefill_acquires"]:
+                self.assertIn("mapped=1", line)
+                self.assertIn("released_bytes=0", line)
+            self.assertEqual(self.summary[lane]["log_nodspark"].get(
+                "wide_prefill_acquires", []), [])
+        self.assertEqual(self.summary["exl3"]["cache"]["warm_cached_tokens"], 4126)
+        self.assertEqual(self.summary["iq2"]["cache"]["warm_cached_tokens"], 4124)
+        self.assertIn("4,126/4,129", self.report)
+        self.assertIn("4,124/4,128", self.report)
+
+    def test_raw_records_indexed_and_sanitized(self):
+        index_path = os.path.join(DATA, "index.csv")
+        with open(index_path, newline="", encoding="utf-8") as f:
+            reader = csv.DictReader(f)
+            rows = [r for r in reader if r.get("tag", "").startswith("s9b-")]
+        self.assertEqual({r["tag"] for r in rows}, set(self.TAGS))
+        for tag in self.TAGS:
+            self.assertEqual(sum(1 for r in rows if r["tag"] == tag),
+                             len(self.docs[tag]["records"]), tag)
+        for tag in self.TAGS:
+            text = json.dumps(self.docs[tag], ensure_ascii=False)
+            for forbidden in ("/" + "srv" + "/models",
+                              "/" + "home" + "/draven",
+                              "framework" + "-node-1"):
+                self.assertNotIn(forbidden, text, tag)
 
 
 if __name__ == "__main__":

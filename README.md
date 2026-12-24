@@ -30,13 +30,13 @@ Current fork state (2026-12-24):
 
 | Item | Value |
 | --- | --- |
-| Release | **v0.7.1** — bugfix and hardening update for v0.7.0 (25-patch series): launcher/planner checks, sidecar integrity/publication fixes, EXL3 kernel/runtime bounds and correctness fixes, store grant/async/release fixes, quality-harness validation and corrected S9 figures, server-bound campaign provenance; prior [v0.7.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0) · [v0.6.2](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2) · [v0.6.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
+| Release | **v0.7.2** — cleanup update: sanitized git history and publication history scan, rebuilt generation-layout EXL3 sidecar, matched-cache S9b paired benchmark/report (80.00 GiB explicit cache; engine binary unchanged from v0.7.1); prior [v0.7.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.1) · [v0.7.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0) · [v0.6.2](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2) · [v0.6.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
 | Upstream engine | Gufo v0.43.0 (`b4ffa663343bc76d565d554a91a4985e8fe005e7`) |
 | Fork patch series | **25 patches** (`0001`–`0005` base DeepRiver + 20 fork/local patches including EXL3 format/manifest/store/kernels/prefill/tuning/quality and the v0.7.1 review fixes), applied by `scripts/prepare-source.sh` |
-| Release binary (v0.7.1 clean build) | `bin/gufo` SHA-256 `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83` |
+| Release binary (v0.7.1 clean build; unchanged in v0.7.2) | `bin/gufo` SHA-256 `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83` |
 | Checkpoint | `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`, revision `253fc5128d161f8824a2f3a52f7335dfdf71685f` (pinned historical revision, not `main`) |
 | Active model configuration | Default: IQ2_XXS backbone + embedded IQ4_NL Engram (103.00 GiB), MRE IQ2_XXS padded DSpark (3.98 GiB resident), BF16 vision (927 MiB lazy upload). Opt-in `flash-exl3`: same GGUF dense/Engram/DSpark/vision with Mia 1.55 bpw EXL3 routed-expert sidecar (98.72 GiB sidecar) |
-| Validation | clean-tree `scripts/prepare-source.sh` (25 patches) + `BUILD_TESTS=1 scripts/build.sh`; ctest clean run 22 passed + 2 asset-gated skipped (`exl3_format`, `text_lora`; both passed with local assets) + real-model LoRA runtime test; `scripts/check-static.sh` OK; `scripts/check-publication.sh` current-tree OK (`--history` flags pre-existing historical blobs — DR-20); default/EXL3 dry-run checks pass; S9 artifacts re-scored with corrected quality harness (unmatched cache budgets and provenance limits remain documented) |
+| Validation | clean-tree `scripts/prepare-source.sh` (25 patches) + `BUILD_TESTS=1 scripts/build.sh`; ctest clean run 22 passed + 2 asset-gated skipped (`exl3_format`, `text_lora`; both passed with local assets) + real-model LoRA runtime test; history rewritten/sanitized (117 commits/branches/tags) and fork updated; `scripts/check-static.sh`, `scripts/check-publication.sh` and `--history` all PASS; generation-layout EXL3 sidecar rebuilt and fully verified (`sidecar_id=59d408df…`, `bin_sha256=2e0b6f91…`) with `DS41_EXL3_VERIFY_BIN=1` live smoke `Paris`; S9b matched-cache paired rerun (80.00 GiB explicit cache both lanes, server-bound `run_manifest`) recorded in `reports/0030`; S9 quality caveats/provenance limits remain documented |
 | Frozen benchmarks | 2026-12-22 greedy protocol below; the eight Session 14 frozen raw records are tracked in `benchmarks/data/` and indexed in `benchmarks/data/index.csv` |
 
 Fork-specific patch history is in [`STRIX-HALO.md`](STRIX-HALO.md); general
@@ -445,20 +445,27 @@ sidecar manifest is configured.
 Memory impact (measured planner): the 98.72 GiB record set replaces the
 123.00 GiB routed experts, plus EXL3 chunk scratch (2.585 GiB split-wide at the
 default 9216-row chunk; 0.574 GiB at 2048), 1 GiB serving headroom (3 GiB
-non-serving reserve), and a 512 MiB wide-prefill margin; the measured default
-resolved to an ~86–88 GiB expert cache. See `docs/MEMORY-BUDGET.md` §2.2.
+non-serving reserve), and a 512 MiB wide-prefill margin; earlier validation
+resolved to an ~86–88 GiB expert cache, while the S9b matched-cache run's
+preflight on the final binary/context allowed 84.0 GiB host room and used an
+explicit 80.00 GiB cap for both lanes. See `docs/MEMORY-BUDGET.md` §2.2.
 
 Known limits: routed experts only (no EXL3 dense/MTP/head; no `.bias`
 support), no TP2/tails/routing trace, no sub-expert overlap, quality win is
 narrow and preliminary (1.16 block SE; document bootstrap 95% CI includes zero; wiki-domain and
-low-K-token regressions), and EXL3 prefill is ~14–16% slower than IQ2_XXS
-(still >2.6× the 500 tok/s gate). Frozen S9 results: held-out NLL/PPL 0.76145
-/ 2.141 vs IQ2_XXS 0.77617 / 2.173; warm DSpark decode 55.53 / 30.98 / 48.35
-tok/s code/prose/reasoning (speed lanes had different cache budgets, see
-report); cold 16K fresh prefill 1,295 tok/s; greedy "The capital of France
-is" → `Paris`; default lane with sidecar unset unchanged. Full details in
-[`docs/EXL3-PORT.md`](docs/EXL3-PORT.md) §15–16 and
-[`reports/0029-exl3-session9-evaluation.md`](reports/0029-exl3-session9-evaluation.md).
+low-K-token regressions). Historical S9 speed lanes used unmatched cache
+budgets; the S9b matched-cache paired rerun at 80.00 GiB explicit cache on both
+lanes measured EXL3 5.2–9.7% slower DSpark-on decode, 8.3–9.4% slower
+DSpark-off decode and 10.6–23.9% slower fresh prefill than IQ2_XXS (16K cold
+1,226.96 / warm 1,330.41 tok/s, still >2.4× the 500 tok/s gate), and noted
+non-deterministic EXL3 DSpark-on prose hashes (4 across 6 measured runs).
+Frozen S9 results remain: held-out NLL/PPL 0.76145 / 2.141 vs IQ2_XXS 0.77617
+/ 2.173; warm DSpark decode 55.53 / 30.98 / 48.35 tok/s code/prose/reasoning;
+cold 16K fresh prefill 1,295 tok/s; greedy "The capital of France is" →
+`Paris`; default lane with sidecar unset unchanged. Full details in
+[`docs/EXL3-PORT.md`](docs/EXL3-PORT.md) §15–16, §18,
+[`reports/0029-exl3-session9-evaluation.md`](reports/0029-exl3-session9-evaluation.md)
+and [`reports/0030-exl3-matched-cache-speed.md`](reports/0030-exl3-matched-cache-speed.md).
 
 ---
 
@@ -586,6 +593,38 @@ only through the launcher/profile or sidecar flag/env described in §8.1; see
   `reports/0029-exl3-session9-evaluation.md`.
 - Release record:
   `docs/2026-12-24-deepriver-v0.7.1-review-fixes-release.md`.
+
+---
+
+## 10.2 Validation run (v0.7.2 cleanup update, 2026-12-24)
+
+- History rewrite: `git filter-repo` rewrote all 117 commits and all
+  branches/tags with generic host/private-root replacements (same HEAD tree);
+  the fork was force-pushed and tracking refs refreshed; the publication
+  history scan now excludes the gate script itself (commit `e91c5be`).
+  `scripts/check-publication.sh` and `--history` pass; old GitHub SHAs remain
+  fetchable by exact SHA until a repo-level purge (DR-20).
+- Sidecar rebuilt with the current builder into a generation layout (`CURRENT`
+  + `generations/<id>` hardlinks); identity is unchanged
+  (`sidecar_id=59d408df…`, `bin_sha256=2e0b6f91…`,
+  `bin_bytes=106,005,135,360`). `tools/verify_exl3_sidecar.py --workers 8`
+  passed all 15,360 records and source checkpoint fingerprint/bias scan;
+  `DS41_EXL3_VERIFY_BIN=1` live smoke loaded the new sidecar and returned
+  `Paris`; default startup keeps whole-bin verification opt-in; the local
+  untracked overlay was switched.
+- Matched-cache S9b paired rerun (`reports/0030-exl3-matched-cache-speed.md`,
+  commit `e91c5be`, unchanged binary): 12 raw campaign records / 130 index
+  rows, server-bound `run_manifest` with `provenance_complete=true`, identical
+  explicit `--expert-cache-bytes 85899345920` (80.00 GiB) both lanes, summary
+  `benchmarks/data/20261224-103114-s9b-summary.json`. EXL3 vs IQ2_XXS:
+  −5.2% to −9.7% DSpark-on decode, −8.3% to −9.4% DSpark-off decode, −10.6%
+  to −23.9% fresh prefill; still clears speed gates. Consistency tests added
+  to `tests/test_reports.py`; docs/known-issues updated; EXL3 DSpark-on prose
+  hash non-determinism documented as follow-up.
+- Final gates: `scripts/prepare-source.sh`, `scripts/check-static.sh`,
+  `scripts/check-publication.sh`, `scripts/check-publication.sh --history`,
+  Python suites and `scripts/test-loader.sh` pass; release record:
+  `docs/2026-12-24-deepriver-v0.7.2-cleanup-release.md`.
 
 ---
 

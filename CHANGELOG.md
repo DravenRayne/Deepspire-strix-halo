@@ -17,6 +17,66 @@ routed-expert lane and the v0.7.1 review fixes for **25 patches total** in
 AtomicChat's quantization of DeepSeek's model; the optional EXL3 sidecar is
 built offline from the Mia EXL3 pack and is not redistributed.
 
+## [0.7.2] - 2026-12-24 (cleanup: sanitized history, rebuilt sidecar, matched-cache S9b rerun)
+
+Release: <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.2>
+
+Cleanup update for the v0.7.1 release; engine binary and 25-patch series are
+unchanged (`bin/gufo` SHA-256
+`d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`). The default GGUF lane and opt-in `flash-exl3` semantics are unchanged.
+
+### Changed
+- **Sanitized git history:** all 117 commits, branches and annotated tags were
+  rewritten with `git filter-repo` to replace the old lab hostname and private
+  model-root paths in historical blobs (same HEAD tree) and force-pushed to the
+  fork. Old commit SHAs may remain fetchable directly from GitHub until a
+  repo-level purge (see `docs/KNOWN_ISSUES.md` DR-20).
+- **Publication history gate:** `scripts/check-publication.sh --history` now
+  excludes the gate script's own pattern-list source lines from the diff scan
+  (commit `e91c5be`); both current-tree and `--history` gates pass on the
+  rewritten history and patch manifests.
+- **Rebuilt EXL3 sidecar:** current builder produced the generation layout
+  (`CURRENT`, immutable `generations/<id>/`, top-level hardlinks) with
+  unchanged deterministic identity (`sidecar_id=59d408df…`,
+  `bin_sha256=2e0b6f91…`, 106,005,135,360 bytes, 15,360 records). Full offline
+  verifier passed all records + source fingerprint/bias scan; `DS41_EXL3_VERIFY_BIN=1`
+  live smoke loaded and returned `Paris`; default startup keeps whole-bin
+  verification opt-in; local untracked overlay switched.
+- **Docs/evidence:** S9b matched-cache paired speed rerun records, summary,
+  consistency tests and report `reports/0030-exl3-matched-cache-speed.md`;
+  README, PROJECT_STATUS, EXL3-PORT, VALIDATION, KNOWN_ISSUES, benchmark data
+  index and this changelog updated.
+
+### Measured (S9b matched-cache paired rerun, commit `e91c5be`)
+- Both lanes used the same explicit `--expert-cache-bytes 85899345920`
+  (80.00 GiB; the planned 86.81 GiB exceeded that run's 84.0 GiB preflight host
+  room), fresh server processes per lane/arm, `CACHE_DISK=off`,
+  `DS41_EXPERT_HOTNESS=0`, explicit `DS41_DS_EXPERT_TOPP=0.60` /
+  `DS41_DS_EXPERT_MIN_K=2`, and server-bound `run_manifest`
+  (`provenance_complete=true`) in every raw record.
+- Warm DSpark decode median (min–max, n=6): EXL3 51.92 / 26.90 / 49.25 tok/s
+  code/prose/reasoning vs IQ2_XXS 57.48 / 28.37 / 52.12 (−9.7% / −5.2% / −5.5%);
+  DSpark off 22.36 / 22.62 / 22.47 vs 24.69 / 24.67 / 24.58 (−9.4% / −8.3% /
+  −8.6%).
+- Fresh prefill cold-first/warm: EXL3 4K 796.20 / 1,033.91, 16K 1,226.96 /
+  1,330.41, 32K 1,366.99 / 1,369.11 tok/s vs IQ2_XXS 1,046.17 / 1,288.54,
+  1,469.71 / 1,550.32, 1,587.69 / 1,531.10 (10.6–23.9% slower).
+- Load/seed: EXL3 21.48 s load, 10,395/11,895 experts from 69.72 GiB in 15.10 s;
+  IQ2_XXS 18.80 s load, 9,980/9,993 from 79.87 GiB in 15.00 s; both 80.00 GiB
+  allocated cache; wide prefill acquires all `mapped=1`/`released_bytes=0`.
+- Caveat: EXL3 DSpark-on prose produced four distinct greedy text hashes across
+  six measured runs (all other arms deterministic); flagged for follow-up. This
+  rerun supersedes only the historical S9 speed-cache-budget caveat, not the S9
+  quality-panel or provenance caveats.
+
+### Validation
+- `scripts/prepare-source.sh` 25 patches no rejects; patch manifests verify;
+  `bin/gufo` unchanged from v0.7.1.
+- `scripts/check-static.sh`, `scripts/check-publication.sh`,
+  `scripts/check-publication.sh --history`, Python suites (including new
+  `S9bMatchedCacheTests`) and `scripts/test-loader.sh` pass.
+- Release record: `docs/2026-12-24-deepriver-v0.7.2-cleanup-release.md`.
+
 ## [0.7.1] - 2026-12-24 (v0.7.0 review-fixes bugfix update)
 
 Release: <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.1>

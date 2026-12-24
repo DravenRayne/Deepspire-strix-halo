@@ -318,3 +318,15 @@ at `$HOME/Work/s9-quality/`; the tracked condensed reports are:
 - `benchmarks/data/20261223-201500-s9-quality-bf16-vs-fp32.json` / `.txt`
 - raw campaign records `benchmarks/data/20261223-19*` / `20261223-20*`
   (`s9-*` tags), indexed in `benchmarks/data/index.csv`.
+
+
+---
+
+## Addendum (2026-12-24) — S9b matched-cache speed rerun
+
+A paired identical-budget speed rerun on the sanitized commit `e91c5be` is
+recorded in [`0030-exl3-matched-cache-speed.md`](0030-exl3-matched-cache-speed.md)
+(80.00 GiB explicit cache for both lanes, server-bound `run_manifest`). It
+supersedes only the §2.1 speed-cache-budget caveat; the historical S9 speed
+records remain unchanged, and the S9 quality-panel and provenance caveats in
+§1/§3 still apply.

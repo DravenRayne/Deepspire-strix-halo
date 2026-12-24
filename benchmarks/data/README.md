@@ -90,10 +90,39 @@ not bound to the selected server environment/executable, and the speed lanes
 used differing `--expert-cache-bytes` (EXL3 86.81 GiB vs IQ2_XXS 91.20 GiB
 DSpark-on). The tracked quality JSONs also lack per-lane commit/binary/model/
 sidecar/env/probe provenance. New campaigns emit `run_manifest` and capture
-server-only provenance. The lane shipped as opt-in **v0.7.0**
+server-only provenance. The matched-cache paired rerun is recorded under S9b
+below (`reports/0030-exl3-matched-cache-speed.md`); it supersedes only the
+historical speed-cache-budget caveat. The lane shipped as opt-in **v0.7.0**
 (`flash-exl3` / `--exl3-expert-sidecar` / `EXL3_EXPERT_SIDECAR`); see
 `docs/EXL3-PORT.md` §16 and
 `docs/2026-12-23-deepriver-session-s10-exl3-release.md`.
+
+### Session 9b matched-cache paired speed rerun (2026-12-24)
+
+Measured on sanitized commit `e91c5beaf601025195f004b92b05955a1b732a67`
+(`v0.7.1-1-ge91c5be`) with the v0.7.1 release binary SHA-256
+`d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`.
+Both lanes used the same explicit `--expert-cache-bytes 85899345920`
+(80.00 GiB) and common server environment, with fresh server processes per
+lane and DSpark arm, `CACHE_DISK=off`, `DS41_EXPERT_HOTNESS=0`, and
+server-bound `run_manifest` (`provenance_complete=true`, selected server
+cmdline/env/executable hash, sidecar hashes and artifact hashes) in every
+record. 12 raw files (`benchmarks/data/20261224-*-s9b-*.json`; 130 rows
+appended to `index.csv`):
+
+| file | authoritative for |
+| --- | --- |
+| `20261224-103114-s9b-summary.json` | paired aggregates, cache-budget equality, provenance/env checks, sanitized log extracts and determinism note |
+| raw `20261224-*-s9b-*.json` | one record per campaign phase/lane/arm with full `run_manifest` and raw per-request records |
+| `reports/0030-exl3-matched-cache-speed.md` | full matched-cache protocol, tables and interpretation |
+
+Key result: at matched 80.00 GiB cache EXL3 was 5.2–9.7% slower than IQ2_XXS
+on DSpark-on decode, 8.3–9.4% slower on DSpark-off decode and 10.6–23.9%
+slower on fresh prefill; it still clears the speed gates. This supersedes only
+the historical S9 speed-cache-budget caveat, not the S9 quality-panel or
+provenance caveats. Caveat: EXL3 DSpark-on prose produced four distinct greedy
+text hashes across the six measured runs (all other arms deterministic); see
+report 0030 §2/§5.
 
 ### Session 15 release-build smoke records (2026-12-22, v0.6.0)
 

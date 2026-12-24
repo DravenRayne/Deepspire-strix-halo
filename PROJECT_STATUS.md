@@ -8,12 +8,13 @@ say so. Nothing here is a promise.
 
 - **Repository:** <https://github.com/DravenRayne/Deepspire-strix-halo> (fork of
   <https://github.com/BlackRiver-AI/DeepRiver-Flash-Server>).
-- **Release:** **v0.7.1** — bugfix and hardening update for the opt-in EXL3
-  lane v0.7.0 (review fixes across launcher/planner, sidecar integrity,
-  EXL3 kernels/runtime, expert store, quality harness, benchmark provenance
-  and publication gate), 2026-12-24:
-  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.1>
-  (prior: feature `v0.7.0`; bugfix `v0.6.2`; first release `v0.6.0`).
+- **Release:** **v0.7.2** — cleanup update: sanitized git history and
+  publication history scan, rebuilt generation-layout EXL3 sidecar,
+  matched-cache S9b paired benchmark/report (80.00 GiB explicit cache both
+  lanes; engine binary unchanged from v0.7.1), 2026-12-24:
+  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.2>
+  (prior: bugfix `v0.7.1`; feature `v0.7.0`; bugfix `v0.6.2`; first release
+  `v0.6.0`).
 - **Supported target (default profile + opt-in quality profile, one hardware target):**
   DeepSeek V4.1 Flash 1214 with the pinned AtomicChat IQ2_XXS backbone +
   embedded IQ4_NL Engram (revision `253fc5128d161f8824a2f3a52f7335dfdf71685f`),
@@ -34,15 +35,14 @@ say so. Nothing here is a promise.
   aliased wide scratch, greedy prompt-lookup shadow views, review fixes, nine
   EXL3 patches, and the v0.7.1 review-fixes patch). See `STRIX-HALO.md`,
   `docs/EXL3-PORT.md` and `patches/SHA256SUMS`.
-- **Release binary (v0.7.1 clean tree):** SHA-256
+- **Release binary (v0.7.1 clean build, unchanged in v0.7.2):** SHA-256
   `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`. Fresh clean `prepare-source.sh` (25 patches) +
   `BUILD_TESTS=1 JOBS=8 scripts/build.sh`; ctest clean run 22 passed + 2
   asset-gated skipped (`exl3_format` and `text_lora`, both pass with local
   assets) + real-model LoRA runtime test pass; `scripts/check-static.sh` OK;
-  `scripts/check-publication.sh` current-tree OK (`--history` flags historical
-  pre-v0.7.1 blobs, DR-20); launcher default/GGUF-suppression/`flash-exl3`
-  dry-runs pass. Release record:
-  `docs/2026-12-24-deepriver-v0.7.1-review-fixes-release.md`.
+  `scripts/check-publication.sh` and `--history` pass on the rewritten history;
+  launcher default/GGUF-suppression/`flash-exl3` dry-runs pass; v0.7.2 cleanup
+  record: `docs/2026-12-24-deepriver-v0.7.2-cleanup-release.md`.
 - **Session 13 outcome:** expert-GEMV profile produced; all bounded
   occupancy/register/tiling/hoist/U-sweep/IQ1 activation-sum variants failed
   the ≥2% paired-decode gate; **no engine change kept** (14 patches unchanged).
@@ -61,11 +61,17 @@ say so. Nothing here is a promise.
   opt-in S10 launcher profile (default GGUF lane unchanged). EXL3 decode
   55.53/30.98/48.35 tok/s code/prose/reasoning, cold 16K prefill 1,295 tok/s,
   panel NLL 0.76145 vs IQ2_XXS 0.77617 (PPL 2.141 vs 2.173; preliminary, 1.16
-  document-preserving block SE; document bootstrap 95% CI includes zero). Caveats: speed lanes used different cache
-  budgets (EXL3 86.81 GiB vs IQ2 91.20 GiB), S9 raw provenance is incomplete
-  (launcher-only `DS41_DS_*` vars and server env not recorded), and quality
-  JSON lacks per-lane provenance. Report:
-  `reports/0029-exl3-session9-evaluation.md`.
+  document-preserving block SE; document bootstrap 95% CI includes zero)).
+  Historical S9 speed lanes used unmatched cache budgets (EXL3 86.81 GiB vs
+  IQ2 91.20 GiB); the S9b matched-cache paired rerun at 80.00 GiB explicit
+  cache (report `reports/0030-exl3-matched-cache-speed.md`) measured EXL3
+  5.2–9.7% slower DSpark-on decode, 8.3–9.4% slower DSpark-off decode and
+  10.6–23.9% slower fresh prefill, and flagged EXL3 DSpark-on prose hash
+  nondeterminism (4 hashes across 6 measured runs). S9 raw provenance is
+  incomplete (launcher-only `DS41_DS_*` vars and server env not recorded), and
+  quality JSON lacks per-lane provenance. Reports:
+  `reports/0029-exl3-session9-evaluation.md` and
+  `reports/0030-exl3-matched-cache-speed.md`.
 - **Session 10 EXL3 outcome:** opt-in launcher profile `flash-exl3`,
   `--exl3-expert-sidecar`/`EXL3_EXPERT_SIDECAR` selection, preflight/budget/
   campaign support, README/PROJECT_STATUS/CHANGELOG/EXL3-PORT/OPERATIONS/
@@ -83,6 +89,16 @@ say so. Nothing here is a promise.
   clean build/tests pass; DR-20 notes historical blobs still need filtering
   before a public push; record:
   `docs/2026-12-24-deepriver-v0.7.1-review-fixes-release.md`.
+- **v0.7.2 cleanup outcome (2026-12-24):** sanitized git history rewrite across
+  all 117 commits/branches/tags and fork update (`check-publication.sh
+  --history` passes after the history-scan self-exclusion fix in `e91c5be`; old
+  GitHub SHAs remain fetchable until repo purge, DR-20); rebuilt
+  generation-layout EXL3 sidecar with unchanged identity and full verifier +
+  `DS41_EXL3_VERIFY_BIN=1` live smoke (`Paris`); S9b matched-cache paired rerun
+  (`reports/0030-exl3-matched-cache-speed.md`, 12 raw records / 130 index rows,
+  server-bound `run_manifest`, 80.00 GiB explicit cache both lanes); engine
+  binary unchanged; release record:
+  `docs/2026-12-24-deepriver-v0.7.2-cleanup-release.md`.
 
 ## Frozen greedy benchmarks (2026-12-22)
 

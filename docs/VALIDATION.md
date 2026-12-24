@@ -736,8 +736,23 @@ provenance and publication gate. Clean-tree validation:
 | Clean source/build | **pass**: `scripts/prepare-source.sh` 25 patches no rejects; `BUILD_TESTS=1 JOBS=8 scripts/build.sh`; `bin/gufo` SHA-256 `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`; `build/BUILD-INFO` includes binary hash/version |
 | CTest | **pass**: clean build 22 passed + 2 asset-gated skipped (`exl3_format`, `text_lora`); re-run with local assets passed `exl3_format`, `exl3_manifest`, `exl3_store`, `exl3_moe`, `expert_store`, `expert_stream_test`; `text_lora` standalone with real first shard → `DeepSeek V4.1 Flash text LoRA: ok` |
 | Python/tool tests | **pass**: `tests/test_tools.py`, `tests/test_exl3_ref.py`, `tests/test_exl3_sidecar.py` (with Mia layer-0 assets), `tests/test_benchmarks.py`, `tests/test_reports.py`, `tests/test_quality_tools.py`, `scripts/test-loader.sh` |
-| Static/publication | **pass**: `scripts/check-static.sh`; `scripts/check-publication.sh` current-tree gate (25 patches/manifests/syntax/JSON/no hostnames or private paths/artefacts). `--history` correctly flags pre-existing historical blobs (`docs/KNOWN_ISSUES.md` DR-20) |
+| Static/publication | **pass**: `scripts/check-static.sh`; `scripts/check-publication.sh` current-tree gate (25 patches/manifests/syntax/JSON/no hostnames or private paths/artefacts). `--history` correctly flagged pre-existing historical blobs at v0.7.1 release; resolved by the v0.7.2 follow-up history rewrite in §24 (`docs/KNOWN_ISSUES.md` DR-20) |
 | Launcher dry-runs | **pass**: default GGUF lane; named `flash` profile with both `EXL3_EXPERT_SIDECAR` and `DS41_EXL3_SIDECAR` suppressed to GGUF; `flash-exl3` sidecar dry-run resolves 2.59 GiB chunk scratch and 86.15 GiB cache (87.3% of 98.72 GiB records) |
 | S9 re-score | **pass**: corrected `compare_logits.py` re-scored tracked S9 artifacts; EXL3 FP32 dNLL −0.01472 block SE 0.01266 (1.16 SE), document SE 0.01661, bootstrap 95% CI [-0.04357, +0.01878]; BF16 dNLL −0.00308 block SE 0.00344; K bins 1,140 low-K / 7,015 high-K / 37 overlap; report caveats updated |
 
 Release record: `docs/2026-12-24-deepriver-v0.7.1-review-fixes-release.md`.
+
+
+---
+
+## 24. v0.7.2 cleanup update validation (2026-12-24)
+
+History sanitization, generation-layout EXL3 sidecar rebuild and matched-cache
+S9b paired speed rerun on the unchanged v0.7.1 engine binary (25 patches):
+
+| Check | Result |
+| --- | --- |
+| History sanitization | **pass**: `git filter-repo` rewrote all 117 commits (same HEAD tree before gate fix) and all branches/tags with generic host/private-root replacements; annotated tags rewritten; fork force-pushed and tracking refs refreshed; `scripts/check-publication.sh` and `--history` both pass after excluding the gate script's own pattern list (commit `e91c5be`); `scripts/prepare-source.sh` + `patches/SHA256SUMS`/`patched-tree.sha256` verify; old GitHub SHAs remain reachable by exact SHA until repo purge (DR-20) |
+| Sidecar rebuild | **pass**: current builder produced generation layout at a new path (`CURRENT` + `generations/59d408dfc9777593-1798128248513063065/` hardlinks, 15,360 records, 106,005,135,360 bytes); deterministic identity unchanged (`sidecar_id=59d408df…`, `bin_sha256=2e0b6f91…`, checkpoint fingerprint `a889b310…`); `tools/verify_exl3_sidecar.py --root ... --workers 8` passed all records + source fingerprint/bias scan (76.1s hashing); planner/preflight dry-runs accept new path at 80.00 GiB explicit cache for both lanes; `DS41_EXL3_VERIFY_BIN=1` live smoke loaded and returned `Paris`; default remains opt-in whole-bin verification |
+| S9b matched cache | **pass**: 12 raw records `benchmarks/data/20261224-*-s9b-*.json` (130 rows in `index.csv`), summary `20261224-103114-s9b-summary.json`, all `run_manifest.provenance_complete=true` with server binding/exe hash/sidecar hashes/artifact hashes; every cmdline/env has identical `--expert-cache-bytes 85899345920` (80.00 GiB); paired report `reports/0030-exl3-matched-cache-speed.md`; tests `tests/test_reports.py::S9bMatchedCacheTests` pass; results EXL3 −5.2% to −9.7% DSpark-on decode, −8.3% to −9.4% DSpark-off decode, −10.6% to −23.9% fresh prefill; EXL3 DSpark-on prose hash nondeterminism documented (4 hashes) |
+| Final gates | **pass**: binary unchanged (`d85c720f…`); `scripts/prepare-source.sh`, `scripts/check-static.sh`, `scripts/check-publication.sh`, `scripts/check-publication.sh --history`, Python suites and `scripts/test-loader.sh`; old sidecar archived/removed after verification; release record `docs/2026-12-24-deepriver-v0.7.2-cleanup-release.md` |

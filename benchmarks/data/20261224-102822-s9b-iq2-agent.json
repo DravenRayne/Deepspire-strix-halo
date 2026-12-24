@@ -1,0 +1,472 @@
+{
+  "provenance": {
+    "tag": "s9b-iq2-agent",
+    "timestamp": "2026-12-24T10:28:22-0600",
+    "git_commit": "e91c5beaf601025195f004b92b05955a1b732a67",
+    "git_describe": "v0.7.1-1-ge91c5be-dirty",
+    "engine_version": [
+      "gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)"
+    ],
+    "engine_binary_sha256": "d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83",
+    "engine_binary_source": "server_process",
+    "model_manifest_sha256": "43aea569de615e7eba3504c0da8a257a177a982e3851488714c7d21f6d8e4138",
+    "patches_sha256sums_sha256": "406d744160360c5eb86911403374f294c99b4e5f573c8aca451ad75b75f16f87",
+    "patched_tree_manifest_sha256": "edfc9c66b92c49246647a91821e71f41bfe2844479fd577e9d8294b48b652c1f",
+    "build_info_sha256": "6b5bd90e2e262c4582298cce4b09640931be98a875afd0d29b09fe3233348aaa",
+    "sidecar_id": null,
+    "exl3_sidecar_configured": false,
+    "environment": {
+      "CACHE_DISK_BYTES": "",
+      "CACHE_RAM_BYTES": "1073741824",
+      "CONTEXT": "1048576",
+      "DS41_DS_EXPERT_MIN_K": "2",
+      "DS41_DS_EXPERT_TOPP": "0.60",
+      "DS41_EXPERT_HOTNESS": "0",
+      "DS41_PREFILL_BATCH": "2048",
+      "DS41_WIDE_PREFILL_ROWS": "9216",
+      "DS41_WIDE_SPLIT": "1",
+      "DSPARK_ENABLED": "1",
+      "DSPARK_MODEL": "/opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf",
+      "EXPERT_CACHE_BYTES": "85899345920",
+      "FIRST_SHARD": "/opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+      "MEMORY_PROFILE": "maximum",
+      "MMPROJ_MODEL": "/opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+      "MODEL_HOME": "/opt/models/deepriver/1214",
+      "MODEL_ROOT": "/opt/models/deepriver/1214/IQ2_XXS",
+      "PREFILL_BATCH": "2048",
+      "ROCM_PATH": "/opt/models/rocm-sdk/venv/lib/python3.14/site-packages/_rocm_sdk_devel",
+      "ROCM_PREFIX": "/opt/models/rocm-sdk/venv/lib/python3.14/site-packages/_rocm_sdk_devel",
+      "SESSIONS": "1",
+      "VISION_ENABLED": "1"
+    },
+    "server_cmdline": "'/home/<user>/deepriver/bin/gufo' serve llm --model /opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --served-model-name ds-v4.1-flash-1214 --host 127.0.0.1 --port 13305 --context 1048576 --sessions 1 --log-level info --stream-experts --expert-cache-bytes 85899345920 --cache-ram-bytes 1073741824 --think auto --reasoning-effort auto --speculative dspark --dspark-model /opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf --mmproj /opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+    "server_pid": 853573,
+    "server_executable_sha256": "d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83",
+    "provenance_complete": true,
+    "provenance_errors": [],
+    "hostname": "<host>",
+    "sanitized": "absolute user paths and hostname rewritten",
+    "kernel": "7.3.10-5-omarchy",
+    "distribution": "",
+    "machine": "x86_64",
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "hip_version": ""
+  },
+  "run_manifest": {
+    "schema": "deepriver-benchmark-run-manifest-v1",
+    "generated_at": "2026-12-24T10:28:22-0600",
+    "tag": "s9b-iq2-agent",
+    "target_base_url": "http://127.0.0.1:13305",
+    "provenance_complete": true,
+    "provenance_errors": [],
+    "provenance_warnings": [],
+    "git": {
+      "commit": "e91c5beaf601025195f004b92b05955a1b732a67",
+      "describe": "v0.7.1-1-ge91c5be-dirty"
+    },
+    "artifacts": {
+      "engine_binary_local_sha256": "d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83",
+      "model_manifest_sha256": "43aea569de615e7eba3504c0da8a257a177a982e3851488714c7d21f6d8e4138",
+      "patches_sha256sums_sha256": "406d744160360c5eb86911403374f294c99b4e5f573c8aca451ad75b75f16f87",
+      "patched_tree_manifest_sha256": "edfc9c66b92c49246647a91821e71f41bfe2844479fd577e9d8294b48b652c1f",
+      "build_info_sha256": "6b5bd90e2e262c4582298cce4b09640931be98a875afd0d29b09fe3233348aaa"
+    },
+    "server": {
+      "pid": 853573,
+      "argv": [
+        "/home/<user>/deepriver/bin/gufo",
+        "serve",
+        "llm",
+        "--model",
+        "/opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+        "--served-model-name",
+        "ds-v4.1-flash-1214",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "13305",
+        "--context",
+        "1048576",
+        "--sessions",
+        "1",
+        "--log-level",
+        "info",
+        "--stream-experts",
+        "--expert-cache-bytes",
+        "85899345920",
+        "--cache-ram-bytes",
+        "1073741824",
+        "--think",
+        "auto",
+        "--reasoning-effort",
+        "auto",
+        "--speculative",
+        "dspark",
+        "--dspark-model",
+        "/opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf",
+        "--mmproj",
+        "/opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf"
+      ],
+      "cmdline": "'/home/<user>/deepriver/bin/gufo' serve llm --model /opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --served-model-name ds-v4.1-flash-1214 --host 127.0.0.1 --port 13305 --context 1048576 --sessions 1 --log-level info --stream-experts --expert-cache-bytes 85899345920 --cache-ram-bytes 1073741824 --think auto --reasoning-effort auto --speculative dspark --dspark-model /opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf --mmproj /opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+      "cmdline_nul_sha256": "276412b475bdb0bf0e7311b37ceeda7134fd3e84917b9f2e6a60268bca4d2599",
+      "environment": {
+        "CACHE_DISK_BYTES": "",
+        "CACHE_RAM_BYTES": "1073741824",
+        "CONTEXT": "1048576",
+        "DS41_DS_EXPERT_MIN_K": "2",
+        "DS41_DS_EXPERT_TOPP": "0.60",
+        "DS41_EXPERT_HOTNESS": "0",
+        "DS41_PREFILL_BATCH": "2048",
+        "DS41_WIDE_PREFILL_ROWS": "9216",
+        "DS41_WIDE_SPLIT": "1",
+        "DSPARK_ENABLED": "1",
+        "DSPARK_MODEL": "/opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf",
+        "EXPERT_CACHE_BYTES": "85899345920",
+        "FIRST_SHARD": "/opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf",
+        "MEMORY_PROFILE": "maximum",
+        "MMPROJ_MODEL": "/opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+        "MODEL_HOME": "/opt/models/deepriver/1214",
+        "MODEL_ROOT": "/opt/models/deepriver/1214/IQ2_XXS",
+        "PREFILL_BATCH": "2048",
+        "ROCM_PATH": "/opt/models/rocm-sdk/venv/lib/python3.14/site-packages/_rocm_sdk_devel",
+        "ROCM_PREFIX": "/opt/models/rocm-sdk/venv/lib/python3.14/site-packages/_rocm_sdk_devel",
+        "SESSIONS": "1",
+        "VISION_ENABLED": "1"
+      },
+      "environ_nul_sha256": "34a922a7109afa474eee1fc5b4310531eef0523ac64ce4c8a58aba80816d540c",
+      "executable_path": "/home/<user>/deepriver/bin/gufo",
+      "executable_sha256": "d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83"
+    },
+    "model": {
+      "path": "/opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf"
+    },
+    "sidecar": {
+      "configured": false,
+      "path": null,
+      "sidecar_id": null,
+      "current_sha256": null,
+      "manifest_json_sha256": null
+    },
+    "preflight": {
+      "path": "/home/<user>/deepriver/run/preflight.json",
+      "sha256": "f3391cc2e25b9c711860f7a2a463a0de5237bff1db3aaf165536c54ed067dd75",
+      "snapshot": {
+        "ok": true,
+        "config": {
+          "model_root": "/opt/models/deepriver/1214/IQ2_XXS",
+          "host": "127.0.0.1",
+          "port": 13305,
+          "context": 1048576,
+          "sessions": 1,
+          "profile": "maximum",
+          "prefill_batch": 2048,
+          "dspark": "/opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf",
+          "mmproj": "/opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+          "lora": [],
+          "binary": "/home/<user>/deepriver/bin/gufo",
+          "cache_ram_mode": "explicit",
+          "cache_ram_bytes": 1073741824,
+          "cache_disk": "off",
+          "cache_disk_enabled": false,
+          "exl3_sidecar": ""
+        },
+        "problems": [],
+        "warnings": [
+          "maximum profile leaves 4 GiB of host headroom and 2 GiB of GTT reserve; the desktop may become sluggish during long prefills"
+        ],
+        "notes": [],
+        "compat": {
+          "ok": true,
+          "failures": [],
+          "notes": [
+            "Engram: shard 3/7, IQ4_NL, 768,022,850 rows, 103.00 GiB",
+            "DSpark: 78 tensors, 3.85 GiB",
+            "Vision: 298 tensors, 927.2 MiB",
+            "Backbone: 1042 tensors, 128.89 GiB",
+            "Routed experts: 120 tensors, 123.00 GiB (384 experts in all 40 layers)",
+            "Not routed (dense + shared + head): 5.88 GiB"
+          ]
+        },
+        "budget": {
+          "ok": true,
+          "profile": "maximum",
+          "context": 1048576,
+          "sessions": 1,
+          "model": {
+            "backbone_gib": 128.88610881567,
+            "routed_experts_gib": 123.0029296875,
+            "gguf_routed_experts_gib": 123.0029296875,
+            "resident_dense_gib": 5.459366261959076,
+            "token_embd_gib": 0.4238128662109375,
+            "engram_on_disk_gib": 102.99989059567451,
+            "per_expert_bytes": 8598528,
+            "expert_lane": "gguf"
+          },
+          "allocations": [
+            {
+              "label": "dense weights (device)",
+              "gib": 5.459366261959076,
+              "kind": "device"
+            },
+            {
+              "label": "router BF16 copy",
+              "gib": 0.146484375,
+              "kind": "device"
+            },
+            {
+              "label": "KV cache (1 session x 1048576 tokens)",
+              "gib": 0.8779296875,
+              "kind": "device"
+            },
+            {
+              "label": "prefill + score workspace",
+              "gib": 2.449999999254942,
+              "kind": "device"
+            },
+            {
+              "label": "wide prefill scratch (16K rows, transient)",
+              "gib": 0.25,
+              "kind": "device"
+            },
+            {
+              "label": "EXL3 wide prefill margin",
+              "gib": 0.0,
+              "kind": "device"
+            },
+            {
+              "label": "DSpark drafter + draft head",
+              "gib": 4.306006669998169,
+              "kind": "device"
+            },
+            {
+              "label": "vision projector + scratch",
+              "gib": 1.4054222106933594,
+              "kind": "device"
+            },
+            {
+              "label": "LoRA adapter factors (0 file(s))",
+              "gib": 0.0,
+              "kind": "device"
+            },
+            {
+              "label": "EXL3 routed-expert chunk scratch",
+              "gib": 0.0,
+              "kind": "device"
+            },
+            {
+              "label": "expert demand stage (64 rows)",
+              "gib": 0.6097412109375,
+              "kind": "device"
+            },
+            {
+              "label": "expert prefetch stage (96 rows)",
+              "gib": 0.91461181640625,
+              "kind": "device"
+            },
+            {
+              "label": "Engram staging (pinned)",
+              "gib": 0.1875,
+              "kind": "host"
+            },
+            {
+              "label": "embedding pinned staging",
+              "gib": 0.039093017578125,
+              "kind": "host"
+            },
+            {
+              "label": "prediction/wave pinned staging",
+              "gib": 0.00824737548828125,
+              "kind": "host"
+            },
+            {
+              "label": "Engram row cache (256 MiB)",
+              "gib": 0.25,
+              "kind": "host"
+            },
+            {
+              "label": "RAM prompt cache",
+              "gib": 1.0,
+              "kind": "host"
+            },
+            {
+              "label": "process overhead",
+              "gib": 1.0,
+              "kind": "host"
+            },
+            {
+              "label": "EXL3 runtime expert-cache headroom",
+              "gib": 0.0,
+              "kind": "reserve"
+            },
+            {
+              "label": "host headroom",
+              "gib": 4.0,
+              "kind": "reserve"
+            },
+            {
+              "label": "GTT reserve",
+              "gib": 2.0,
+              "kind": "reserve"
+            }
+          ],
+          "budget": {
+            "mem_total_gib": 125.07311630249023,
+            "mem_available_gib": 112.03202819824219,
+            "gtt_total_gib": 117.0739631652832,
+            "gtt_foreign_gib": 0.3753929138183594,
+            "device_fixed_gib": 16.419562231749296,
+            "host_fixed_gib": 18.904402624815702,
+            "host_room_gib": 89.12762557342649,
+            "gtt_room_gib": 98.27900801971555,
+            "headroom_gib": 4.0,
+            "kv_bytes_per_token": 890,
+            "scratch_gib": 2.449999999254942,
+            "wide_scratch_gib": 0.25,
+            "dspark_gib": 4.306006669998169,
+            "vision_gib": 1.4054222106933594,
+            "adapter_gib": 0.0,
+            "exl3_scratch_gib": 0.0,
+            "exl3_chunk_rows": 0,
+            "exl3_headroom_gib": 0.0,
+            "exl3_wide_margin_gib": 0.0,
+            "exl3_sidecar": "",
+            "exl3_record_bytes": 0,
+            "exl3_sidecar_id": "",
+            "stage_demand_rows": 64,
+            "stage_prefetch_rows": 96,
+            "stage_demand_bytes": 654704640,
+            "stage_prefetch_bytes": 982056960,
+            "stage_total_bytes": 1636761600,
+            "stage_demand_gib": 0.6097412109375,
+            "stage_prefetch_gib": 0.91461181640625,
+            "stage_gib": 1.52435302734375,
+            "engram_staging_gib": 0.1875,
+            "embd_pinned_gib": 0.039093017578125,
+            "pred_pinned_gib": 0.00823974609375,
+            "wave_pinned_gib": 7.62939453125e-06,
+            "pinned_staging_gib": 0.23484039306640625,
+            "engram_row_cache_gib": 0.25,
+            "ram_cache_mode": "explicit",
+            "ram_cache_bytes": 1073741824,
+            "ram_cache_gib": 1.0,
+            "disk_cache": false
+          },
+          "expert_cache": {
+            "bytes": 85899345920,
+            "gib": 80.0,
+            "max_gib": 89.12762557342649,
+            "cap_gib": null,
+            "limited_by": "explicit",
+            "explicit": true,
+            "share_of_experts_pct": 65.03910126632528,
+            "experts_equivalent": 9990
+          },
+          "warnings": [
+            "maximum profile leaves 4 GiB of host headroom and 2 GiB of GTT reserve; the desktop may become sluggish during long prefills"
+          ]
+        },
+        "port": {
+          "host": "127.0.0.1",
+          "port": 13305,
+          "free": true,
+          "detail": "free"
+        },
+        "workloads": [],
+        "gtt_used_gib": 0.3753929138183594,
+        "binary": {
+          "path": "/home/<user>/deepriver/bin/gufo",
+          "size": 496565976
+        },
+        "gpu": "gfx1151"
+      }
+    },
+    "host": {
+      "hostname": "<host>",
+      "kernel": "7.3.10-5-omarchy",
+      "distribution": "",
+      "machine": "x86_64",
+      "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+      "hip_version": ""
+    },
+    "measurement": {
+      "phase": "agent",
+      "decode_tokens": 128,
+      "repeats": 6,
+      "warmup": 2,
+      "prefill_repeats": 3,
+      "prefill_warmup": 0,
+      "prefill_samples_per_size": 3,
+      "agent_turns": 4,
+      "sampling": {
+        "temperature": 0.0,
+        "top_p": 1.0
+      },
+      "thinking": "disabled",
+      "cache_busting": "unique UUID prefix per prefill request",
+      "base_url": "http://127.0.0.1:13305"
+    }
+  },
+  "measurement": {
+    "phase": "agent",
+    "decode_tokens": 128,
+    "repeats": 6,
+    "warmup": 2,
+    "prefill_repeats": 3,
+    "prefill_warmup": 0,
+    "prefill_samples_per_size": 3,
+    "agent_turns": 4,
+    "sampling": {
+      "temperature": 0.0,
+      "top_p": 1.0
+    },
+    "thinking": "disabled",
+    "cache_busting": "unique UUID prefix per prefill request",
+    "base_url": "http://127.0.0.1:13305"
+  },
+  "records": [
+    {
+      "workload": "agent",
+      "name": "4-turn-growing-chat",
+      "turns": 4,
+      "prompt_tokens": 793,
+      "generated_tokens": 376,
+      "total_s": 16.060784175002482,
+      "agent_tok_s": 23.411061122732626,
+      "per_turn": [
+        {
+          "turn": 0,
+          "prompt_tokens": 31,
+          "cached_tokens": 0,
+          "generated_tokens": 91,
+          "turn_s": 3.93552295898553,
+          "decode_tok_s": 27.674981559323463
+        },
+        {
+          "turn": 1,
+          "prompt_tokens": 141,
+          "cached_tokens": 122,
+          "generated_tokens": 93,
+          "turn_s": 4.265885518019786,
+          "decode_tok_s": 23.50854834885078
+        },
+        {
+          "turn": 2,
+          "prompt_tokens": 253,
+          "cached_tokens": 234,
+          "generated_tokens": 96,
+          "turn_s": 3.8416636460169684,
+          "decode_tok_s": 26.9928284660417
+        },
+        {
+          "turn": 3,
+          "prompt_tokens": 368,
+          "cached_tokens": 348,
+          "generated_tokens": 96,
+          "turn_s": 4.01764121800079,
+          "decode_tok_s": 25.697939259711525
+        }
+      ]
+    }
+  ],
+  "summary": {}
+}

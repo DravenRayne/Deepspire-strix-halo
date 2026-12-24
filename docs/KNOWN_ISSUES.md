@@ -27,9 +27,9 @@ a workflow or a number; **low** = cosmetic or bounded.
 | DR-15 | Decode throughput varies with cache warmth and draft acceptance | high | open, measured |
 | DR-16 | Prefill of a long new prompt is SSD-bound at about 15 MiB of expert reads per token | high | open, measured |
 | DR-17 | The launcher must provide the ROCm library path, or session creation fails | high | **fixed** in 0.3.2 |
-| DR-18 | Opt-in EXL3 lane is routed-experts only with a narrow/preliminary quality win and ~14–16% slower prefill | medium | opt-in, measured; sidecar unset lane unchanged |
+| DR-18 | Opt-in EXL3 lane is routed-experts only with a narrow/preliminary quality win, ~5–10% slower decode and ~10.6–23.9% slower prefill at matched cache | medium | opt-in, measured; sidecar unset lane unchanged |
 | DR-19 | GPU/EXL3 integration tests are local asset-gated, not in hosted CI | medium | local validation required; opt-in `gpu-exl3` job |
-| DR-20 | Historical commit blobs contain pre-review hostname/private model paths; strict history scan fails | medium | open; current tree clean, history needs filtering before a public push |
+| DR-20 | Historical commit blobs contained pre-review hostname/private model paths; strict history scan failed | medium | history rewritten/sanitized and fork updated; old GitHub SHAs purge pending |
 
 ---
 
@@ -486,12 +486,20 @@ scoring keeps blocks inside documents, includes the final partial block and
 checks all logits rows; wiki-domain (+0.0845 NLL), low-K-heavy (+0.07303) and
 overlap-boundary (+0.28810) tokens regress. K-slice bins are
 FP32-route-conditioned; the 37 boundary positions where both 75%/25%
-thresholds hold are an explicit disjoint `overlap` bin. Warm DSpark decode matches IQ2_XXS within noise (55.53/30.98/48.35
-vs 54.61/30.99/50.41 tok/s), but the speed lanes used uncontrolled
-tuned-maximum cache budgets that differed (EXL3 86.81 GiB vs IQ2 91.20 GiB
-DSpark-on, 4.39 GiB difference), so the comparison is confounded; a paired
-identical-budget rerun is needed. Prefill is ~14–16% slower (cold 16K 1,295 vs
-1,540 tok/s, still >2.6× the 500 tok/s gate). S9 provenance is incomplete:
+thresholds hold are an explicit disjoint `overlap` bin. Historical S9
+speed lanes used uncontrolled tuned-maximum cache budgets that
+differed (EXL3 86.81 GiB vs IQ2 91.20 GiB DSpark-on, 4.39 GiB difference), so
+that comparison was confounded. The S9b matched-cache paired rerun
+(`reports/0030-exl3-matched-cache-speed.md`, commit `e91c5be`) used the same
+explicit 80.00 GiB cache on both lanes and measured EXL3 5.2–9.7% slower
+decode with DSpark on, 8.3–9.4% slower with DSpark off, and 10.6–23.9% slower
+fresh prefill (16K cold 1,226.96 / warm 1,330.41 tok/s, still >2.4× the
+500 tok/s gate). That rerun supersedes only the S9 speed-cache-budget caveat;
+the quality caveats and historical S9 provenance omissions remain. The rerun
+also observed four distinct greedy prose text hashes for EXL3 DSpark-on
+across six measured runs (all other arms deterministic); greedy byte-
+determinism for that arm needs follow-up investigation. S9 provenance is
+incomplete:
 raw records omit launcher-only `DS41_DS_EXPERT_TOPP` / `DS41_DS_EXPERT_MIN_K`,
 were not bound to the selected server env/executable, and the tracked quality
 JSON lacks per-lane commit/binary/model/sidecar/env/probe provenance; the
@@ -503,11 +511,14 @@ on the same backbone, not a default replacement; keep the sidecar unset for
 the unchanged default lane. The planner accounts for the 98.72 GiB record set,
 2.585 GiB split-wide chunk scratch, 1 GiB serving headroom and 512 MiB wide
 margin, and the sidecar is not hashed per record on the hot load path (use
-`tools/verify_exl3_sidecar.py` offline). Before promoting to default, rerun a
-matched-cache paired benchmark and expand the quality panel with
-document-level confidence intervals, per-lane routes, and a same-panel
-higher-precision reference if available. Details:
-`docs/EXL3-PORT.md` §15–16 and `reports/0029-exl3-session9-evaluation.md`.
+`tools/verify_exl3_sidecar.py` offline). Before promoting to default, expand
+the quality panel with document-level confidence intervals, capture per-lane
+route traces, use a same-panel higher-precision reference if available, and
+investigate the S9b EXL3 DSpark-on prose determinism observation; the
+matched-cache paired speed run is now in report 0030. Details:
+`docs/EXL3-PORT.md` §15–16, §18,
+`reports/0029-exl3-session9-evaluation.md` and
+`reports/0030-exl3-matched-cache-speed.md`.
 
 ## DR-19 — GPU/EXL3 integration tests are local asset-gated, not in hosted CI
 
@@ -528,17 +539,31 @@ suite on the target host, and record that evidence (see `docs/VALIDATION.md`
 layout, LoRA, callbacks, dropped routes, last-layer dropped rows, shared
 experts and imatrix capture remains a local validation requirement.
 
-## DR-20 — Historical commits contain the old hostname and private model paths
+## DR-20 — Sanitized history rewrite and old GitHub object purge
 
-**Property.** The strengthened `scripts/check-publication.sh` scans the current
-tracked tree for hostnames and private model paths (and fixes the history-scan
-pipeline status bug and missing private model-root patterns). The current
-tracked tree is clean after sanitizing provenance hostname fields to `<host>`,
-but earlier commits still contain the old lab hostname and private model-root
-paths in historical benchmark/docs blobs. Running
-`scripts/check-publication.sh --history` now reports those pre-existing blobs
-and exits nonzero.
+**Property (historical).** Before the v0.7.2 follow-up, the strengthened
+`scripts/check-publication.sh` scanned the current tracked tree for hostnames
+and private model paths, but earlier commits still contained the old lab
+hostname and private model-root paths in historical benchmark/docs blobs, so
+`--history` failed. The gate also matched its own pattern-list source lines in
+historical diffs.
 
-**Consequence.** Do not publish a mirror built from the unfiltered history
-without rewriting/filtering those historical objects (`git filter-repo` or a
-fresh sanitized history); the current tree alone passes the publication gate.
+**Mitigated in the v0.7.2 follow-up (2026-12-24).** All local branches and tags
+were rewritten with `git filter-repo` using generic replacements for the lab
+hostname and private model roots (all 117 commits preserved, same HEAD tree);
+annotated tags were rewritten against the rewritten commits; the fork was
+force-pushed and old remote-tracking refs refreshed. The history gate now
+excludes `scripts/check-publication.sh` itself from the diff scan (the
+current-tree secret scan already excluded it). Commit
+`e91c5beaf601025195f004b92b05955a1b732a67` carries that gate fix;
+`scripts/check-publication.sh` and `--history` both pass, and
+`scripts/prepare-source.sh` + patch manifests verify. The old mirror remains
+only as a private local rollback copy.
+
+**Residual caveat.** A GitHub force-push does not reliably purge old commit
+objects immediately: old commit SHAs can still be fetched by exact SHA from the
+GitHub API/UI even though no branch/tag points at them (no forks existed at
+rewrite time). Complete public purge requires deleting and recreating the fork
+repository from the sanitized mirror (needs explicit owner confirmation) or a
+GitHub support/privacy request to purge unreferenced/cached objects. Until
+then, do not rely on old-SHA URLs being unreachable.

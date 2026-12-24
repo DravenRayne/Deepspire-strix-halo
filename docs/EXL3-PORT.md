@@ -868,7 +868,9 @@ raw S9 records omit the launcher-only `DS41_DS_EXPERT_TOPP=0.60` /
 `DS41_DS_EXPERT_MIN_K=2` and were not bound to the selected server
 environment/executable — see report §1. Speed lanes also used uncontrolled
 tuned-maximum cache budgets that differed: EXL3 86.81 GiB vs IQ2_XXS 91.20 GiB
-DSpark-on, EXL3 91.35 GiB vs IQ2 95.78 GiB DSpark-off):
+DSpark-on, EXL3 91.35 GiB vs IQ2 95.78 GiB DSpark-off; the speed-cache caveat
+is addressed by the matched-cache S9b rerun in §18, while the historical S9
+records and quality/provenance caveats remain):
 
 - Decode DSpark on (median code/prose/reasoning): EXL3 **55.53 / 30.98 /
   48.35** tok/s vs IQ2_XXS 54.61 / 30.99 / 50.41; BF16 arm 51.67 / 27.62 /
@@ -928,11 +930,11 @@ env/probe provenance):
 **Decision: KEEP** for S10 as an experimental opt-in launcher profile without
 changing the default GGUF lane. Caveats: quality win is narrow/preliminary
 (~1.16 block SE; document bootstrap 95% CI includes zero), wiki-domain and low-K-bin NLL regressions
-exist, speed lanes used unmatched cache budgets, S9 provenance is incomplete,
-and prefill remains ~14-16% slower than IQ2_XXS. Before promoting EXL3 to a
-default lane, expand the panel with document-level confidence intervals,
-paired identical-cache speed runs, per-lane route traces, and a same-panel
-higher-precision reference if available.
+exist, speed lanes used unmatched cache budgets (the matched-cache S9b rerun
+in §18 supersedes only this speed caveat), S9 provenance is incomplete, and
+prefill remains slower than IQ2_XXS. Before promoting EXL3 to a default lane,
+expand the panel with document-level confidence intervals, per-lane route
+traces, and a same-panel higher-precision reference if available.
 
 ## 16. Opt-in launcher profile, finalization and release (S10 / M4b)
 
@@ -1007,10 +1009,11 @@ EXL3; dense/shared/router/head/Engram/DSpark stay on the existing GGUF files.
   (secondary packs fail closed until added); no TP2, tails, routing trace or
   sub-expert overlap; quality win is narrow and preliminary (1.16 block SE;
   document bootstrap 95% CI includes zero), with wiki-domain and low-K-heavy-token NLL regressions
-  on the S9 panel; speed lanes used unmatched cache budgets (86.81 vs 91.20
-  GiB DSpark-on); EXL3 prefill is ~14-16% slower than IQ2_XXS (cold 16K 1,295
-  tok/s still clears the 500 tok/s gate by ~2.6x). The default lane with the
-  sidecar unset is untouched.
+  on the S9 panel; historical S9 speed lanes used unmatched cache budgets
+  (86.81 vs 91.20 GiB DSpark-on; superseded for speed only by the matched-cache
+  S9b rerun in §18); EXL3 prefill is slower than IQ2_XXS (S9b matched-cache:
+  10.6–23.9% slower; cold 16K 1,226.96 tok/s still clears the 500 tok/s gate by
+  ~2.4×). The default lane with the sidecar unset is untouched.
 
 ### 16.4 Finalization, release and validation (S10)
 
@@ -1111,7 +1114,79 @@ plus tooling/docs/tests updates:
   publication gate scans private model roots, hostnames and history output
   files, and fails on missing checksum manifests; `BUILD-INFO` records
   binary hash/version; opt-in self-hosted `gpu-exl3` CI job added.
-- **Known limits:** historical blobs still contain pre-review hostname/private
-  paths (`docs/KNOWN_ISSUES.md` DR-20); S9 speed lanes still used unmatched
-  cache budgets and a paired rerun is recommended; GPU/EXL3 integration tests
-  remain local/opt-in.
+- **Known limits:** historical blobs were sanitized by the v0.7.2 follow-up
+  history rewrite (§18; old GitHub commit SHAs remain until a repo-level purge,
+  `docs/KNOWN_ISSUES.md` DR-20); the S9 speed-lane cache caveat is superseded by
+  the S9b matched-cache rerun (§18); GPU/EXL3 integration tests remain
+  local/opt-in.
+
+
+## 18. v0.7.2 follow-up cleanup: sanitized history, rebuilt sidecar and S9b matched-cache rerun (2026-12-24)
+
+### 18.1 Sanitized repository history
+
+The fork history was rewritten with `git filter-repo` to replace the old lab
+hostname and private model-root paths in every historical blob, across all
+branches and tags, then force-pushed to the fork. The 117 commits were
+preserved with the same HEAD tree; `v0.7.1` tag objects point at the rewritten
+release commit. The publication history gate was also fixed to exclude its own
+path (its pattern list contains the literal scan terms) from the history diff
+scan. Verification: `scripts/check-publication.sh` and
+`scripts/check-publication.sh --history` both pass on the rewritten history;
+`scripts/prepare-source.sh` and the patch manifests still verify. New commit
+`e91c5beaf601025195f004b92b05955a1b732a67` (tree
+`70891ca0b745b40c2ce213739c8afc81aabeb211`) carries only that gate fix; the
+v0.7.1 signature/rewritten history is under `v0.7.1` (tag object
+`1484d58d543ae4276edb02e5a55ba2c1c03b75db` → commit
+`557fa22f1e787c459b8298698f0d1730e7d36a26`). Old commit SHAs may remain
+individually accessible on GitHub until unreferenced objects are purged
+(DR-20); no forks existed at rewrite time.
+
+### 18.2 Rebuilt EXL3 sidecar (generation layout)
+
+The full EXL3 sidecar was rebuilt from the pinned Mia source pack with the
+current builder into a new directory (default `--layers 40 --experts 384
+--hidden 5120 --inter 2304`), keeping the old sidecar intact until the new one
+passed verification and a live smoke. The new layout has
+`CURRENT` + immutable `generations/<id>/` with top-level hardlinks to the active
+generation. Identity is deterministic and unchanged from the previous sidecar:
+
+- `sidecar_id` = `manifest.tsv` SHA-256 = `59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71`
+- `bin_sha256` = `2e0b6f91a83cba266875381513884d850ba65ccab6412cccfbc484b1429a7f0c`
+- `bin_bytes` = 106,005,135,360 (98.72 GiB, 15,360 records)
+- `checkpoint_fingerprint` = `a889b310042153ea540ad4b1a5a6f3376a2f5b33574ee9716aa453b38ad1d368`
+- `generation` = `59d408dfc9777593-1798128248513063065`;
+  `manifest.json` SHA-256 `82712ce78ecb0b6b1ca5051f1fe78b82ca6227ba47cc8fc6102b8f2de5dd1a8b`;
+  `CURRENT` SHA-256 `e7135af5d87c5699218312563b23d989a27bdb18d6fa76a8be1550d9ec54dab2`.
+
+`tools/verify_exl3_sidecar.py --sidecar <new> --root <mia-pack> --workers 8`
+passed all 15,360 records / 106,005,135,360 bytes and the source-pack
+fingerprint/bias scan. Planner/preflight dry-runs accept the new path for both
+lanes; a live smoke with `DS41_EXL3_VERIFY_BIN=1` loaded the new sidecar
+successfully and returned `Paris` for the greedy capital-of-France prompt;
+default startup keeps whole-bin verification opt-in. The local untracked
+overlay was switched to the new sidecar; the old sidecar remains archived
+locally until final cleanup.
+
+### 18.3 S9b matched-cache paired speed rerun
+
+Report [`reports/0030-exl3-matched-cache-speed.md`](../reports/0030-exl3-matched-cache-speed.md)
+records the paired EXL3 vs IQ2_XXS rerun on commit `e91c5be` with the unchanged
+v0.7.1 binary
+(`d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`) and
+server-bound `run_manifest` provenance. Both lanes used the same explicit
+`--expert-cache-bytes 85899345920` (80.00 GiB): the started 86.81 GiB value was
+above the final binary/context preflight's 84.0 GiB host room, so both lanes
+were lowered to the same round value. Result: EXL3 was **5.2–9.7% slower** than
+IQ2_XXS on DSpark-on decode, **8.3–9.4% slower** on DSpark-off decode, and
+**10.6–23.9% slower** on fresh prefill, while still clearing the speed gates
+(DSpark code 51.92 ≥ 20, prose 26.90 ≥ 12 tok/s; 16K fresh prefill 1,226.96
+cold / 1,330.41 warm ≥ 500 tok/s). The matched-cache rerun supersedes only the
+S9 speed-cache-budget caveat; the quality-panel caveats and S9 raw provenance
+omissions remain. Caveat: EXL3 DSpark-on prose produced four distinct greedy
+text hashes across the six measured requests (all other arms deterministic);
+follow-up investigation is needed for greedy byte-determinism in that arm.
+Raw records are `benchmarks/data/20261224-*-s9b-*.json`, condensed summary
+`benchmarks/data/20261224-103114-s9b-summary.json`, indexed in
+`benchmarks/data/index.csv`; consistency tests are in `tests/test_reports.py`
+(`S9bMatchedCacheTests`).
