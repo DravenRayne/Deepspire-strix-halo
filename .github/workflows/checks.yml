@@ -33,6 +33,12 @@ jobs:
           test -n "$pinned"
           test "$pinned" = "$actual"
 
+      - name: Install NumPy and OpenSSL headers for the CPU tests
+        run: |
+          python3 -m pip install --disable-pip-version-check numpy
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libssl-dev
+
       - name: Import every benchmark and tool module
         run: |
           # py_compile does not execute module-level code, so a missing import
@@ -51,7 +57,17 @@ jobs:
         run: |
           set -euo pipefail
           python3 tests/test_tools.py
+          DS41_EXL3_MIA_ROOT=/nonexistent DS41_EXL3_SIDECAR_DIR=/nonexistent \
+            python3 tests/test_exl3_ref.py
+          DS41_EXL3_MIA_ROOT=/nonexistent DS41_EXL3_SIDECAR_DIR=/nonexistent \
+            python3 tests/test_exl3_sidecar.py
           bash scripts/test-loader.sh
+
+      - name: Build and run the EXL3 CPU C++ tests
+        run: |
+          set -euo pipefail
+          scripts/prepare-source.sh
+          scripts/test-exl3-cpu.sh
 
       - name: Run the publication gate
         run: ./scripts/check-publication.sh --history

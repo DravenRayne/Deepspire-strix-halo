@@ -11,14 +11,14 @@
 --- a/src/models/deepseek41flash/runtime/model_data.cpp
 +++ b/src/models/deepseek41flash/runtime/model_data.cpp
 @@ -1056,7 +1056,8 @@
- 
+
  static bool tensor_is_routed_down_type(uint32_t type) {
    return tensor_is_routed_gate_up_type(type) || type == DS41_TENSOR_IQ3_S ||
 -         type == DS41_TENSOR_MXFP4 || type == DS41_TENSOR_Q2_K;
 +         type == DS41_TENSOR_MXFP4 || type == DS41_TENSOR_Q2_K ||
 +         type == DS41_TENSOR_Q3_K;
  }
- 
+
  /* Weight types the dense projections may use; the graph dispatches on them. */
 --- a/src/models/deepseek41flash/runtime/v41_decode.cpp
 +++ b/src/models/deepseek41flash/runtime/v41_decode.cpp
@@ -29,7 +29,7 @@
 -         type == (int)DS41_TENSOR_Q2_K;
 +         type == (int)DS41_TENSOR_Q2_K || type == (int)DS41_TENSOR_Q3_K;
  }
- 
+
  /* Routed experts per layer of the loaded build. */
 @@ -2130,6 +2130,8 @@
        return 82;
@@ -45,7 +45,7 @@
 @@ -967,6 +967,94 @@
    }
  };
- 
+
 +/* Q3_K (110 bytes): hmask[32], qs[64], scales[12], d. Task t is one 32-value
 + * sub-block (half = t >> 2, scale pair = t & 3): qs[half*32 + lane] holds the
 + * 2-bit codes at shift 2 * (t & 3), hmask[lane] bit t is the sign bit, and
@@ -164,7 +164,7 @@
 @@ -553,6 +553,81 @@
    }
  };
- 
+
 +/* Q3_K (110 bytes, 2-byte aligned): hmask[32], qs[64], scales[12], d.
 + * Sub-block ib is one 32-value group (half = ib >> 2, scale pair = ib & 3):
 + * qs[half*32 + lane] holds the 2-bit codes at shift 2 * (ib & 3), hmask[lane]
@@ -266,7 +266,7 @@
 +  X(GGML_TYPE_Q3_K)             \
    X(GGML_TYPE_Q4_K)             \
    X(GGML_TYPE_MXFP4)
- 
+
 --- a/src/models/deepseek41flash/tests/mmq_typed_test.cpp
 +++ b/src/models/deepseek41flash/tests/mmq_typed_test.cpp
 @@ -37,6 +37,7 @@
@@ -324,5 +324,5 @@
 +  auto q3k_weights = std::make_unique<ds41_weights>();
 +  Expect(Bind(q3k, q3k_weights.get()).empty(), file + " binds a Q3_K down");
  }
- 
+
  // The fixture of each build the lock installs: the weights directory of a

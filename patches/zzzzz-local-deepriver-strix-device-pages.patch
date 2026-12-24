@@ -3,7 +3,7 @@
 @@ -109,7 +109,7 @@
    return prop;
  }
- 
+
 -bool DevicePagesAvailable(int device) {
 +bool DevicePagesAvailable(int device, uint64_t cache_limit_bytes) {
    if (!platform::DevicePagesUseHostMemory())
@@ -27,7 +27,7 @@
 +  const uint64_t need = cache_limit_bytes + kDevicePageReserveBytes;
 +  return need <= heap_total && heap_free >= need;
  }
- 
+
  /* Unmaps `mapped_bytes` from `at` and releases `count` page handles. */
 @@ -1675,7 +1686,8 @@
      return nullptr;

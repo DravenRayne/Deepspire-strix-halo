@@ -3,7 +3,7 @@
 @@ -2263,6 +2263,31 @@
                DS41_V41_GEMV_MAX_TOKENS * DS41_N_EXPERT_USED <=
                    DS41_V41_EXPERT_PLAN_SLOTS);
- 
+
 +/* Shared expert gate/up and SwiGLU into sm, without the down projection: the
 + * split wide pass runs it over the wide group beside the expert reads and
 + * defers the down projection to its FFN close slices. */
@@ -215,7 +215,7 @@
 @@ -4611,6 +4709,14 @@
    return out;
  }
- 
+
 +/* Shared expert gate/up and SwiGLU for the wide group, writing the group-wide
 + * sm rows (aliased into the dead h tail); the down projection runs per close
 + * slice. */

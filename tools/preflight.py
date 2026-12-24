@@ -179,28 +179,43 @@ def run_json(script: str, args: list[str],
 
 
 
-def extra_arg_value(extra: str, option: str) -> str | None:
-    """Last value of `option` in shell-like EXTRA_ARGS text, or None."""
+def extra_arg_option(extra: str, option: str) -> tuple[bool, str | None, bool]:
+    """(present, last value, missing_value) of `option` in EXTRA_ARGS."""
     if not extra.strip():
-        return None
+        return False, None, False
     try:
         tokens = shlex.split(extra)
     except ValueError:
         tokens = extra.split()
+    present = False
     value = None
+    missing = False
     i = 0
     while i < len(tokens):
         token = tokens[i]
         if token == option:
+            present = True
             if i + 1 >= len(tokens):
-                return None
+                missing = True
+                value = None
+                i += 1
+                continue
             value = tokens[i + 1]
+            missing = False
             i += 2
             continue
         if token.startswith(option + "="):
+            present = True
             value = token.split("=", 1)[1]
+            missing = False
         i += 1
-    return value
+    return present, value, missing
+
+
+def extra_arg_value(extra: str, option: str) -> str | None:
+    """Last value of `option` in shell-like EXTRA_ARGS text, or None."""
+    _present, value, missing = extra_arg_option(extra, option)
+    return None if missing else value
 
 
 def resolve_exl3_sidecar(cli: str | None, extra: str | None,
@@ -340,11 +355,22 @@ def main(argv=None):
         explicit_cache = int(raw) if raw and raw.isdigit() else None
     raw_ram = setting("CACHE_RAM_BYTES", "")
     cache_ram_bytes = int(raw_ram) if raw_ram.isdigit() else 0
-    extra_exl3 = extra_arg_value(setting("EXTRA_ARGS", ""),
-                                 "--exl3-expert-sidecar")
-    exl3_sidecar = resolve_exl3_sidecar(
-        args.exl3_expert_sidecar, extra_exl3,
-        setting("DS41_EXL3_SIDECAR", ""))
+    extra_present, extra_exl3, extra_missing = extra_arg_option(
+        setting("EXTRA_ARGS", ""), "--exl3-expert-sidecar")
+    env_exl3 = (setting("DS41_EXL3_SIDECAR", "") or "").strip()
+    sidecar_problems = []
+    if args.exl3_expert_sidecar is not None and not args.exl3_expert_sidecar.strip():
+        sidecar_problems.append("--exl3-expert-sidecar must not be empty")
+    if extra_missing:
+        sidecar_problems.append("--exl3-expert-sidecar in EXTRA_ARGS needs a value")
+    elif extra_present and not (extra_exl3 or "").strip():
+        sidecar_problems.append("--exl3-expert-sidecar in EXTRA_ARGS must not be empty")
+    if args.exl3_expert_sidecar is not None:
+        exl3_sidecar = args.exl3_expert_sidecar
+    elif extra_present:
+        exl3_sidecar = extra_exl3 or ""
+    else:
+        exl3_sidecar = env_exl3
     dspark = dspark if dspark and dspark.lower() not in ("off", "none", "0") else ""
     mmproj = mmproj if mmproj and mmproj.lower() not in ("off", "none", "0") else ""
     binary = setting("SERVER_BINARY", os.path.join(PROJECT, "bin", "gufo"))
@@ -356,7 +382,7 @@ def main(argv=None):
         "cache_ram_bytes": cache_ram_bytes,
         "cache_disk": setting("CACHE_DISK", ""),
         "exl3_sidecar": exl3_sidecar,
-    }, "problems": [], "warnings": [], "notes": []}
+    }, "problems": list(sidecar_problems), "warnings": [], "notes": []}
 
     if dspark_enabled and args.dspark is None and not dspark:
         report["problems"].append("DSPARK_ENABLED=1 but DSPARK_MODEL is empty or disabled")

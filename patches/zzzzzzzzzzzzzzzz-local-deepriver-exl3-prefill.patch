@@ -474,13 +474,13 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h b/src/models/deep
 +  int32_t count;
 +  int32_t reserved;
 +} ds41_v41_exl3_wmma_bucket;
- 
+
  /* Per-slot input transform. is_down == 0 transforms src[slot / topk] with
   * gate in_scale into xh_a[slot] and up in_scale into xh_b[slot]; is_down == 1
 @@ -277,6 +285,51 @@
                         const uint16_t* xh, uint32_t in_dim, uint32_t out_dim,
                         uint32_t rows, float* partial);
- 
+
 +/* Grouped WMMA EXL3 prefill (S7; ported from Crucible v0.53.0
 + * prefill_wmma.h). The pipeline matches the opt-in FP32 lane:
 + *   group_routes -> pack_up -> grouped_project gate,up ->
@@ -535,7 +535,7 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/exl3_common.h b/src/models/d
 @@ -645,4 +645,141 @@
    else if (j.K == 6) Exl3GemmBody<6, RM, LDS, STAGE_X, PF, REGISTER_A, PACKED_X, SKIP_PAD_RM, STRICT_A_ORDER>(j, it, ws);
  }
- 
+
 +// ---------------------------------------------------------------------------
 +// Grouped prefill WMMA body (S7; Crucible v0.53.0 engine/exl3/prefill_linear.h)
 +// ---------------------------------------------------------------------------
@@ -679,7 +679,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepse
 +++ b/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-23 13:50:59.068298885 -0600
 @@ -43,7 +43,7 @@
  #endif
- 
+
  #if defined(__HIPCC__) || defined(__HIP__)
 -#define DS41_EXL3_HD __host__ __device__ __attribute__((always_inline))
 +#define DS41_EXL3_HD inline __host__ __device__ __attribute__((always_inline))
@@ -849,7 +849,7 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deep
 +++ b/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-23 13:50:59.073494355 -0600
 @@ -1715,6 +1715,390 @@
  }
- 
+
  // ---------------------------------------------------------------------------
 +// Grouped WMMA prefill (S7): synthetic parity, rows 17..63, mixed/uniform K,
 +// tile heights 32/128, dropped routes, FP32/BF16 epilogues.
@@ -1237,11 +1237,11 @@ diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deep
 +// ---------------------------------------------------------------------------
  // Real Mia layer-0 sidecar parity
  // ---------------------------------------------------------------------------
- 
+
 @@ -2120,6 +2504,244 @@
      }
    }
- 
+
 +  // Real grouped WMMA prefill parity: 17 rows x 6 routes on layer 0, mixed
 +  // widths and dropped routes, compared against the exact fallback pipeline
 +  // (all slots) and the host oracle (representative slots).

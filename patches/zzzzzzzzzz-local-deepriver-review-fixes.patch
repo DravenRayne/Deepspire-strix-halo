@@ -2,9 +2,9 @@ diff -ruN a/src/models/deepseek41flash/chat_template.cpp b/src/models/deepseek41
 --- a/src/models/deepseek41flash/chat_template.cpp	2026-12-22 16:56:22.327543927 -0600
 +++ b/src/models/deepseek41flash/chat_template.cpp	2026-12-22 17:01:45.994943007 -0600
 @@ -357,6 +357,17 @@
- 
+
  }  // namespace
- 
+
 +std::string ConstructIdentity() {
 +  const char* path = std::getenv("DEEPRIVER_CONSTRUCT");
 +  if (path == nullptr || *path == '\0')
@@ -23,9 +23,9 @@ diff -ruN a/src/models/deepseek41flash/chat_template.hpp b/src/models/deepseek41
 --- a/src/models/deepseek41flash/chat_template.hpp	2026-12-22 15:58:26.367834916 -0600
 +++ b/src/models/deepseek41flash/chat_template.hpp	2026-12-22 16:55:40.117368780 -0600
 @@ -96,6 +96,11 @@
- 
+
  [[nodiscard]] std::string_view GenerationPrompt(bool enable_thinking);
- 
+
 +/// Stable identity of the optional DEEPRIVER_CONSTRUCT prompt block: "none"
 +/// when unset, otherwise a SHA-256 of the exact construct text rendered into
 +/// every prompt. Fails closed ("invalid") if the file is set but unreadable.
@@ -214,10 +214,10 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
 +#include <sys/stat.h>
  #include <utility>
  #include <vector>
- 
+
 @@ -156,18 +158,65 @@
  }
- 
+
  uint64_t model_fingerprint(const ds41_model* model,
 -                           const ds41_weights* weights) {
 +                           const ds41_weights* weights,
@@ -282,7 +282,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
 +    mix_file(engram_path, nullptr, 0);
    return h;
  }
- 
+
 @@ -213,7 +262,8 @@
                                              uint64_t cache_limit_bytes,
                                              uint32_t prefill_batch,
@@ -314,7 +314,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.h b/src/models/deeps
 +    const char* histogram_path = nullptr, const char* hotness_path = nullptr,
 +    const char* engram_path = nullptr);
  void ds41_expert_store_destroy(ds41_expert_store* store);
- 
+
  /* Splits every expert read between the model's GGUF and a tails file built by
 diff -ruN a/src/models/deepseek41flash/runtime/model_data.cpp b/src/models/deepseek41flash/runtime/model_data.cpp
 --- a/src/models/deepseek41flash/runtime/model_data.cpp	2026-12-22 16:56:22.341985231 -0600
@@ -343,13 +343,13 @@ diff -ruN a/src/models/deepseek41flash/runtime/shard_layout.cpp b/src/models/dee
 --- a/src/models/deepseek41flash/runtime/shard_layout.cpp	2026-12-22 16:56:22.322087595 -0600
 +++ b/src/models/deepseek41flash/runtime/shard_layout.cpp	2026-12-22 16:55:23.156910537 -0600
 @@ -13,6 +13,7 @@
- 
+
  constexpr uint32_t kGgufMagic = 0x46554747u;  // "GGUF"
  constexpr uint32_t kMaxNameBytes = 65536;
 +constexpr uint64_t kMaxSkippedStringBytes = 1ull << 40;
  constexpr uint32_t kMaxDims = 8;
  constexpr uint64_t kMaxArrayItems = 1ull << 40;
- 
+
 @@ -87,8 +88,14 @@
    bool String(std::string* out, bool keep) {
      uint64_t len = 0;
@@ -368,7 +368,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/shard_layout.cpp b/src/models/dee
    }
 @@ -181,17 +188,16 @@
  }  // namespace
- 
+
  bool EngramTypeSupported(uint32_t type) {
 -  /* Row types an Engram table has shipped with: Q8_0, Q2_K, Q4_K, Q5_K,
 -   * Q6_K, IQ4_NL, MXFP4/MXFP8. Keep the list explicit: a silent fallback to
@@ -469,7 +469,7 @@ diff -ruN a/src/models/deepseek41flash/tests/shard_layout_test.cpp b/src/models/
 +++ b/src/models/deepseek41flash/tests/shard_layout_test.cpp	2026-12-22 16:56:16.584297769 -0600
 @@ -270,16 +270,36 @@
  }
- 
+
  void BadEngramType() {
 -  std::vector<ShardSpec> specs = {
 -      Backbone(0, 2, 2),
@@ -510,7 +510,7 @@ diff -ruN a/src/models/deepseek41flash/tests/shard_layout_test.cpp b/src/models/
 +         "a large skipped metadata string is accepted");
    Remove(paths);
  }
- 
+
 @@ -346,6 +366,7 @@
    SplitCountMismatch();
    TensorCountMismatch();

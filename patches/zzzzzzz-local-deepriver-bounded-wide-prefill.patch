@@ -3,7 +3,7 @@
 @@ -78,6 +78,18 @@
    return rows;
  }
- 
+
 +/* Bounded wide prefill layout (DS41_WIDE_SPLIT=1): a wide pass holds the
 + * group-wide residual streams and the exact slot-ordered MoE buffers at the
 + * wide row count, while attention, Engram and the remaining phase scratch
@@ -21,7 +21,7 @@
      RoutePruneSettings r;
 @@ -438,7 +450,7 @@
    ~EngramPool() { Shutdown(); }
- 
+
    uint64_t Submit(const ds41_engine* engine, const int64_t* rows, uint32_t n,
 -                  HostRows out) {
 +                  HostRows out, hipEvent_t reuse_event = nullptr) {
@@ -45,7 +45,7 @@
      uint64_t chunk = kEngramRowsPerThread;
      uint32_t in_flight = 0;
 @@ -623,6 +637,22 @@
- 
+
        if (raw.size() < row_bytes)
          raw.resize(row_bytes);
 +      if (job->reuse_event && hipEventSynchronize(job->reuse_event) != hipSuccess) {
@@ -122,7 +122,7 @@
 +          d->attn_out, n);
 +  return ok;
  }
- 
+
  /* Batched routed projections on the FP16 matrix cores (ds41_v41_routed_f16). */
 @@ -3621,6 +3664,192 @@
    const bool wide = ok && !engine->tp &&
@@ -366,7 +366,7 @@
 @@ -4325,6 +4562,454 @@
    return true;
  }
- 
+
 +/* ---- Bounded wide pass (DS41_WIDE_SPLIT) ----
 + *
 + * The group-wide residual streams (h, h2, xn, pre-mix, FFN close mixes,

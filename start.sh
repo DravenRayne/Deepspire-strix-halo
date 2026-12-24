@@ -498,25 +498,51 @@ fi
 
 # --- preflight (read-only, no weights) -------------------------------------
 
+# Parse EXTRA_ARGS with shell quoting rules once; the same token array feeds
+# preflight resolution and the final server command (shlex, not bash word
+# splitting).
+EXTRA_TOKENS=()
+if [[ -n "$EXTRA_ARGS" ]]; then
+  _extra_token_file="$(mktemp "$RUN_DIR/extra-args.XXXXXX")"
+  if ! "$PYTHON3" "$PROJECT_DIR/tools/shell_args.py" "$EXTRA_ARGS" >"$_extra_token_file"; then
+    rm -f "$_extra_token_file"
+    fail "invalid EXTRA_ARGS; check shell quoting"
+  fi
+  mapfile -d '' -t EXTRA_TOKENS <"$_extra_token_file"
+  rm -f "$_extra_token_file"
+fi
+
+# Resolve one effective prefill batch before Model::Load and use it for the
+# planner, engine allocation and runner scheduling.
+if ! [[ "$PREFILL_BATCH" =~ ^[0-9]+$ ]] || (( PREFILL_BATCH < 8 || PREFILL_BATCH > 4096 )); then
+  fail "PREFILL_BATCH must be 8..4096 tokens (got '$PREFILL_BATCH')"
+fi
+export DS41_PREFILL_BATCH="$PREFILL_BATCH"
+
 # Resolve the EXL3 sidecar path once (CLI EXTRA_ARGS wins over the exported
 # DS41_EXL3_SIDECAR fallback, matching the server's option precedence) so the
-# preflight budgets the same model the server will load.
+# preflight budgets the same model the server will load. An explicitly present
+# but empty option is rejected by the server, so reject it here too.
 EXL3_SIDECAR="${DS41_EXL3_SIDECAR:-}"
-if [[ -n "$EXTRA_ARGS" ]]; then
-  read -r -a _extra_tokens <<<"$EXTRA_ARGS"
-  for ((i = 0; i < ${#_extra_tokens[@]}; i++)); do
-    case "${_extra_tokens[$i]}" in
-      --exl3-expert-sidecar)
-        if (( i + 1 < ${#_extra_tokens[@]} )); then
-          EXL3_SIDECAR="${_extra_tokens[$((i + 1))]}"
-          ((i++)) || true
-        fi
-        ;;
-      --exl3-expert-sidecar=*)
-        EXL3_SIDECAR="${_extra_tokens[$i]#*=}"
-        ;;
-    esac
-  done
+EXL3_SIDECAR_PRESENT=0
+for ((i = 0; i < ${#EXTRA_TOKENS[@]}; i++)); do
+  case "${EXTRA_TOKENS[$i]}" in
+    --exl3-expert-sidecar)
+      EXL3_SIDECAR_PRESENT=1
+      if (( i + 1 >= ${#EXTRA_TOKENS[@]} )); then
+        fail "--exl3-expert-sidecar needs a value"
+      fi
+      EXL3_SIDECAR="${EXTRA_TOKENS[$((i + 1))]}"
+      ((i++)) || true
+      ;;
+    --exl3-expert-sidecar=*)
+      EXL3_SIDECAR_PRESENT=1
+      EXL3_SIDECAR="${EXTRA_TOKENS[$i]#*=}"
+      ;;
+  esac
+done
+if (( EXL3_SIDECAR_PRESENT )) && [[ -z "$EXL3_SIDECAR" ]]; then
+  fail "--exl3-expert-sidecar must not be empty"
 fi
 
 PRE_ARGS=(--config "$CONFIG_FILE" --context "$CONTEXT" --sessions "$SESSIONS"
@@ -686,9 +712,8 @@ if [[ -n "${DS41_LORA:-}" ]]; then
     CMD+=(--lora "$DS41_LORA")
   fi
 fi
-if [[ -n "$EXTRA_ARGS" ]]; then
-  read -r -a extra <<<"$EXTRA_ARGS"
-  CMD+=("${extra[@]}")
+if (( ${#EXTRA_TOKENS[@]} )); then
+  CMD+=("${EXTRA_TOKENS[@]}")
 fi
 
 STAMP="$(date +%Y%m%d-%H%M%S)"

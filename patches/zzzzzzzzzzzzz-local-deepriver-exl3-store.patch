@@ -8,13 +8,13 @@ diff -ruN a/src/models/deepseek41flash/engine.cpp b/src/models/deepseek41flash/e
 +  engine_options.exl3_expert_sidecar =
 +      options.exl3_expert_sidecar.empty() ? nullptr
 +                                          : options.exl3_expert_sidecar.c_str();
- 
+
    ds41_engine* engine = nullptr;
    if (ds41_engine_open(&engine, &engine_options) != 0 || engine == nullptr) {
 @@ -327,6 +330,10 @@
    return ds41_engine_expert_store(engine_) != nullptr;
  }
- 
+
 +bool Model::UsesExl3Experts() const noexcept {
 +  return ds41_engine_expert_store_is_exl3(engine_);
 +}
@@ -40,7 +40,7 @@ diff -ruN a/src/models/deepseek41flash/engine.hpp b/src/models/deepseek41flash/e
 +  /// existing positional aggregate initializers keep their meaning.
 +  std::string exl3_expert_sidecar;
  };
- 
+
  class ContinuationAdapter;
 @@ -114,6 +118,8 @@
    [[nodiscard]] std::uint32_t PrefillBatch() const noexcept;
@@ -129,7 +129,7 @@ diff -ruN a/src/models/deepseek41flash/provider_options.hpp b/src/models/deepsee
 +    options.exl3_expert_sidecar = *sidecar;
 +  }
  }
- 
+
  }  // namespace gufo::models::deepseek_v41_flash
 diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/runner.cpp
 --- a/src/models/deepseek41flash/runner.cpp	2026-12-23 11:40:35.260767318 -0600
@@ -175,7 +175,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
 --- a/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-23 11:40:35.260869110 -0600
 +++ b/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-23 11:41:00.396381478 -0600
 @@ -6,6 +6,7 @@
- 
+
  #include <algorithm>
  #include <array>
 +#include <cerrno>
@@ -191,13 +191,13 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
  #include <sstream>
  #include <string>
 @@ -22,6 +24,7 @@
- 
+
  #include "model.h"
  #include "model_data_internal.h"
 +#include "runtime/exl3_manifest.h"
- 
+
  namespace {
- 
+
 @@ -50,6 +53,16 @@
   * (E113). */
  constexpr uint64_t kReserveBatch = 2048;
@@ -212,7 +212,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
 + * A different same-geometry GGUF must supply its own explicit
 + * DS41_EXL3_GGUF_FINGERPRINT pin and a validated sidecar. */
 +constexpr uint64_t kDefaultExl3GgufIdentity = 0x91066582fadef65eull;
- 
+
  constexpr std::array<uint16_t, DS41_N_LAYER * DS41_MAX_EXPERT>
      kDefaultExpertRank = {
 @@ -73,6 +86,28 @@
@@ -242,7 +242,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
 +      gufo::platform::CloseFile(exl3_bin);
 +  }
  };
- 
+
  namespace {
 @@ -160,6 +195,7 @@
  uint64_t model_fingerprint(const ds41_model* model,
@@ -370,11 +370,11 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
 -    mix_file(engram_path, nullptr, 0);
    return h;
  }
- 
+
 @@ -253,6 +316,38 @@
- 
+
  }  // namespace
- 
+
 +bool ds41_exl3_check_gguf_identity(const ds41_model* model,
 +                                   const ds41_weights* weights,
 +                                   uint64_t* identity_out) {
@@ -614,13 +614,13 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
    /* The histogram when it parses, then the persisted hotness blended into
 @@ -365,15 +588,35 @@
  }
- 
+
  void ds41_expert_store_destroy(ds41_expert_store* store) {
 -  if (store && store->store)
 -    (void)store->store->SaveHotness();
    delete store;
  }
- 
+
 +bool ds41_expert_store_is_exl3(const ds41_expert_store* store) {
 +  return store && store->is_exl3;
 +}
@@ -670,7 +670,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
 @@ -413,6 +666,22 @@
    return true;
  }
- 
+
 +bool ds41_expert_store_prepare_exl3(
 +    ds41_expert_store* store, uint32_t layer, const int32_t* routes,
 +    uint32_t n_tokens, const void** base_table, hipStream_t stream,
@@ -696,7 +696,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.h b/src/models/deeps
 @@ -6,6 +6,8 @@
  #include <cstdint>
  #include <gufo/ext/experimental/expert_stream.hpp>
- 
+
 +#include "runtime/exl3_format.h"
 +
  struct ds41_expert_store;
@@ -724,7 +724,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.h b/src/models/deeps
 -    const char* engram_path = nullptr);
 +    const char* engram_path = nullptr, const char* exl3_sidecar = nullptr);
  void ds41_expert_store_destroy(ds41_expert_store* store);
- 
+
 +/* True when this store streams EXL3 records from a sidecar. */
 +bool ds41_expert_store_is_exl3(const ds41_expert_store* store);
 +
@@ -747,7 +747,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.h b/src/models/deeps
 @@ -68,6 +97,18 @@
      void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr,
      uint32_t route_width = 0);
- 
+
 +/* EXL3 prepare: routes `layer` and returns its device base-pointer table
 + * (expert id -> record base in the cache or stage) in `base_table`. The
 + * record descriptor offsets are relative to that base. First pass passes no
@@ -887,11 +887,11 @@ diff -ruN a/src/models/deepseek41flash/runtime/model_data.cpp b/src/models/deeps
 +      if (!use_exl3 && std::filesystem::exists(tails, exists_error))
          (void)ds41_expert_store_attach_tails(e->expert_store, tails.c_str());
      }
- 
+
 @@ -2294,6 +2355,10 @@
    return !e || !e->expert_store || ds41_expert_store_fit_available(e->expert_store);
  }
- 
+
 +bool ds41_engine_expert_store_is_exl3(const ds41_engine* e) {
 +  return e && ds41_expert_store_is_exl3(e->expert_store);
 +}
@@ -913,7 +913,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/model.h b/src/models/deepseek41fl
 +   * Appended to preserve existing positional aggregate initializers. */
 +  const char* exl3_expert_sidecar;
  };
- 
+
  inline constexpr uint32_t DS41_MIN_PREFILL_BATCH = 8;
 @@ -202,6 +208,8 @@
   * streamed expert cache from the memory available now, leaving headroom for
@@ -1617,12 +1617,12 @@ diff -ruN a/src/models/deepseek41flash/tests/expert_store_test.cpp b/src/models/
  #include <cstring>
 +#include <cstdlib>
  #include <vector>
- 
+
  #include "runtime/model_data_internal.h"
 @@ -115,6 +116,31 @@
                     hipMemcpyDeviceToHost) == hipSuccess;
  }
- 
+
 +
 +bool TestGgufIdentityBinding() {
 +  Fixture a, b;
@@ -1649,7 +1649,7 @@ diff -ruN a/src/models/deepseek41flash/tests/expert_store_test.cpp b/src/models/
 +  return b_rejected && id_b != id_a;
 +}
  }  // namespace
- 
+
  int main() {
 @@ -141,7 +167,7 @@
                                       &stage[0], &stage[1], &stage[2]) &&
@@ -1711,7 +1711,7 @@ diff -ruN a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_str
 --- a/src/runtime/hip/expert_stream/store.cpp	2026-12-23 11:40:35.256994661 -0600
 +++ b/src/runtime/hip/expert_stream/store.cpp	2026-12-23 11:41:00.399566785 -0600
 @@ -65,6 +65,7 @@
- 
+
  struct Chunk {
    uint8_t* base = nullptr;
 +  void* raw = nullptr;  // managed allocation base (may precede aligned base)
@@ -1726,7 +1726,7 @@ diff -ruN a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_str
 + * fixed layouts keep their 256-byte slot rounding. */
 +constexpr uint64_t kRecordAlign = 4096;
  constexpr uint32_t kReadWorkers = 16;
- 
+
  constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
 @@ -464,6 +468,7 @@
          threads_.emplace_back([this, i] { Work(i); });
@@ -1744,7 +1744,7 @@ diff -ruN a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_str
 +    return !demand_ && !pending_ && !parked_ && pf_inflight_ == 0 &&
             (!pf_run_ || pf_next_ >= pf_->tasks.size());
    }
- 
+
 @@ -818,6 +823,19 @@
     * speculative verification and joint rows). */
    uint32_t split_rows = 0;
@@ -1855,7 +1855,7 @@ diff -ruN a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_str
 -    return take_spare_or_evict(layer, hits);
 +    return take_spare_or_evict(layer, expert, hits);
    }
- 
+
    /* A slot for an expert of `layer` that may displace another: a spare
     * one, else the lowest keep value's. The slot is returned unoccupied. */
 -  uint32_t take_spare_or_evict(uint32_t layer,
@@ -2092,9 +2092,9 @@ diff -ruN a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_str
                         uint64_t unit);
 +void append_record(const Store::Impl* store, uint32_t layer, uint32_t e,
 +                   uint8_t* dst, std::vector<ReadTask>& tasks, uint64_t unit);
- 
+
  }  // namespace
- 
+
 @@ -1908,7 +2079,8 @@
        std::min(store->cache_limit, store->stats.cache_bytes + free_budget);
    size_t target = 0;
@@ -2132,7 +2132,7 @@ diff -ruN a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_str
 @@ -2072,6 +2252,16 @@
                 tasks, unit);
  }
- 
+
 +/* Reads one expert's variable-length record at its absolute file offset into
 + * dst, split into tasks. Record mode never coalesces neighbouring experts:
 + * their source and destination strides differ. */
@@ -2333,7 +2333,7 @@ diff -ruN a/src/runtime/hip/expert_stream/store.hpp b/src/runtime/hip/expert_str
 @@ -34,9 +34,24 @@
    uint64_t bytes = 0;  // one expert
  };
- 
+
 +/* One variable-length expert record in its file (record mode): `bytes` at
 + * absolute file `offset`. Records are read whole; `offset` is 4 KiB aligned
 + * (O_DIRECT) and `bytes` nonzero. */
@@ -2366,5 +2366,5 @@ diff -ruN a/src/runtime/hip/expert_stream/store.hpp b/src/runtime/hip/expert_str
 +  bool record_mode = false;
 +  std::vector<std::vector<Record>> records;  // [layer][expert], record mode
  };
- 
+
  /* How the cache sizes itself and evicts. The defaults are the values

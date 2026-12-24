@@ -14,7 +14,7 @@ diff -ruN a/src/models/deepseek41flash/engine.cpp b/src/models/deepseek41flash/e
 +      options_.prefill_batch = static_cast<std::uint32_t>(v);
 +  }
 +}
- 
+
  Model::~Model() {
    if (engine_ != nullptr) {
 diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/deepseek41flash/runtime/expert_store.cpp
@@ -40,7 +40,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/dee
 @@ -243,6 +253,24 @@
    return true;
  }
- 
+
 +bool ds41_expert_store_parts_ready(const ds41_expert_store* store,
 +                                   uint32_t layer, uint32_t expert,
 +                                   uint32_t mask) {
@@ -68,7 +68,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/expert_store.h b/src/models/deeps
 @@ -63,6 +63,17 @@
      bool (*overlap)(void*, const ds41_expert_overlap*) = nullptr,
      void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr);
- 
+
 +/* Sub-expert streaming, valid inside a prepare overlap callback: true when
 + * the active demand phase has completed the pieces in `mask` (bit p = layout
 + * piece p: gate, up, down) for `expert` of `layer`. */
@@ -112,7 +112,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/model_data.cpp b/src/models/deeps
 -         type == DS41_TENSOR_F16;
 +         type == DS41_TENSOR_F16 || type == DS41_TENSOR_MXFP8;
  }
- 
+
  uint64_t ds41_routed_expert_row_bytes(const ds41_tensor* t) {
 @@ -1214,6 +1219,8 @@
                      DS41_N_INDEXER_HEAD_DIM);
@@ -124,7 +124,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/model_data.cpp b/src/models/deeps
        tensor_expect_dense(l->indexer_proj, 2, DS41_N_EMBD, DS41_N_INDEXER_HEAD);
      }
 @@ -1776,14 +1783,17 @@
- 
+
  static void engram_open(ds41_engram_tables* e, const ds41_weights* w,
                          const ds41_model* backbone, const std::string& path,
 -                        uint32_t engram_index) {
@@ -176,7 +176,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/model_data.cpp b/src/models/deeps
 @@ -1823,32 +1832,6 @@
  #endif
  }
- 
+
 -/* The index of a split build's Engram file: the shard holding one tensor
 - * (the table), found from the GGUF headers because builds place it
 - * differently: last in UD-IQ2_XXS, before a last shard of dense tensors in
@@ -219,7 +219,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/model_data.cpp b/src/models/deeps
 @@ -2010,16 +1994,78 @@
      e->weights =
          static_cast<ds41_weights*>(ds41_xcalloc(1, sizeof(ds41_weights)));
- 
+
 -    /* One shard of a build is the Engram file all builds share. */
 +    /* Discover the layout from the files: the Engram table is a table-only
 +     * shard that is not necessarily the last one (AtomicChat's 1214 build
@@ -329,7 +329,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/model_data_internal.h b/src/model
 @@ -198,8 +198,10 @@
    int64_t engram_multipliers[DS41_N_ENGRAM_LAYER * DS41_ENGRAM_MAX_NGRAM];
  };
- 
+
 -/* The Engram GGUF, one shard of a build: one table of every Engram
 - * layer's rows, kept on disk and read row by row. */
 +/* The Engram GGUF: one table-only shard of a split build, or an external table
@@ -345,7 +345,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/model.h b/src/models/deepseek41fl
 @@ -67,7 +67,7 @@
    std::shared_ptr<gufo::distributed::TpCommunicator> tp;
  };
- 
+
 -inline constexpr uint32_t DS41_MIN_PREFILL_BATCH = 16;
 +inline constexpr uint32_t DS41_MIN_PREFILL_BATCH = 8;
  inline constexpr uint32_t DS41_DEFAULT_PREFILL_BATCH = 2048;

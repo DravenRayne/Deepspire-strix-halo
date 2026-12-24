@@ -20,7 +20,7 @@
 +  /* Writes Policy::hotness_path (merging an existing matching file) from the
 +   * routing counts collected since Create. No-op without a path or routes. */
 +  bool SaveHotness() const;
- 
+
  private:
    explicit Store(std::unique_ptr<Impl> impl);
 --- a/src/runtime/hip/expert_stream/store.cpp
@@ -56,7 +56,7 @@
 @@ -3122,6 +3129,88 @@
        static_cast<unsigned long long>(store->readers->buffered_reads()));
  }
- 
+
 +bool Store::SaveHotness() const {
 +  const Impl* store = impl_.get();
 +  const std::string& path = store->policy.hotness_path;
@@ -151,12 +151,12 @@
 -    const char* histogram_path = nullptr);
 +    const char* histogram_path = nullptr, const char* hotness_path = nullptr);
  void ds41_expert_store_destroy(ds41_expert_store* store);
- 
+
  /* Splits every expert read between the model's GGUF and a tails file built by
 --- a/src/models/deepseek41flash/runtime/expert_store.cpp
 +++ b/src/models/deepseek41flash/runtime/expert_store.cpp
 @@ -95,17 +95,42 @@
- 
+
  /* A DS41_EXPERT_HISTOGRAM_V1 text file
   * (tools/models/deepseek41flash/expert_histogram.py), most counted first; false
 - * when it is malformed. */
@@ -215,7 +215,7 @@
 @@ -129,6 +155,53 @@
    return true;
  }
- 
+
 +uint64_t model_fingerprint(const ds41_model* model,
 +                           const ds41_weights* weights) {
 +  uint64_t h = 1469598103934665603ull;
@@ -264,7 +264,7 @@
 +}
 +
  }  // namespace
- 
+
  uint64_t ds41_expert_available_memory() {
 @@ -139,7 +212,8 @@
                                              const ds41_weights* weights,
@@ -315,25 +315,25 @@
    policy.ranking_source = source;
 @@ -219,6 +314,8 @@
  }
- 
+
  void ds41_expert_store_destroy(ds41_expert_store* store) {
 +  if (store && store->store)
 +    (void)store->store->SaveHotness();
    delete store;
  }
- 
+
 --- a/src/models/deepseek41flash/runtime/model_data.cpp
 +++ b/src/models/deepseek41flash/runtime/model_data.cpp
 @@ -1,6 +1,7 @@
  /* DeepSeek V4.1 Flash GGUF loading, validation, and resident ROCm weight
   * binding. */
- 
+
 +#include <cstdlib>
  #include <ctype.h>
  #include <errno.h>
  #include <inttypes.h>
 @@ -2214,8 +2215,18 @@
- 
+
      if (streaming) {
        const std::string histogram = std::string(opt->model_path) + ".expert-histogram";
 -      e->expert_store = ds41_expert_store_create(e->model, e->weights, opt->expert_cache_bytes,

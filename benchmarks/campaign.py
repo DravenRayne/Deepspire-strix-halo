@@ -62,7 +62,48 @@ PERSONAL_PATTERNS = (
     (re.compile(_HOME + r"/[A-Za-z0-9_.-]+/llama\.cpp/GGUF Files"), "/opt/models"),
     (re.compile(_HOME + r"/[A-Za-z0-9_.-]+"), _HOME + "/<user>"),
     (re.compile(r"\b" + _USER + r"[A-Za-z0-9.-]*"), "<host>"),
+    (re.compile("/" + "srv" + "/models"), "/opt/models"),
+    (re.compile("/" + "mnt" + "/models"), "/opt/models"),
 )
+
+
+def _sha256_file(path: str) -> str:
+    if not os.path.exists(path):
+        return ""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _sidecar_id_from_cmdline(cmdline: str) -> tuple[str, str]:
+    """Return (sidecar path, sidecar id) from the running server command."""
+    path = ""
+    tokens = cmdline.split()
+    for i, token in enumerate(tokens):
+        if token == "--exl3-expert-sidecar" and i + 1 < len(tokens):
+            path = tokens[i + 1]
+        elif token.startswith("--exl3-expert-sidecar="):
+            path = token.split("=", 1)[1]
+    if not path:
+        path = os.environ.get("DS41_EXL3_SIDECAR", "")
+    if not path:
+        return "", ""
+    sidecar_id = ""
+    try:
+        current = os.path.join(path, "CURRENT")
+        if os.path.isfile(current):
+            for line in open(current, encoding="utf-8"):
+                if line.startswith("sidecar_id="):
+                    sidecar_id = line.split("=", 1)[1].strip()
+                    break
+        if not sidecar_id:
+            doc = json.load(open(os.path.join(path, "manifest.json"), encoding="utf-8"))
+            sidecar_id = str(doc.get("sidecar_id", ""))
+    except (OSError, ValueError):
+        sidecar_id = ""
+    return path, sidecar_id
 
 
 def sanitize(value: str) -> str:
@@ -100,6 +141,12 @@ def provenance(tag: str) -> dict:
         if os.path.exists(path):
             cmdline = open(path, "rb").read().replace(b"\0", b" ").decode().strip()
             break
+    sidecar_path, sidecar_id = _sidecar_id_from_cmdline(cmdline)
+    relevant_env = {
+        key: sanitize(value)
+        for key, value in sorted(os.environ.items())
+        if key.startswith("DS41_") or key in ("PREFILL_BATCH",)
+    }
     return {
         "tag": tag,
         "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -108,6 +155,12 @@ def provenance(tag: str) -> dict:
         "engine_version": sh(os.path.join(ROOT, "bin", "gufo"), "--version").splitlines()[:1],
         "engine_binary_sha256": binary_sha,
         "model_manifest_sha256": digest,
+        "patches_sha256sums_sha256": _sha256_file(os.path.join(ROOT, "patches", "SHA256SUMS")),
+        "patched_tree_manifest_sha256": _sha256_file(os.path.join(ROOT, "patches", "patched-tree.sha256")),
+        "build_info_sha256": _sha256_file(os.path.join(ROOT, "build", "BUILD-INFO")),
+        "sidecar_id": sidecar_id,
+        "exl3_sidecar_configured": bool(sidecar_path),
+        "environment": relevant_env,
         "server_cmdline": sanitize(cmdline),
         "hostname": sanitize(platform.node()),
         "sanitized": "absolute user paths and hostname rewritten",
@@ -198,6 +251,25 @@ def prefill_record(tokens: int) -> dict:
         "prefill_tok_s": (prompt / ttft) if ttft else None,
         "cached_tokens": usage.get("cached_tokens", 0),
     }
+
+
+def log_read_metrics(path: str, offset: int) -> dict:
+    """Parse expert cache interval lines appended to the server log."""
+    out = {}
+    try:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return out
+    import re as _re
+    hits = _re.findall(
+        r"expert cache interval: ([0-9.]+)% route hits, ([0-9.]+) MiB read/token",
+        text)
+    if hits:
+        out["route_hits_pct"] = float(hits[-1][0])
+        out["read_mib_per_token"] = float(hits[-1][1])
+    return out
 
 
 def agent_record(turns: int) -> dict:
@@ -299,6 +371,10 @@ def main() -> int:
     ap.add_argument("--warmup", type=int, default=2)
     ap.add_argument("--prompt-tokens", default="",
                     help="prefill sizes, comma separated (default 8192,16384,32768)")
+    ap.add_argument("--prefill-repeats", type=int, default=3)
+    ap.add_argument("--prefill-warmup", type=int, default=0)
+    ap.add_argument("--server-log", default="",
+                    help="server log to sample expert cache read metrics from")
     ap.add_argument("--agent-turns", type=int, default=4)
     args = ap.parse_args()
 
@@ -312,8 +388,19 @@ def main() -> int:
     if args.phase in ("all", "prefill"):
         sizes = [int(x) for x in args.prompt_tokens.split(",")] if args.prompt_tokens else [8192, 16384, 32768]
         for tokens in sizes:
-            records.append(prefill_record(tokens))
-            print(json.dumps(records[-1]), flush=True)
+            for i in range(args.prefill_warmup + args.prefill_repeats):
+                offset = 0
+                if args.server_log and os.path.exists(args.server_log):
+                    offset = os.path.getsize(args.server_log)
+                rec = prefill_record(tokens)
+                if args.server_log:
+                    rec.update(log_read_metrics(args.server_log, offset))
+                rec["repeat"] = i
+                rec["phase"] = "warmup" if i < args.prefill_warmup else "measured"
+                records.append(rec)
+                print(json.dumps({k: rec.get(k) for k in (
+                    "name", "repeat", "phase", "prefill_tok_s",
+                    "read_mib_per_token")}), flush=True)
 
     if args.phase in ("all", "decode"):
         for name, prompt in (
@@ -348,6 +435,9 @@ def main() -> int:
             "decode_tokens": args.decode_tokens,
             "repeats": args.repeats,
             "warmup": args.warmup,
+            "prefill_repeats": args.prefill_repeats,
+            "prefill_warmup": args.prefill_warmup,
+            "prefill_samples_per_size": args.prefill_repeats,
             "agent_turns": args.agent_turns,
             "sampling": {"temperature": 0.0, "top_p": 1.0},
             "thinking": "disabled",
@@ -375,11 +465,26 @@ def main() -> int:
                 "warm_n": len(warm),
                 "cold_first_tok_s": cold[0] if cold else None,
             }
-    pre = numeric(r["prefill_tok_s"] for r in records
-                  if r.get("workload") == "prefill")
+    pre_records = [r for r in records
+                   if r.get("workload") == "prefill"
+                   and r.get("phase", "measured") == "measured"]
+    pre = numeric(r["prefill_tok_s"] for r in pre_records)
     if pre:
         summary["prefill"] = {"values": pre,
-                              "median_tok_s": statistics.median(pre)}
+                              "median_tok_s": statistics.median(pre),
+                              "min_tok_s": min(pre), "max_tok_s": max(pre),
+                              "n": len(pre), "by_size": {}}
+        sizes = sorted({r.get("requested_tokens") for r in pre_records
+                        if isinstance(r.get("requested_tokens"), int)})
+        for size in sizes:
+            vals = numeric(r["prefill_tok_s"] for r in pre_records
+                           if r.get("requested_tokens") == size)
+            if vals:
+                summary["prefill"]["by_size"][str(size)] = {
+                    "values": vals, "n": len(vals),
+                    "median_tok_s": statistics.median(vals),
+                    "min_tok_s": min(vals), "max_tok_s": max(vals),
+                }
     payload["summary"] = summary
     path = os.path.join(args.out, f"{stamp}-{args.tag}.json")
     with open(path, "w", encoding="utf-8") as f:

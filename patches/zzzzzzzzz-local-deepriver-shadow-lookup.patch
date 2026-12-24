@@ -3,7 +3,7 @@
 @@ -62,6 +62,15 @@
      std::size_t length{0};  ///< matched context tokens (>= kKeyTokens)
    };
- 
+
 +  static constexpr std::size_t kNoView =
 +      std::numeric_limits<std::size_t>::max();
 +  /// A shadow-view match: `view` indexes the built shadow views and
@@ -23,12 +23,12 @@
 +    shadow_.clear();
 +    shadow_built_ = false;
    }
- 
+
    /// Called once per decode step; false on a request's first step.
 @@ -250,11 +261,123 @@
      return best;
    }
- 
+
 +  /// Builds indices over additional re-tokenized shadow views of the prompt
 +  /// (JSON-escaped and diff-prefixed forms). Only greedy requests use them.
 +  void BuildShadow(std::vector<std::vector<TokenId>> views) {
@@ -147,12 +147,12 @@
 +    shadow_.clear();
 +    shadow_built_ = false;
    }
- 
+
    static constexpr std::uint32_t kNone =
 @@ -347,6 +470,13 @@
      unsigned shift_{64};
    };
- 
+
 +  /// One re-tokenized shadow view, indexed like the committed history.
 +  struct ViewIndex {
 +    Heads head;
@@ -164,7 +164,7 @@
    /// exactly: equal keys are equal token triples.
    static std::uint64_t Key(std::span<const TokenId> tokens) {
 @@ -361,6 +491,8 @@
- 
+
    Heads head_;
    std::vector<std::uint32_t> prev_;
 +  std::vector<ViewIndex> shadow_;
@@ -180,12 +180,12 @@
  #include <string>
 +#include <string_view>
  #include <vector>
- 
+
  #include "ds41_v41.h"
 @@ -174,6 +175,103 @@
    return request_start;
  }
- 
+
 +bool lookup_shadows_enabled() {
 +  static const bool enabled = [] {
 +    const char* e = std::getenv("DS41_LOOKUP_SHADOWS");

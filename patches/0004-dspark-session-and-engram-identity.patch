@@ -23,7 +23,7 @@ diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/r
 @@ -94,6 +98,62 @@
  // or the prompt's end, so these checkpoints differ from a whole-prompt replay.
  constexpr std::string_view kPrefillPolicy = "decoder-swa-replay-140-per-pass";
- 
+
 +/* External Engram identity: SHA-256 of the whole table, cached in a sidecar
 + * record keyed by size and mtime so a replaced table never inherits the old
 + * identity. The embedded table keeps the short literal key. */
@@ -94,7 +94,7 @@ diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/r
 @@ -157,10 +218,9 @@
    explicit WidePrefill(std::shared_ptr<Model> model)
        : model_(std::move(model)) {}
- 
+
 -  // Makes room for the wide rows in the expert cache and maps them when the
 -  // reads they save outweigh what they cost (Worthwhile). Otherwise the
 -  // prompt keeps the default batch; a prompt they do not pay for yet asks
@@ -123,7 +123,7 @@ diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/r
      const bool held = store && available < need;
 @@ -261,75 +324,6 @@
    }
- 
+
  private:
 -  // Whether wide passes for the `remaining` rows of a prompt save more than
 -  // their `bytes` of rows cost, with `evicted` bytes of the expert cache given
@@ -200,7 +200,7 @@ diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/r
 @@ -1440,8 +1434,17 @@
      return vision::Expand(rendered, images, vision_->identity(), max_context);
    }
- 
+
 +  // Vision is opt-in and paid for only by an image request. Keeping the
 +  // 0.93 GiB tower out of the load (and out of the expert-cache budget) is
 +  // worth one upload the first time a picture arrives.
@@ -226,7 +226,7 @@ diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/r
 @@ -1478,35 +1482,6 @@
    hip::ResidentLoraFactors lora_factors_;
  };
- 
+
 -// Hashes and uploads the sidecar at load, so the first image request pays
 -// neither.
 -void PrepareVision(vision::Encoder& encoder) {
@@ -257,7 +257,7 @@ diff -ruN a/src/models/deepseek41flash/runner.cpp b/src/models/deepseek41flash/r
 -}
 -
  }  // namespace
- 
+
  namespace {
 @@ -1629,7 +1604,8 @@
          set_error(routing_error);
@@ -360,7 +360,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_dspark.cpp b/src/models/deeps
        }
        if (tmp_dev)
 @@ -973,7 +1002,7 @@
- 
+
  bool ds41_dspark_draft(ds41_dspark_state* s, int anchor, int32_t* drafts,
                         uint32_t count, const ds41_dspark_sampler* sampler,
 -                       float* top, float* confidence) {
@@ -375,7 +375,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_dspark.cpp b/src/models/deeps
 +  request.margin = margin;
    return ds41_dspark_draft_batch(&request, 1) && request.drafted;
  }
- 
+
 @@ -1136,6 +1166,9 @@
                                           sc.logits + (uint64_t)r * DS41_N_VOCAB,
                                           std::min(kHeadRows, head_rows - r));
@@ -445,7 +445,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_session.cpp b/src/models/deep
 --- a/src/models/deepseek41flash/runtime/v41_session.cpp	2026-12-17 13:58:54.000000000 +0000
 +++ b/src/models/deepseek41flash/runtime/v41_session.cpp	2026-12-17 22:57:28.783625832 +0000
 @@ -12,6 +12,7 @@
- 
+
  #include <algorithm>
  #include <chrono>
 +#include <cmath>
@@ -454,7 +454,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_session.cpp b/src/models/deep
  #include <cstring>
 @@ -22,6 +23,7 @@
  #include <vector>
- 
+
  #include "ds41_v41.h"
 +#include "expert_store.h"
  #include "model.h"
@@ -494,7 +494,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_session.cpp b/src/models/deep
 +               : 0.0f;
    return best_w;
  }
- 
+
 @@ -735,7 +741,8 @@
     * the drafter's outputs. */
    bool draft = false, learned = false, drafted = false;
@@ -512,7 +512,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_session.cpp b/src/models/deep
 +  r.margin = c.learned ? c.margin : nullptr;
    return r;
  }
- 
+
 @@ -914,7 +922,29 @@
      if (!c.shared)
        ema(p.draft_ms, ms(c.t0, c.t1));

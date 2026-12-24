@@ -1,0 +1,17 @@
+./.claude/skills -> ../.agents/skills
+./CLAUDE.md -> AGENTS.md
+./docs/CLAUDE.md -> AGENTS.md
+./include/gufo/ext/changes/AGENTS.md -> README.md
+./include/gufo/ext/changes/CLAUDE.md -> README.md
+./src/CLAUDE.md -> AGENTS.md
+./src/families/qwen/CLAUDE.md -> AGENTS.md
+./src/formats/CLAUDE.md -> AGENTS.md
+./src/models/qwen/CLAUDE.md -> AGENTS.md
+./src/platform/CLAUDE.md -> AGENTS.md
+./src/platform/ffi/rust_bundle/CLAUDE.md -> AGENTS.md
+./src/protocol/CLAUDE.md -> AGENTS.md
+./src/runtime/CLAUDE.md -> AGENTS.md
+./src/serving/CLAUDE.md -> AGENTS.md
+./src/tooling/CLAUDE.md -> AGENTS.md
+./tests/CLAUDE.md -> AGENTS.md
+./tests/functional/CLAUDE.md -> AGENTS.md

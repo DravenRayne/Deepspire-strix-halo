@@ -75,7 +75,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 @@ -2464,11 +2521,294 @@
    return true;
  }
- 
+
 +/* EXL3 mul1 routed experts. The store's record base table supplies each
 + * expert's record bytes and the layer's constant descriptor table supplies
 + * the projection offsets and width codes. FP32 intermediates stay in
@@ -453,7 +453,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
    const ds41_layer_weights* then = next_layer(d, il, true);
    const uint32_t S = sh.narrow.capacity;
 @@ -5140,9 +5530,9 @@
- 
+
  /* Evaluates n tokens; the decoder layers run the positions from keep_from
   * on (bounded replay; 0 runs every row), whose windows start there. */
 -int eval_rows(ds41_decoder* d, const int* tokens, uint32_t n,
@@ -478,7 +478,7 @@ diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deeps
 @@ -5447,6 +5838,62 @@
      d->images.assign(images, images + (images ? n_images : 0));
  }
- 
+
 +/* Split-layout wide rows are only valid in eval_rows_split() (group-wide
 + * streams plus narrow close slices). Evaluations it cannot represent (LoRA,
 + * layer callbacks, tracing, spec, exact prefill, or decoder rows wider than

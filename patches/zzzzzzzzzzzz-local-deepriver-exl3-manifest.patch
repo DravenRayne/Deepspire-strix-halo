@@ -15,7 +15,7 @@ diff -ruN a/src/models/deepseek41flash/extension.cmake b/src/models/deepseek41fl
  endif()
 +_deepseek41flash_test(exl3_manifest "cpu;exl3"
 +  LINK_LIBRARIES gufo_deepseek41flash)
- 
+
  # The GPU tests and probes need HIP, and the ones whose fixtures use POSIX file
  # calls need Linux: extension.json declares both, so these calls build nothing
 diff -ruN a/src/models/deepseek41flash/extension.json b/src/models/deepseek41flash/extension.json

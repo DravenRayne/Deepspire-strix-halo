@@ -96,6 +96,16 @@ EXL3_RUNTIME_HEADROOM_GIB = 1.0
 # extra margin before mapping a wide prefill pass (runner.cpp
 # kExl3WidePrefillMarginBytes).
 EXL3_WIDE_PREFILL_MARGIN_GIB = 0.5
+# Runtime-pinned EXL3 sidecar geometry/checkpoint identity (runtime/exl3_manifest.h).
+EXL3_EXPECTED_GEOMETRY = {
+    "layers": N_LAYER,
+    "experts": N_EXPERT,
+    "hidden": N_EMBD,
+    "inter": 2304,
+}
+EXL3_EXPECTED_FINGERPRINT = (
+    "a889b310042153ea540ad4b1a5a6f3376a2f5b33574ee9716aa453b38ad1d368"
+)
 VISION_SCRATCH_GIB = 0.5     # encoder activations up to 1024 image tokens
 DSPARK_EXTRA_GIB = 0.5       # draft head (Q2) + per-batch verification scratch
 LORA_SCRATCH_GIB = 0.008     # 8 MiB margin over 16-byte aligned factors
@@ -174,34 +184,71 @@ def shard_paths(first: str) -> list[str]:
 
 
 
+def _strict_env_uint(env: dict, name: str, default: int,
+                     lo: int, hi: int, clamp: bool) -> int:
+    raw = env.get(name)
+    if raw is None or raw == "":
+        return default
+    if not isinstance(raw, str) or not raw.isascii() or not raw.isdigit():
+        raise ValueError(
+            f"invalid {name} value {raw!r} (expected a decimal integer)")
+    value = int(raw)
+    if value < lo or value > hi:
+        if clamp:
+            return lo if value < lo else hi
+        raise ValueError(f"{name} value {value} is outside {lo}..{hi}")
+    return value
+
+
 def exl3_chunk_rows(env: dict | None = None) -> int:
     env = os.environ if env is None else env
-    raw = env.get("DS41_EXL3_CHUNK_ROWS")
+    return _strict_env_uint(env, "DS41_EXL3_CHUNK_ROWS", EXL3_CHUNK_ROWS,
+                            EXL3_MIN_CHUNK_ROWS, EXL3_CHUNK_ROWS, True)
+
+
+def exl3_tile_height(env: dict | None = None) -> int:
+    env = os.environ if env is None else env
+    raw = env.get("DS41_EXL3_TILE_HEIGHT")
     if raw is None or raw == "":
-        value = EXL3_CHUNK_ROWS
-    else:
-        try:
-            value = int(raw)
-        except ValueError:
-            value = 0
-    return max(EXL3_MIN_CHUNK_ROWS, min(EXL3_CHUNK_ROWS, value))
+        return 0
+    if raw in ("32", "128"):
+        return int(raw)
+    raise ValueError(
+        f"invalid DS41_EXL3_TILE_HEIGHT value {raw!r} (expected 32 or 128)")
 
 
 def exl3_wide_cap_rows(env: dict | None = None) -> int:
     env = os.environ if env is None else env
-    raw = (env.get("DS41_WIDE_PREFILL_ROWS") or "").strip()
-    try:
-        value = int(raw) if raw else WIDE_PREFILL_BATCH
-    except ValueError:
-        value = WIDE_PREFILL_BATCH
+    value = _strict_env_uint(env, "DS41_WIDE_PREFILL_ROWS",
+                             WIDE_PREFILL_BATCH, 2048, WIDE_PREFILL_BATCH,
+                             True)
     return max(2048, min(WIDE_PREFILL_BATCH, value // 16 * 16))
+
+
+def exl3_wide_split_enabled(env: dict | None = None) -> bool:
+    env = os.environ if env is None else env
+    raw = env.get("DS41_WIDE_SPLIT")
+    if raw is None or raw == "" or raw == "0":
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(
+        f"invalid DS41_WIDE_SPLIT value {raw!r} (expected 0 or 1)")
+
+
+def validate_exl3_env(env: dict | None = None) -> None:
+    env = os.environ if env is None else env
+    exl3_chunk_rows(env)
+    exl3_tile_height(env)
+    exl3_wide_cap_rows(env)
+    exl3_wide_split_enabled(env)
 
 
 def exl3_scratch_row_limit(prefill_batch: int, env: dict | None = None) -> int:
     env = os.environ if env is None else env
     pb = prefill_batch or 2048
     wide_rows = (exl3_wide_cap_rows(env)
-                 if env.get("DS41_WIDE_SPLIT", "").strip() == "1" else 0)
+                 if exl3_wide_split_enabled(env) else 0)
     return max(16, min(exl3_chunk_rows(env), max(pb, wide_rows)))
 
 
@@ -218,12 +265,25 @@ def exl3_scratch_bytes(prefill_batch: int, env: dict | None = None) -> int:
             slots * (EXL3_WMMA_BUCKET_BYTES + EXL3_GROUP_ORDER_BYTES))
 
 
-def exl3_sidecar_accounting(path: str) -> dict:
-    """Parse/validate the sidecar and return its active-expert byte count."""
+def exl3_sidecar_accounting(path: str, env: dict | None = None) -> dict:
+    """Parse/validate the pinned Mia sidecar and return active record bytes."""
     from pathlib import Path
     import verify_exl3_sidecar as verifier
 
-    info = verifier.verify_sidecar(Path(path), manifest_only=True, workers=1)
+    env = os.environ if env is None else env
+    sidecar_id = (env.get("DS41_EXL3_SIDECAR_ID") or "").strip() or None
+    if sidecar_id is not None:
+        if len(sidecar_id) != 64 or any(
+                c not in "0123456789abcdef" for c in sidecar_id):
+            raise ValueError("invalid DS41_EXL3_SIDECAR_ID pin")
+    info = verifier.verify_sidecar(
+        Path(path),
+        manifest_only=True,
+        workers=1,
+        expected_sidecar_id=sidecar_id,
+        expected_fingerprint=EXL3_EXPECTED_FINGERPRINT,
+        expected_geometry=dict(EXL3_EXPECTED_GEOMETRY),
+    )
     return {
         "record_bytes": info["record_bytes"],
         "records": info["records"],
@@ -234,7 +294,6 @@ def exl3_sidecar_accounting(path: str) -> dict:
         "fingerprint": info["fingerprint"],
         "bin_bytes": info["bin_bytes"],
     }
-
 
 def model_accounting(model_root: str) -> dict:
     headers = [inspect(p) for p in shard_paths(first_shard(model_root))]
@@ -323,7 +382,7 @@ def main(argv=None):
     ap.add_argument("--mmproj")
     ap.add_argument("--lora", action="append", default=[],
                     help="registered text LoRA GGUF adapter; repeatable")
-    ap.add_argument("--exl3-expert-sidecar", default="",
+    ap.add_argument("--exl3-expert-sidecar", default=None,
                     help="EXL3 routed-expert sidecar directory (also read "
                          "from DS41_EXL3_SIDECAR); adds the EXL3 chunk "
                          "scratch to the device budget")
@@ -342,7 +401,19 @@ def main(argv=None):
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
-    exl3_sidecar = args.exl3_expert_sidecar or os.environ.get("DS41_EXL3_SIDECAR", "").strip()
+    try:
+        validate_exl3_env(os.environ)
+    except ValueError as exc:
+        print(f"memory_budget: {exc}", file=sys.stderr)
+        return 1
+    if args.exl3_expert_sidecar is not None:
+        if not args.exl3_expert_sidecar.strip():
+            print("memory_budget: --exl3-expert-sidecar must not be empty",
+                  file=sys.stderr)
+            return 1
+        exl3_sidecar = args.exl3_expert_sidecar
+    else:
+        exl3_sidecar = (os.environ.get("DS41_EXL3_SIDECAR") or "").strip()
     exl3_info = None
     if exl3_sidecar:
         try:
@@ -370,16 +441,10 @@ def main(argv=None):
     pb = args.prefill_batch or 2048
     # Optional wide-prefill capacity cap from the engine (DS41_WIDE_PREFILL_ROWS):
     # maps fewer transient rows and leaves the reclaimed room to the expert cache.
-    wide_cap = WIDE_PREFILL_BATCH
-    raw_cap = os.environ.get("DS41_WIDE_PREFILL_ROWS", "").strip()
-    if raw_cap:
-        try:
-            wide_cap = max(2048, min(WIDE_PREFILL_BATCH, int(raw_cap) // 16 * 16))
-        except ValueError:
-            wide_cap = WIDE_PREFILL_BATCH
+    wide_cap = exl3_wide_cap_rows(os.environ)
     wide_scale = max(0.0, min(1.25, (wide_cap - pb) /
                                (WIDE_PREFILL_BATCH - 2048))) if pb < wide_cap else 0.0
-    split_layout = os.environ.get("DS41_WIDE_SPLIT", "").strip() == "1"
+    split_layout = exl3_wide_split_enabled(os.environ)
     wide_scratch = int(
         (SPLIT_WIDE_PREFILL_SCRATCH_GIB if split_layout
          else WIDE_PREFILL_SCRATCH_GIB) * GIB * wide_scale)

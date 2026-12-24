@@ -18,15 +18,17 @@ fail=0
 # rejects in every other file.
 home_prefix="/$(printf 'home')/"
 users_prefix="/$(printf 'Users')/"
+srv_prefix="/$(printf 'srv')/models"
+mnt_prefix="/$(printf 'mnt')/models"
 note() { printf '  %s\n' "$*"; }
 bad() { printf '  FAIL %s\n' "$*"; fail=1; }
 ok() { printf '  ok   %s\n' "$*"; }
 
-echo "== 1. no personal paths, hostnames or user names in tracked files"
-if git grep -nE "(${home_prefix}[A-Za-z0-9_.-]+|${users_prefix}[A-Za-z0-9_.-]+|[A-Za-z]:\\\\Users\\\\)" -- . >/tmp/dp-paths.txt 2>/dev/null; then
-  bad "absolute user paths found:"; cat /tmp/dp-paths.txt | head -20
+echo "== 1. no personal paths, hostnames, user names or private model paths"
+if git grep -nE "(${home_prefix}[A-Za-z0-9_.-]+|${users_prefix}[A-Za-z0-9_.-]+|[A-Za-z]:\\Users\\|${srv_prefix}|${mnt_prefix})" -- . >/tmp/dp-paths.txt 2>/dev/null; then
+  bad "absolute user/private model paths found:"; cat /tmp/dp-paths.txt | head -20
 else
-  ok "no absolute user paths"
+  ok "no absolute user or private model paths"
 fi
 
 echo "== 2. no credentials or private keys in tracked files"
@@ -70,15 +72,37 @@ else
   ok "all patches applied with no rejects"
 fi
 if [[ -f patches/patched-tree.sha256 ]]; then
-  if (cd "$work" && sha256sum -c --quiet "$PROJECT_DIR/patches/patched-tree.sha256"); then
-    ok "patched tree matches patches/patched-tree.sha256"
+  mapfile -t manifest_files < <(awk '{ $1=""; sub(/^[ \t]+/, ""); print }' patches/patched-tree.sha256 | sort)
+  mapfile -t actual_files < <(cd "$work" && find . -type f -print | sort)
+  if [[ "${manifest_files[*]}" != "${actual_files[*]}" ]]; then
+    bad "patched-tree.sha256 does not list exactly the patched files:"
+    diff <(printf '%s\n' "${manifest_files[@]}") <(printf '%s\n' "${actual_files[@]}") | head -20 || true
+  elif (cd "$work" && sha256sum -c --quiet "$PROJECT_DIR/patches/patched-tree.sha256"); then
+    ok "patched tree matches patches/patched-tree.sha256 (complete file set)"
   else
     bad "patched tree does not match patches/patched-tree.sha256"
   fi
 fi
+if [[ -f patches/patched-tree.symlinks ]]; then
+  mapfile -t manifest_links < <(sort patches/patched-tree.symlinks)
+  mapfile -t actual_links < <(cd "$work" && find . -type l -printf '%p -> %l\n' | sort)
+  if [[ "${manifest_links[*]}" != "${actual_links[*]}" ]]; then
+    bad "patched-tree.symlinks does not match the patched symlink set:"
+    diff <(printf '%s\n' "${manifest_links[@]}") <(printf '%s\n' "${actual_links[@]}") | head -20 || true
+  else
+    ok "patched tree symlinks match patches/patched-tree.symlinks"
+  fi
+else
+  bad "missing patches/patched-tree.symlinks"
+fi
 if [[ -f patches/SHA256SUMS ]]; then
-  if (cd patches && sha256sum -c --quiet SHA256SUMS); then
-    ok "patch files match patches/SHA256SUMS"
+  mapfile -t listed_patches < <(awk '{ print $2 }' patches/SHA256SUMS | sed 's/^\*//' | sort)
+  mapfile -t actual_patches < <(cd patches && printf '%s\n' *.patch | sort)
+  if [[ "${listed_patches[*]}" != "${actual_patches[*]}" ]]; then
+    bad "patches/SHA256SUMS does not list exactly patches/*.patch:"
+    diff <(printf '%s\n' "${listed_patches[@]}") <(printf '%s\n' "${actual_patches[@]}") | head -20 || true
+  elif (cd patches && sha256sum -c --quiet SHA256SUMS); then
+    ok "patch files match patches/SHA256SUMS (complete patch set)"
   else
     bad "patch files do not match patches/SHA256SUMS"
   fi

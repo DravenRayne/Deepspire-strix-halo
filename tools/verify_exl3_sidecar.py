@@ -63,7 +63,16 @@ COLUMNS = (
 )
 
 
+GENERATION_FORMAT = builder.GENERATION_FORMAT
+GENERATIONS_DIR = builder.GENERATIONS_DIR
+CURRENT_FILE = builder.CURRENT_FILE
+
+
 class VerifyError(RuntimeError):
+    pass
+
+
+class VerifyRetry(VerifyError):
     pass
 
 
@@ -105,6 +114,91 @@ def read_regular_nofollow(path: Path, label: str, max_bytes: int | None = None) 
         raise VerifyError(f"cannot read {label} {path}: {exc}") from exc
     finally:
         os.close(fd)
+
+
+def parse_generation_pointer(data: bytes) -> dict:
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise VerifyError(f"CURRENT is not UTF-8: {exc}") from exc
+    values: dict[str, str] = {}
+    for line_no, line in enumerate(text.splitlines(), 1):
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        if not sep or not key:
+            raise VerifyError(f"CURRENT:{line_no}: malformed line")
+        if key in values:
+            raise VerifyError(f"CURRENT:{line_no}: duplicate {key}")
+        values[key] = value
+    required = {"format", "generation", "sidecar_id", "bin_sha256", "bin_bytes"}
+    if set(values) != required:
+        raise VerifyError("CURRENT: unexpected or missing fields")
+    if values["format"] != GENERATION_FORMAT:
+        raise VerifyError(f"CURRENT: format={values['format']!r}")
+    if not builder.is_generation_name(values["generation"]):
+        raise VerifyError("CURRENT: invalid generation name")
+    for key in ("sidecar_id", "bin_sha256"):
+        if not HEX64.match(values[key]):
+            raise VerifyError(f"CURRENT: invalid {key}")
+    if not UINT_RE.match(values["bin_bytes"]):
+        raise VerifyError("CURRENT: invalid bin_bytes")
+    return {
+        "format": values["format"],
+        "generation": values["generation"],
+        "sidecar_id": values["sidecar_id"],
+        "bin_sha256": values["bin_sha256"],
+        "bin_bytes": int(values["bin_bytes"]),
+    }
+
+
+def resolve_sidecar(sidecar: Path) -> dict:
+    base = sidecar.resolve()
+    current_path = base / CURRENT_FILE
+    try:
+        st = os.lstat(current_path)
+    except FileNotFoundError:
+        return {"base": base, "dir": base, "current": None,
+                "current_bytes": None}
+    if not stat.S_ISREG(st.st_mode):
+        raise VerifyError(f"{CURRENT_FILE} is not a regular file: {current_path}")
+    current_bytes = read_regular_nofollow(current_path, CURRENT_FILE,
+                                          max_bytes=4096)
+    pointer = parse_generation_pointer(current_bytes)
+    gen_dir = base / GENERATIONS_DIR / pointer["generation"]
+    for path, label in ((base / GENERATIONS_DIR, GENERATIONS_DIR),
+                        (gen_dir, pointer["generation"])):
+        try:
+            gst = os.lstat(path)
+        except FileNotFoundError as exc:
+            raise VerifyRetry(f"sidecar generation disappeared: {label}") from exc
+        if not stat.S_ISDIR(gst.st_mode):
+            raise VerifyError(f"{label} is not a directory: {path}")
+    return {"base": base, "dir": gen_dir, "current": pointer,
+            "current_bytes": current_bytes}
+
+
+def require_sidecar_file(path: Path, label: str, retryable: bool) -> None:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError as exc:
+        if retryable:
+            raise VerifyRetry(f"sidecar generation file disappeared: {label}") from exc
+        raise VerifyError(f"cannot open {label} {path}: No such file") from exc
+    if not stat.S_ISREG(st.st_mode):
+        raise VerifyError(f"{label} is not a regular file: {path}")
+
+
+def hash_whole_file(fd: int, size: int) -> str:
+    h = hashlib.sha256()
+    pos = 0
+    while pos < size:
+        chunk = os.pread(fd, min(4 << 20, size - pos), pos)
+        if not chunk:
+            raise VerifyError("short read while hashing experts.bin")
+        h.update(chunk)
+        pos += len(chunk)
+    return h.hexdigest()
 
 
 def parse_uint(text: str, what: str) -> int:
@@ -546,25 +640,40 @@ def hash_records(fd: int, records: dict, workers: int) -> None:
                         pass
 
 
-def verify_sidecar(
-    sidecar: Path,
-    root: Path | None = None,
-    manifest_only: bool = False,
-    workers: int = 4,
-    expected_sidecar_id: str | None = None,
-    expected_fingerprint: str | None = None,
+def _verify_sidecar_resolved(
+    resolved: dict,
+    root: Path | None,
+    manifest_only: bool,
+    workers: int,
+    expected_sidecar_id: str | None,
+    expected_fingerprint: str | None,
+    expected_geometry: dict | None,
 ) -> dict:
-    sidecar = sidecar.resolve()
-    manifest_path = sidecar / "manifest.tsv"
-    json_path = sidecar / "manifest.json"
-    bin_path = sidecar / "experts.bin"
-    manifest_bytes = read_regular_nofollow(manifest_path, "manifest.tsv",
-                                            max_bytes=64 << 20)
+    sidecar = resolved["base"]
+    side_dir = resolved["dir"]
+    pointer = resolved["current"]
+    retryable = pointer is not None
+    manifest_path = side_dir / "manifest.tsv"
+    json_path = side_dir / "manifest.json"
+    bin_path = side_dir / "experts.bin"
+    if retryable:
+        require_sidecar_file(manifest_path, "manifest.tsv", True)
+        require_sidecar_file(json_path, "manifest.json", True)
+        require_sidecar_file(bin_path, "experts.bin", True)
+    try:
+        manifest_bytes = read_regular_nofollow(manifest_path, "manifest.tsv",
+                                                max_bytes=64 << 20)
+    except VerifyError as exc:
+        if retryable and "No such file" in str(exc):
+            raise VerifyRetry(str(exc)) from exc
+        raise
     expected = {}
     if expected_sidecar_id:
         expected["sidecar_id"] = expected_sidecar_id
     if expected_fingerprint:
         expected["checkpoint_fingerprint"] = expected_fingerprint
+    if expected_geometry:
+        expected.update(expected_geometry)
     meta, records = parse_manifest_tsv(manifest_bytes, expected)
     computed_sidecar_id = hashlib.sha256(manifest_bytes).hexdigest()
     if expected_sidecar_id and computed_sidecar_id != expected_sidecar_id:
@@ -572,13 +681,28 @@ def verify_sidecar(
             f"manifest.tsv sidecar_id {computed_sidecar_id} != pinned "
             f"{expected_sidecar_id}"
         )
-    bin_fd, bin_size = open_regular_nofollow(bin_path, "experts.bin")
     try:
-        computed = check_manifest_json(json_path, manifest_bytes, meta, records,
-                                       bin_size)
+        bin_fd, bin_size = open_regular_nofollow(bin_path, "experts.bin")
+    except VerifyError as exc:
+        if retryable and "No such file" in str(exc):
+            raise VerifyRetry(str(exc)) from exc
+        raise
+    try:
+        initial_stat = os.fstat(bin_fd)
+        try:
+            computed = check_manifest_json(json_path, manifest_bytes, meta,
+                                           records, bin_size)
+        except VerifyError as exc:
+            if retryable and "No such file" in str(exc):
+                raise VerifyRetry(str(exc)) from exc
+            raise
         if computed != computed_sidecar_id:
             raise VerifyError("manifest.tsv SHA-256 mismatch")
+        if pointer is not None and bin_size != pointer["bin_bytes"]:
+            raise VerifyRetry("CURRENT bin_bytes does not match experts.bin")
         validate_record_spans(records, bin_size)
+        if pointer is not None and computed_sidecar_id != pointer["sidecar_id"]:
+            raise VerifyRetry("CURRENT sidecar_id does not match its manifest.tsv")
         if root is not None:
             root = root.resolve()
             try:
@@ -597,15 +721,43 @@ def verify_sidecar(
                 builder.reject_expert_bias(index["weight_map"].keys())
             except Exception as exc:  # noqa: BLE001
                 raise VerifyError(f"source bias scan failed: {exc}") from exc
+        full_bin_sha = None
         if not manifest_only:
             t0 = time.time()
             hash_records(bin_fd, records, workers)
+            if pointer is not None:
+                full_bin_sha = hash_whole_file(bin_fd, bin_size)
+                if full_bin_sha != pointer["bin_sha256"]:
+                    raise VerifyError(
+                        "experts.bin digest does not match CURRENT bin_sha256"
+                    )
             dt = time.time() - t0
             print(
                 f"verified {len(records)} records, {bin_size} bytes in {dt:.1f}s "
                 f"({bin_size / 2**30 / max(dt, 1e-9):.2f} GiB/s)",
                 file=sys.stderr,
             )
+        final_stat = os.fstat(bin_fd)
+        identity_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+        if any(getattr(initial_stat, k) != getattr(final_stat, k)
+               for k in identity_keys):
+            raise VerifyError("experts.bin changed during verification")
+        # Recheck the path still names the inode we verified (no rename swap).
+        try:
+            path_stat = os.lstat(bin_path)
+        except FileNotFoundError as exc:
+            if retryable:
+                raise VerifyRetry("experts.bin disappeared during verification") from exc
+            raise VerifyError("experts.bin disappeared during verification") from exc
+        if (path_stat.st_dev != final_stat.st_dev
+                or path_stat.st_ino != final_stat.st_ino
+                or path_stat.st_size != final_stat.st_size):
+            raise VerifyError("experts.bin path changed during verification")
+        if resolved["current_bytes"] is not None:
+            current_bytes = read_regular_nofollow(
+                sidecar / CURRENT_FILE, CURRENT_FILE, max_bytes=4096)
+            if current_bytes != resolved["current_bytes"]:
+                raise VerifyRetry("sidecar generation changed during verification")
     finally:
         os.close(bin_fd)
     sizes = sorted({r["length"] for r in records.values()})
@@ -621,6 +773,8 @@ def verify_sidecar(
         "size_classes": len(sizes),
         "min_record_bytes": sizes[0],
         "max_record_bytes": sizes[-1],
+        "generation": pointer["generation"] if pointer is not None else None,
+        "bin_sha256": pointer["bin_sha256"] if pointer is not None else None,
         "records_by_k": {
             p: {
                 str(k): sum(
@@ -632,6 +786,29 @@ def verify_sidecar(
         },
     }
 
+
+def verify_sidecar(
+    sidecar: Path,
+    root: Path | None = None,
+    manifest_only: bool = False,
+    workers: int = 4,
+    expected_sidecar_id: str | None = None,
+    expected_fingerprint: str | None = None,
+    expected_geometry: dict | None = None,
+) -> dict:
+    last_error: VerifyRetry | None = None
+    for attempt in range(5):
+        try:
+            resolved = resolve_sidecar(sidecar)
+            return _verify_sidecar_resolved(
+                resolved, root, manifest_only, workers, expected_sidecar_id,
+                expected_fingerprint, expected_geometry)
+        except VerifyRetry as exc:
+            last_error = exc
+            if attempt < 4:
+                time.sleep(0.01 * (attempt + 1))
+    assert last_error is not None
+    raise VerifyError(str(last_error))
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)

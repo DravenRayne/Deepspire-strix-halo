@@ -118,7 +118,7 @@ index 91657b2..6e8d250 100644
 +  return row * kPitch + (((col >> 3) ^ (row & 7)) << 3);
 +}
  constexpr uint32_t kHalfMagic = 0x64646464u;
- 
+
  /* The bytes of one Q5_K block a half-wave decodes: the header (d, dmin and
 @@ -562,8 +568,8 @@ __global__ __launch_bounds__(kThreads) void dense_f16_kernel(
    const X* xs = kFull || t0 + st < n
@@ -164,7 +164,7 @@ index 5d4ceb1..31277ef 100644
  #include <cstdint>
  #include <cstdio>
 +#include <mutex>
- 
+
  #include "ds41_gemv_tasks.hpp"
  #include "ds41_v41.h"
 @@ -321,12 +322,12 @@ struct Format<8> {  // Q8_0, eight 34-byte blocks per 256 values
@@ -222,7 +222,7 @@ index 5d4ceb1..31277ef 100644
 @@ -527,6 +533,83 @@ __global__ void __launch_bounds__(kWave* kWaves)
    }
  }
- 
+
 +template<int kType, int S, bool kSwiGLU, int kCols>
 +__global__ void __launch_bounds__(kWave* kWaves)
 +    gemv_kernel(const uint8_t* __restrict__ w, const uint8_t* __restrict__ w_up,
@@ -306,7 +306,7 @@ index 5d4ceb1..31277ef 100644
 @@ -902,6 +985,83 @@ extern "C" int ds41_v41_gemv(int type, const void* w, const float* x, float* y,
                       Tokens{n, x_stride, y_stride});
  }
- 
+
 +namespace {
 +
 +/* The two alternating states of the chain launches, zeroed; null when the
@@ -392,7 +392,7 @@ index 4bfff04..d61cbb1 100644
 --- c/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
 +++ i/src/models/deepseek41flash/kernels/rocm/ds41_routed_f16.hip.cpp
 @@ -37,7 +37,24 @@ typedef float float8 __attribute__((ext_vector_type(8)));
- 
+
  constexpr int kStageK = 64;             // activation values per LDS stage
  constexpr int kStages = 256 / kStageK;  // stages per weight block
 -constexpr int kActPitch = kStageK + 8;  // halves; rows land on distinct banks
@@ -414,7 +414,7 @@ index 4bfff04..d61cbb1 100644
 +  else
 +    return row * kActPitch<kSwizzle> + col;
 +}
- 
+
  typedef _Float16 half2_t __attribute__((ext_vector_type(2)));
  typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
 @@ -738,7 +755,9 @@ __global__ __launch_bounds__(256) void routed_f16_kernel(
@@ -498,7 +498,7 @@ index 9d09092..bfc7a61 100644
   * rows m1, m2 floats). */
 @@ -486,17 +498,22 @@ int ds41_v41_attention_qrope(
      const float* inv_freq, uint32_t rope_dim, float* rope_scratch);
- 
+
  /* Routing per token: scores = sqrt(softplus(logits)); top-k of scores + bias;
 - * weights normalized and multiplied by route_scale. ids/weights are [n, k]. */
 + * weights normalized and multiplied by route_scale. ids/weights are [n, k].
@@ -536,7 +536,7 @@ index 9d09092..bfc7a61 100644
      float route_scale, uint32_t n, hipStream_t stream, float topp,
 -    uint32_t min_k);
 +    uint32_t min_k, int32_t* ranked, uint32_t ranks);
- 
+
  /* out[s, i] = weight[s] * silu(min(gate, limit)) * clamp(up, -limit, limit);
   * weight may be NULL. */
 diff --git c/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp i/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
@@ -631,7 +631,7 @@ index 62b720a..2e1f76a 100644
 +      ranked, ranks);
    return launch_ok("route");
  }
- 
+
  extern "C" int ds41_v41_route(const float* logits, const float* bias,
                                int32_t* ids, float* weights, uint32_t n_experts,
 -                              uint32_t k, float route_scale, uint32_t n) {
@@ -641,7 +641,7 @@ index 62b720a..2e1f76a 100644
 -                           route_scale, n, 0.0f, 0u);
 +                           route_scale, n, 0.0f, 0u, ranked, ranks);
  }
- 
+
  extern "C" int ds41_v41_swiglu(const float* gate, const float* up,
 @@ -5180,7 +5192,8 @@ __global__ void __launch_bounds__(128)
                                      int32_t* ids, float* weights,
@@ -735,7 +735,7 @@ index 62b720a..2e1f76a 100644
 +                                          ranks);
    return launch_ok("router bf16 route");
  }
- 
+
 @@ -5475,8 +5496,9 @@ extern "C" int ds41_v41_router_bf16_route(const uint16_t* w, const float* x,
                                            int32_t* ids, float* weights,
                                            uint32_t n_experts, uint32_t dim,
@@ -775,7 +775,7 @@ index 9f11969..a78a96c 100644
 @@ -51,17 +51,21 @@ gufo::expert_stream::Store* ds41_expert_store_handle(ds41_expert_store* store);
   * (gufo prompt, gufo bench, probes), right after load. */
  bool ds41_expert_store_fit_available(ds41_expert_store* store);
- 
+
 -/* Routes are device [n_tokens][6]. The returned gate, up and down tables map
 - * each expert index to its device weights and stay valid until the next call.
 - * Engine evaluations are serialized, including joint verification. With
@@ -798,7 +798,7 @@ index 9f11969..a78a96c 100644
 -    void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr);
 +    void* overlap_context = nullptr, hipEvent_t routes_ready = nullptr,
 +    uint32_t route_width = 0);
- 
+
  /* Sub-expert streaming, valid inside a prepare overlap callback: true when
   * the active demand phase has completed the pieces in `mask` (bit p = layout
 diff --git c/src/models/deepseek41flash/runtime/tokenizer.cpp i/src/models/deepseek41flash/runtime/tokenizer.cpp
@@ -808,16 +808,16 @@ index fa3cfa6..2b9d0b9 100644
 @@ -10,6 +10,8 @@
  #include <unordered_map>
  #include <vector>
- 
+
 +#include <unicode/uchar.h>
 +
  #include "native_internal.h"
- 
+
  using token_vec = ds41_tokens;
 @@ -347,206 +349,206 @@ static void bpe_emit_piece(const ds41_vocab *vocab,
      free(encoded);
  }
- 
+
 -static uint64_t next_utf8_char(const char *s, uint64_t len, uint64_t pos) {
 -    int n = utf8_len_from_first_byte((uint8_t)s[pos]);
 -    if (pos + (uint64_t)n > len) n = 1;
@@ -957,7 +957,7 @@ index fa3cfa6..2b9d0b9 100644
 +    kCharCjk = 1 << 6,     /* the second split's ranges */
 +    kCharAsciiPunct = 1 << 7,
 +};
- 
+
 -    if (ascii_digit(c)) {
 -        int ndigits = 0;
 -        while (pos < len && ascii_digit((uint8_t)text[pos]) && ndigits < 3) {
@@ -1158,7 +1158,7 @@ index fa3cfa6..2b9d0b9 100644
 +    const std::vector<text_char> chars = decode_text(text, len);
 +    split_pieces(chars, 0, chars.size() - 1, 0, emit);
  }
- 
+
  /* `text` is `len` bytes, NUL included: request text may carry U+0000. */
  static void bpe_tokenize_text(const ds41_vocab *vocab, const char *text,
                                uint64_t len, token_vec *out) {
@@ -1168,7 +1168,7 @@ index fa3cfa6..2b9d0b9 100644
      std::unordered_map<std::string_view, std::vector<int>> pieces;
      constexpr size_t kMemoPieces = 512;
      if (len >= 1024) pieces.reserve(kMemoPieces);
- 
+
 -    while (pos < len) {
 -        const uint64_t start = pos;
 -        pos = piece_end(text, len, pos);
@@ -1191,11 +1191,11 @@ index fa3cfa6..2b9d0b9 100644
 -    }
 +    });
  }
- 
+
  static int vocab_lookup(const ds41_vocab *vocab, const char *text) {
 @@ -635,11 +637,8 @@ void ds41_vocab_tokenize(const ds41_vocab *vocab,
  }
- 
+
  size_t ds41_last_piece_start(const char *text, size_t len) {
 -    uint64_t pos = 0, start = 0;
 -    while (pos < len) {
@@ -1206,7 +1206,7 @@ index fa3cfa6..2b9d0b9 100644
 +    pre_tokenize(text, len, [&](uint64_t begin, uint64_t) { start = begin; });
      return (size_t)start;
  }
- 
+
 diff --git c/src/models/deepseek41flash/runtime/v41_decode.cpp i/src/models/deepseek41flash/runtime/v41_decode.cpp
 index 7994ceb..45abd0d 100644
 --- c/src/models/deepseek41flash/runtime/v41_decode.cpp
@@ -1250,7 +1250,7 @@ index 7994ceb..45abd0d 100644
 @@ -554,9 +562,17 @@ private:
        workers_.emplace_back([this] { WorkerLoop(); });
    }
- 
+
 +  /* Rows a worker claims at a time. A decode step's 24 rows each take their
 +   * own worker: a row the page cache lacks is one drive read, and four of
 +   * them in a row on one worker outlasted the layer they hide behind. */
@@ -1273,7 +1273,7 @@ index 7994ceb..45abd0d 100644
        const uint64_t count = job->count;
 +      const uint64_t chunk = job->chunk;
        lock.unlock();
- 
+
        if (raw.size() < row_bytes)
          raw.resize(row_bytes);
        for (;;) {
@@ -1303,7 +1303,7 @@ index 7994ceb..45abd0d 100644
 @@ -1112,6 +1130,28 @@ const uint8_t* host(const ds41_decoder* d, const ds41_tensor* t) {
    return ds41_model_bytes(model(d), t->abs_offset);
  }
- 
+
 +/* Asks the OS for the embedding rows of `tokens` that left the page cache
 + * (the table stays in the mapped file): each row then arrives as one read,
 + * all of them in flight together, where faulting the rows in costs a read
@@ -1590,7 +1590,7 @@ index 7a6658a..57a83cf 100644
 --- c/src/models/deepseek41flash/tests/mmq_typed_test.cpp
 +++ i/src/models/deepseek41flash/tests/mmq_typed_test.cpp
 @@ -918,6 +918,64 @@ bool SwigluCase(const TypeCase& t, int M, int K, std::mt19937& rng) {
- 
+
  /* The FP16 matrix-core dense kernel against the FP32-activation GEMV per
   * token, over `groups` matrices with their own input columns. */
 +// A chained launch against the two launches it replaces: o_a into o_b
@@ -1678,12 +1678,12 @@ index 53f05b5..e401ad1 100644
  #include <string_view>
 +#include <utility>
  #include <vector>
- 
+
  #include "runtime/native_internal.h"
 @@ -221,6 +222,30 @@ int main() {
    const std::string_view text = "A\0B\0\0C"sv;
    Expect(plain(text) == Bytes(text), "plain text tokenizes past a NUL");
- 
+
 +  // Pieces follow the official pre-tokenizer (tokenizer.json, checked with
 +  // its pre_tokenize_str): a symbol or punctuation run keeps its newlines,
 +  // numbers split by three, and the classes are Unicode's. Each case is the
@@ -1729,7 +1729,7 @@ index 017f8b9..25924f0 100644
 +  }
    return 0;
  }
- 
+
 @@ -367,6 +375,20 @@ int main(int argc, char** argv) {
        "down %.2f ms (%.1f TOPS)\n",
        type, down_type, tokens, rows, most, gu, 2 * flops / gu / 1e9, dn,
@@ -1966,7 +1966,7 @@ index 8b4ab3c..fbd3b14 100644
 -                 overlap_context, routes_ready, stream);
 +                 overlap_context, routes_ready, stream, route_width);
  }
- 
+
  bool Store::PartsReady(uint32_t layer, uint32_t expert, uint32_t mask) const {
 diff --git c/src/runtime/hip/expert_stream/store.hpp i/src/runtime/hip/expert_stream/store.hpp
 index 3e30fa2..ec3e442 100644
@@ -1986,7 +1986,7 @@ index 3e30fa2..ec3e442 100644
 @@ -211,7 +213,12 @@ public:
     * (Policy::live_floor_bytes). */
    uint64_t FloorBytes() const;
- 
+
 -  /* Routes are device [n_tokens][top_k]; -1 marks a dropped row. On success
 +  /* Routes are device [n_tokens][route_width] (0 means top_k): the first
 +   * top_k of each row are its experts, -1 marking a dropped slot; any more
@@ -2004,7 +2004,7 @@ index 3e30fa2..ec3e442 100644
 -               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr);
 +               hipEvent_t routes_ready = nullptr, hipStream_t stream = nullptr,
 +               uint32_t route_width = 0);
- 
+
    /* Sub-expert streaming: true when the current demand phase has completed
     * the pieces in `mask` (bit p = piece p) for `expert` of `layer`. Only
 diff --git c/src/runtime/mem/ledger.cpp i/src/runtime/mem/ledger.cpp
@@ -2014,7 +2014,7 @@ index 7ac0938..c14daa6 100644
 @@ -149,21 +149,9 @@ std::uint64_t HostAvailableBytes() {
    return platform::AvailableMemoryBytes();
  }
- 
+
 -std::uint64_t BackgroundFloorBytes(std::uint64_t total_bytes) noexcept {
 -  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
 -  return std::clamp<std::uint64_t>(total_bytes / 16, 4 * kGiB, 8 * kGiB);
@@ -2024,7 +2024,7 @@ index 7ac0938..c14daa6 100644
    const auto memory = platform::QueryHostMemory();
    return BackgroundFloorBytes(memory ? memory->total_bytes : 0);
  }
- 
+
 -bool HeapCoversHost(std::uint64_t heap_total_bytes,
 -                    std::uint64_t host_total_bytes) noexcept {
 -  return host_total_bytes != 0 &&
@@ -2048,7 +2048,7 @@ index f85b6ca..138b55d 100644
 +  constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
 +  return std::clamp<std::uint64_t>(total_bytes / 16, 4 * kGiB, 8 * kGiB);
 +}
- 
+
  /// BackgroundFloorBytes() of this host's physical memory.
  [[nodiscard]] std::uint64_t HostFloorBytes();
 @@ -288,8 +291,12 @@ inline void SetHostReserveBytes(std::optional<std::uint64_t> bytes) noexcept {
@@ -2063,9 +2063,9 @@ index f85b6ca..138b55d 100644
 +         heap_total_bytes + BackgroundFloorBytes(host_total_bytes) >=
 +             host_total_bytes;
 +}
- 
+
  }  // namespace gufo::mem
- 
+
 diff --git c/tests/functional/devlab.json i/tests/functional/devlab.json
 index a32bf0d..3a96d75 100644
 --- c/tests/functional/devlab.json
@@ -2131,8 +2131,8 @@ index a62280f..7e50b9f 100644
 --- c/tests/functional/messages_count_tokens.py
 +++ i/tests/functional/messages_count_tokens.py
 @@ -138,7 +138,7 @@ def check_messages_count_tokens(client, model, checks, context):
- 
- 
+
+
  def check_messages_image_counts(client, model, checks, context, image_content,
 -                                input_modalities):
 +                                input_modalities, sampling_preset=None):
@@ -2142,7 +2142,7 @@ index a62280f..7e50b9f 100644
 @@ -232,12 +232,18 @@ def check_messages_image_counts(client, model, checks, context, image_content,
                  "type": "base64", "media_type": media, "data": payload}
              generate(name + "_generated", body, count(name, body), "red")
- 
+
 -        body = {"model": model, **deepcopy(red[0][1])}
 +        # The answer must come from the second image. DeepSeek V4.1 1214 names
 +        # blue for the last of blue, red (the official forward over the same
@@ -2159,7 +2159,7 @@ index a62280f..7e50b9f 100644
          parts[-1]["text"] = "Name the color of the LAST image. Reply with one lowercase English color name only."
 -        generate("multi_image_generated", body, count("multi_image", body), "red")
 +        generate("multi_image_generated", body, count("multi_image", body), last)
- 
+
          oversized = {"model": model, **deepcopy(red[0][1])}
          oversized["messages"][0]["content"].append({
 diff --git c/tests/functional/openai_sdk.py i/tests/functional/openai_sdk.py
@@ -2188,8 +2188,8 @@ index e075b23..0f7a5b2 100644
 +# DeepSeek V4.1 1214 reasons only 32 (Linux) to 48 (Windows) tokens here, so a
 +# 32-token cap may never bind (#2064).
 +PRESET_BUDGETS = {"deepseek41": (0, 1, 4, 16)}
- 
- 
+
+
  def same(result, expected):
 diff --git c/tests/runtime/hip/expert_stream_test.cpp i/tests/runtime/hip/expert_stream_test.cpp
 index 07456e5..f896035 100644
@@ -2208,7 +2208,7 @@ index 07456e5..f896035 100644
    const void* tables[gufo::expert_stream::kMaxPieces] = {};
    hipStream_t stream = nullptr;
 +  uint32_t width = 0;  // Prepare's route_width; 0 = top_k
- 
+
 -  bool Run(uint32_t layer, const std::vector<int32_t>& ids,
 +  bool Run(uint32_t layer, const std::vector<int32_t>& rows,
             bool (*overlap)(void*, const Overlap*) = nullptr,
@@ -2248,7 +2248,7 @@ index 07456e5..f896035 100644
 @@ -537,6 +549,203 @@ void EvictionWeighsBytes(int32_t* routes) {
          "eviction-bytes decode evicts the class's colder expert");
  }
- 
+
 +void CycleShiftKeepsLaterLayer(int32_t* routes) {
 +  // Two layers in one size class and two slots, each holding one layer's
 +  // expert 0, equally used. Layer 1's expert is one clock step older, so
@@ -2467,7 +2467,7 @@ index 15ac65c..a58bb8b 100644
 @@ -1114,6 +1114,41 @@ void TestSnapshotCeilingBudgetsStateWhereCharged() {
    Expect(SnapshotCeilingBytes(roomy) == 140 * gib - reserve - 6 * gib,
           "without GTT figures the cgroup and host terms decide");
- 
+
 +  // A Kubernetes pod (#2159): memory.max = 93 GiB, /proc/meminfo the host's,
 +  // 20 GiB of GTT with 15.6 GiB used by session state. A heap that small
 +  // leaves the caches in pinned and managed host memory, which the GTT
@@ -2519,21 +2519,21 @@ index 2365d56..f4f8341 100644
 +writes them) and follow ``Transformer.forward``: they overwrite the span's
 +embeddings, route with the gates' image bias and take no part in an Engram
 +n-gram. DSpark and tensor parallelism are out of scope.
- 
+
  Subcommands:
    verify-engram   Rebuild the Engram layout (primes, offsets, multipliers and
 @@ -40,6 +43,7 @@ from gguf_model import Model  # noqa: E402
  from quants import TORCH_DEQUANT  # noqa: E402
- 
+
  DEAD = -1
 +IMAGE_TOKEN = 129264  # official image_token_id: every position of an image span carries it
  GATING_SQRTSOFTPLUS = 4  # llama.cpp expert_gating_func
  ENGRAM_VOCAB = 16_000_000  # official config engram_vocab_size: the bucket primes start above it
- 
+
 @@ -333,10 +337,10 @@ class EngramHash:
          self.pad = int(self.token_map[cfg.engram_pad_id])
          self.history: list[int] = []
- 
+
 -    def __call__(self, tokens: list[int]) -> torch.Tensor:
 -        """Hash ids [s, n_engram_layers, cols] for the new tokens."""
 +    def __call__(self, tokens: list[int], dead: list[bool] | None = None) -> torch.Tensor:
@@ -2547,7 +2547,7 @@ index 2365d56..f4f8341 100644
 @@ -534,10 +538,12 @@ class Layer:
              h = weight * h
          return linear(h, down_w)
- 
+
 -    def moe(self, x: torch.Tensor, routes: list):
 +    def moe(self, x: torch.Tensor, routes: list, image_mask: torch.Tensor | None = None):
          cfg = self.cfg
@@ -2561,7 +2561,7 @@ index 2365d56..f4f8341 100644
 @@ -576,7 +582,7 @@ class Layer:
          return hc_split_sinkhorn(mixes, self.t(f"hc_{kind}_scale"), self.t(f"hc_{kind}_base"), cfg.hc_mult,
                                   cfg.hc_iters, cfg.hc_eps)
- 
+
 -    def forward(self, h, start_pos, pre_mix, shared: Shared, routes: list):
 +    def forward(self, h, start_pos, pre_mix, shared: Shared, routes: list, image_mask=None):
          cfg = self.cfg
@@ -2575,11 +2575,11 @@ index 2365d56..f4f8341 100644
 +        x = self.moe(x, routes, image_mask)
          h = ffn_post.unsqueeze(-1) * x.unsqueeze(-2) + (ffn_comb.unsqueeze(-1) * residual.unsqueeze(-2)).sum(1)
          return h, ffn_pre
- 
+
 @@ -603,22 +609,35 @@ class Transformer:
          self.shared = Shared()
          self.pos = 0
- 
+
 -    def forward(self, tokens: list[int], dump=None, score=False):
 +    def forward(self, tokens: list[int], dump=None, score=False, images=None):
          """Returns last-position logits and per-layer routes; ``dump(layer, h)`` sees each block output.
@@ -2631,7 +2631,7 @@ index 2365d56..f4f8341 100644
      net = Transformer(model, device, getattr(torch, args.weight_dtype), args.threads, max_seq)
      out = Path(args.output)
 @@ -758,7 +783,7 @@ def run(args) -> int:
- 
+
      t0 = time.time()
      if args.score:
 -        logits, routes, (argmax, nll) = net.forward(tokens, dump, score=True)
@@ -2656,4 +2656,4 @@ index 2365d56..f4f8341 100644
 +                   help="an image span at prompt position START (vision_reference.py span.npy); repeatable")
      args = parser.parse_args()
      return verify_engram(args) if args.command == "verify-engram" else run(args)
- 
+

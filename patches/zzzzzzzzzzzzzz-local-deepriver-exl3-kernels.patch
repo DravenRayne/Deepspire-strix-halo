@@ -1398,7 +1398,7 @@ diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h b/src/models/deep
 @@ -165,6 +165,118 @@
      float* y, uint32_t m, uint32_t k, const void* const* w_table = nullptr,
      const void* const* w_up_table = nullptr, int zero_dropped = 1);
- 
+
 +/* EXL3 mul1 routed-expert decode primitives (S4). base_table[e] is the Gufo
 + * expert store's record base pointer for expert e; descs is the layer's
 + * constant ds41_v41_exl3_record_desc[384] table (48-byte records) with

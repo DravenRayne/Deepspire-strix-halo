@@ -132,8 +132,9 @@ The S8-tuned default chunk is 9216 rows: it makes one chunk per 9216-row wide
 pass (measured 4K/16K/32K cold 948/1328/1384 tok/s vs 861/1203/1285 at 2048)
 at a scratch cost of **2.585 GiB** when `DS41_WIDE_SPLIT=1` and the wide cap
 is at least 9216. Without split-wide mode the chunk is bounded by
-`prefill_batch`, so the default 2048-row batch keeps **0.574 GiB**
-(5,058,436 B at 16 rows). The serving headroom
+`prefill_batch`: the default 2048-row batch keeps **0.574 GiB**
+(616,826,884 B), while a 16-row chunk keeps 5,058,436 B (about 4.82 MiB).
+The serving headroom
 (`kExl3ExpertHeadroomBytes`, 1 GiB) is separate from the scratch because
 serving sizes the cache after the sessions allocate it; the 1 GiB covers the
 130 MiB stage-stride delta, record tables and transient slack, and the 512 MiB

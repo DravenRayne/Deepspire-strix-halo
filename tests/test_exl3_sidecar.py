@@ -20,6 +20,7 @@ import struct
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -42,6 +43,10 @@ failures: list[str] = []
 def check(condition: bool, what: str) -> None:
     if not condition:
         failures.append(what)
+
+
+def active_dir(sidecar: Path) -> Path:
+    return Path(verifier.resolve_sidecar(sidecar)["dir"])
 
 
 def check_raises(fn, exc_type, needle: str, what: str) -> None:
@@ -453,9 +458,10 @@ def test_verifier_rejects_manifest_symlinks_and_strict_json():
         _write_ckpt(ckpt)
         _build_small(ckpt, out)
 
+        active = active_dir(out)
         # symlink experts.bin -> must be rejected without following it
         real_bin = tmp_path / "real-experts.bin"
-        out_bin = out / "experts.bin"
+        out_bin = active / "experts.bin"
         out_bin.rename(real_bin)
         out_bin.symlink_to(real_bin)
         check_raises(
@@ -469,7 +475,7 @@ def test_verifier_rejects_manifest_symlinks_and_strict_json():
 
         # symlink manifest.tsv
         real_tsv = tmp_path / "real-manifest.tsv"
-        out_tsv = out / "manifest.tsv"
+        out_tsv = active / "manifest.tsv"
         out_tsv.rename(real_tsv)
         out_tsv.symlink_to(real_tsv)
         check_raises(
@@ -577,9 +583,45 @@ def test_verifier_source_io_errors_fail_closed():
         check_raises(
             lambda: builder.checkpoint_fingerprint(empty),
             ValueError,
-            "no safetensors shards",
+            "no weight_map",
             "fingerprint rejects missing source shards",
         )
+        # Index-listed shard missing from disk must fail closed.
+        missing = tmp_path / "missing-shard"
+        _write_ckpt(missing)
+        idx = json.loads((missing / "model.safetensors.index.json").read_text())
+        idx["weight_map"]["unused.tensor"] = "unused-shard.safetensors"
+        (missing / "model.safetensors.index.json").write_text(json.dumps(idx))
+        check_raises(
+            lambda: builder.checkpoint_fingerprint(missing),
+            ValueError,
+            "missing index-listed shard",
+            "fingerprint requires every index-listed shard",
+        )
+        # Unreadable shard propagates as a failed fingerprint.
+        unreadable = tmp_path / "unreadable"
+        _write_ckpt(unreadable)
+        shard = unreadable / "model.safetensors"
+        shard.chmod(0)
+        try:
+            if os.geteuid() != 0:
+                check_raises(
+                    lambda: builder.checkpoint_fingerprint(unreadable),
+                    ValueError,
+                    "cannot read source shard",
+                    "fingerprint fails on unreadable shard",
+                )
+        finally:
+            shard.chmod(0o644)
+        # Directory listing failure fails closed.
+        with mock.patch.object(Path, "iterdir",
+                               side_effect=OSError("listing denied")):
+            check_raises(
+                lambda: builder.checkpoint_fingerprint(tmp_path / "ckpt"),
+                ValueError,
+                "cannot fingerprint",
+                "fingerprint propagates directory listing failure",
+            )
 
 
 def _write_tiny_gguf(path: Path, routed_dims=(64, 64, 1)):
@@ -628,40 +670,18 @@ def test_memory_budget_uses_sidecar_manifest_and_exl3_scratch():
         _write_ckpt(ckpt, ks=((15, 25, 15),))
         _build_small(ckpt, out)
         info = verifier.verify_sidecar(out, manifest_only=True, workers=1)
-        acct = memory_budget.exl3_sidecar_accounting(str(out))
-        check(acct["record_bytes"] == info["record_bytes"],
-              "sidecar accounting exposes record bytes")
-        root = tmp_path / "model"
-        root.mkdir()
-        _write_tiny_gguf(root / "m-00001-of-00001.gguf")
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            rc = memory_budget.main([
-                "--model-root", str(root),
-                "--exl3-expert-sidecar", str(out),
-                "--context", "1024", "--sessions", "1",
-                "--prefill-batch", "2048", "--cache-ram-bytes", "0",
-                "--available-bytes", str(200 * memory_budget.GIB), "--json"])
-        check(rc in (None, 0), "memory budget accepts valid EXL3 sidecar")
-        doc = json.loads(buf.getvalue())
-        check(doc["model"]["expert_lane"] == "exl3-sidecar",
-              "memory budget reports EXL3 expert lane")
-        check(abs(doc["model"]["routed_experts_gib"]
-                  - info["record_bytes"] / memory_budget.GIB) < 1e-9,
-              "memory budget uses sidecar record bytes for expert share")
-        check(doc["model"]["gguf_routed_experts_gib"]
-              != doc["model"]["routed_experts_gib"],
-              "sidecar and GGUF routed sizes are distinct")
-        check(abs(doc["budget"]["exl3_scratch_gib"]
-                  - memory_budget.exl3_scratch_bytes(2048) / memory_budget.GIB)
-              < 1e-9, "memory budget accounts C++ EXL3 scratch formula")
-        check(abs(doc["budget"]["exl3_headroom_gib"] - 1.0) < 1e-9,
-              "memory budget mirrors EXL3 runtime headroom")
-        check(abs(doc["budget"]["exl3_wide_margin_gib"] - 0.5) < 1e-9,
-              "memory budget mirrors EXL3 wide prefill margin")
-        old_env = os.environ.get("DS41_EXL3_CHUNK_ROWS")
-        os.environ["DS41_EXL3_CHUNK_ROWS"] = "16"
+        old_geo = dict(memory_budget.EXL3_EXPECTED_GEOMETRY)
+        old_fp = memory_budget.EXL3_EXPECTED_FINGERPRINT
+        memory_budget.EXL3_EXPECTED_GEOMETRY = {
+            "layers": 1, "experts": 1, "hidden": HIDDEN, "inter": INTER}
+        memory_budget.EXL3_EXPECTED_FINGERPRINT = info["fingerprint"]
         try:
+            acct = memory_budget.exl3_sidecar_accounting(str(out))
+            check(acct["record_bytes"] == info["record_bytes"],
+                  "sidecar accounting exposes record bytes")
+            root = tmp_path / "model"
+            root.mkdir()
+            _write_tiny_gguf(root / "m-00001-of-00001.gguf")
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 rc = memory_budget.main([
@@ -670,41 +690,177 @@ def test_memory_budget_uses_sidecar_manifest_and_exl3_scratch():
                     "--context", "1024", "--sessions", "1",
                     "--prefill-batch", "2048", "--cache-ram-bytes", "0",
                     "--available-bytes", str(200 * memory_budget.GIB), "--json"])
+            check(rc in (None, 0), "memory budget accepts valid EXL3 sidecar")
             doc = json.loads(buf.getvalue())
+            check(doc["model"]["expert_lane"] == "exl3-sidecar",
+                  "memory budget reports EXL3 expert lane")
+            check(abs(doc["model"]["routed_experts_gib"]
+                      - info["record_bytes"] / memory_budget.GIB) < 1e-9,
+                  "memory budget uses sidecar record bytes for expert share")
+            check(doc["model"]["gguf_routed_experts_gib"]
+                  != doc["model"]["routed_experts_gib"],
+                  "sidecar and GGUF routed sizes are distinct")
             check(abs(doc["budget"]["exl3_scratch_gib"]
-                      - memory_budget.exl3_scratch_bytes(16) / memory_budget.GIB)
-                  < 1e-9,
-                  "CHUNK_ROWS env changes planned EXL3 scratch")
+                      - memory_budget.exl3_scratch_bytes(2048) / memory_budget.GIB)
+                  < 1e-9, "memory budget accounts C++ EXL3 scratch formula")
+            check(abs(doc["budget"]["exl3_headroom_gib"] - 1.0) < 1e-9,
+                  "memory budget mirrors EXL3 runtime headroom")
+            check(abs(doc["budget"]["exl3_wide_margin_gib"] - 0.5) < 1e-9,
+                  "memory budget mirrors EXL3 wide prefill margin")
+            old_env = os.environ.get("DS41_EXL3_CHUNK_ROWS")
+            os.environ["DS41_EXL3_CHUNK_ROWS"] = "16"
+            try:
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    rc = memory_budget.main([
+                        "--model-root", str(root),
+                        "--exl3-expert-sidecar", str(out),
+                        "--context", "1024", "--sessions", "1",
+                        "--prefill-batch", "2048", "--cache-ram-bytes", "0",
+                        "--available-bytes", str(200 * memory_budget.GIB), "--json"])
+                doc = json.loads(buf.getvalue())
+                check(abs(doc["budget"]["exl3_scratch_gib"]
+                          - memory_budget.exl3_scratch_bytes(16) / memory_budget.GIB)
+                      < 1e-9,
+                      "CHUNK_ROWS env changes planned EXL3 scratch")
+            finally:
+                if old_env is None:
+                    os.environ.pop("DS41_EXL3_CHUNK_ROWS", None)
+                else:
+                    os.environ["DS41_EXL3_CHUNK_ROWS"] = old_env
+            # Present-empty explicit option is rejected.
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = memory_budget.main([
+                    "--model-root", str(root), "--exl3-expert-sidecar", "",
+                    "--context", "1024", "--cache-ram-bytes", "0",
+                    "--available-bytes", str(200 * memory_budget.GIB), "--json"])
+            check(rc != 0 and "must not be empty" in err.getvalue(),
+                  "memory budget rejects present-empty sidecar option")
+            # Missing/malformed sidecar fails closed in the planner.
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = memory_budget.main([
+                    "--model-root", str(root), "--exl3-expert-sidecar",
+                    str(tmp_path / "missing"), "--context", "1024",
+                    "--cache-ram-bytes", "0", "--available-bytes",
+                    str(200 * memory_budget.GIB), "--json"])
+            check(rc != 0 and "invalid EXL3 sidecar" in err.getvalue(),
+                  "memory budget fails closed on missing sidecar")
+            # Wrong geometry / unrelated fingerprint are rejected against the
+            # runtime pins.
+            memory_budget.EXL3_EXPECTED_GEOMETRY = old_geo
+            memory_budget.EXL3_EXPECTED_FINGERPRINT = old_fp
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = memory_budget.main([
+                    "--model-root", str(root), "--exl3-expert-sidecar", str(out),
+                    "--context", "1024", "--cache-ram-bytes", "0",
+                    "--available-bytes", str(200 * memory_budget.GIB), "--json"])
+            check(rc != 0 and "invalid EXL3 sidecar" in err.getvalue(),
+                  "memory budget rejects wrong geometry/fingerprint")
+            memory_budget.EXL3_EXPECTED_GEOMETRY = {
+                "layers": 1, "experts": 1, "hidden": HIDDEN, "inter": INTER}
+            memory_budget.EXL3_EXPECTED_FINGERPRINT = info["fingerprint"]
+            active_manifest = active_dir(out) / "manifest.json"
+            active_manifest.unlink()
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = memory_budget.main([
+                    "--model-root", str(root), "--exl3-expert-sidecar", str(out),
+                    "--context", "1024", "--cache-ram-bytes", "0",
+                    "--available-bytes", str(200 * memory_budget.GIB), "--json"])
+            check(rc != 0 and "invalid EXL3 sidecar" in err.getvalue(),
+                  "memory budget fails closed on malformed sidecar")
         finally:
-            if old_env is None:
-                os.environ.pop("DS41_EXL3_CHUNK_ROWS", None)
-            else:
-                os.environ["DS41_EXL3_CHUNK_ROWS"] = old_env
-        # Missing/malformed sidecar fails closed in the planner.
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            rc = memory_budget.main([
-                "--model-root", str(root), "--exl3-expert-sidecar",
-                str(tmp_path / "missing"), "--context", "1024",
-                "--cache-ram-bytes", "0", "--available-bytes",
-                str(200 * memory_budget.GIB), "--json"])
-        check(rc != 0 and "invalid EXL3 sidecar" in err.getvalue(),
-              "memory budget fails closed on missing sidecar")
-        (out / "manifest.json").unlink()
-        err = io.StringIO()
-        with contextlib.redirect_stderr(err):
-            rc = memory_budget.main([
-                "--model-root", str(root), "--exl3-expert-sidecar", str(out),
-                "--context", "1024", "--cache-ram-bytes", "0",
-                "--available-bytes", str(200 * memory_budget.GIB), "--json"])
-        check(rc != 0 and "invalid EXL3 sidecar" in err.getvalue(),
-              "memory budget fails closed on malformed sidecar")
+            memory_budget.EXL3_EXPECTED_GEOMETRY = old_geo
+            memory_budget.EXL3_EXPECTED_FINGERPRINT = old_fp
+
+
+def test_generation_publication_and_mutation_recheck():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ckpt = tmp_path / "ckpt"
+        out = tmp_path / "sidecar"
+        _write_ckpt(ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        _build_small(ckpt, out, experts=2)
+        resolved = verifier.resolve_sidecar(out)
+        check(resolved["current"] is not None, "builder publishes CURRENT")
+        check((out / "CURRENT").is_file(), "CURRENT file exists")
+        check(resolved["dir"].parent.name == "generations",
+              "CURRENT points at immutable generation directory")
+        info = verifier.verify_sidecar(out, workers=1)
+        check(info["generation"] == resolved["current"]["generation"],
+              "verifier reports bound generation")
+        check(info["bin_sha256"] == resolved["current"]["bin_sha256"],
+              "verifier checks CURRENT bin digest")
+        # Appending to experts.bin during verification is caught by the
+        # post-hash identity/size recheck.
+        active_bin = resolved["dir"] / "experts.bin"
+        original_hash_records = verifier.hash_records
+        appended = {"done": False}
+        def mutating_hash(fd, records, workers):
+            original_hash_records(fd, records, workers)
+            if not appended["done"]:
+                with open(active_bin, "ab") as f:
+                    f.write(b"\0" * 4096)
+                appended["done"] = True
+        verifier.hash_records = mutating_hash
+        try:
+            check_raises(
+                lambda: verifier.verify_sidecar(out, workers=1),
+                verifier.VerifyError,
+                "changed during verification",
+                "verifier rechecks bin identity/size after hashing",
+            )
+        finally:
+            verifier.hash_records = original_hash_records
+            # restore the generation file to its validated size
+            with open(active_bin, "r+b") as f:
+                f.truncate(resolved["current"]["bin_bytes"])
 
 MIA_EXPECTED = {
     "w1": (15, 5120, 2304, 0x5EBD53835EF2B67F),
     "w2": (25, 2304, 5120, 0xF9637041398EEB1D),
     "w3": (15, 5120, 2304, 0x13497446F115F0D3),
 }
+
+
+def test_concurrent_reader_during_rebuild():
+    import threading
+    import time
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        old_ckpt = tmp_path / "old"
+        new_ckpt = tmp_path / "new"
+        _write_ckpt(old_ckpt, experts=1, ks=((15, 25, 15),))
+        _write_ckpt(new_ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        out = tmp_path / "sidecar"
+        _build_small(old_ckpt, out)
+        stop = threading.Event()
+        errors: list[str] = []
+        seen = set()
+        def reader():
+            while not stop.is_set():
+                try:
+                    info = verifier.verify_sidecar(out, manifest_only=True,
+                                                    workers=1)
+                    seen.add((info["records"], info["sidecar_id"]))
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{type(exc).__name__}: {exc}")
+                    return
+        thread = threading.Thread(target=reader)
+        thread.start()
+        time.sleep(0.02)
+        _build_small(new_ckpt, out, experts=2)
+        time.sleep(0.02)
+        stop.set()
+        thread.join(timeout=10)
+        check(not errors, f"concurrent reader saw no mixed generation: {errors[:1]}")
+        check(any(records == 2 for records, _ in seen),
+              "concurrent reader observed the new generation")
+        final = verifier.verify_sidecar(out, manifest_only=True, workers=1)
+        check(final["records"] == 2, "concurrent rebuild final sidecar is valid")
 
 
 def test_real_mia_layer0_record_parity():
@@ -807,6 +963,8 @@ def main() -> int:
         test_builder_atomic_publication_fault_injection,
         test_verifier_source_io_errors_fail_closed,
         test_memory_budget_uses_sidecar_manifest_and_exl3_scratch,
+        test_generation_publication_and_mutation_recheck,
+        test_concurrent_reader_during_rebuild,
         test_real_mia_layer0_record_parity,
     ]
     for test in tests:

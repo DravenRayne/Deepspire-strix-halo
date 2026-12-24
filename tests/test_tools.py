@@ -652,8 +652,30 @@ def test_exl3_budget_formula():
           "EXL3 chunk rows lower clamp 16")
     check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "99999"}) == 9216,
           "EXL3 chunk rows upper clamp 9216")
-    check(memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": "bad"}) == 16,
-          "EXL3 invalid env mirrors strtol 0 -> clamp 16")
+    for bad in ("bad", "2048junk", "-1", " 16"):
+        try:
+            memory_budget.exl3_chunk_rows({"DS41_EXL3_CHUNK_ROWS": bad})
+            check(False, f"EXL3 invalid env {bad!r} rejected")
+        except ValueError:
+            pass
+    check(memory_budget.exl3_tile_height({}) == 0, "EXL3 tile height default")
+    check(memory_budget.exl3_tile_height({"DS41_EXL3_TILE_HEIGHT": "32"}) == 32,
+          "EXL3 tile height 32")
+    try:
+        memory_budget.exl3_tile_height({"DS41_EXL3_TILE_HEIGHT": "64"})
+        check(False, "EXL3 tile height invalid rejected")
+    except ValueError:
+        pass
+    try:
+        memory_budget.exl3_wide_cap_rows({"DS41_WIDE_PREFILL_ROWS": "9216junk"})
+        check(False, "EXL3 wide cap trailing junk rejected")
+    except ValueError:
+        pass
+    try:
+        memory_budget.exl3_wide_split_enabled({"DS41_WIDE_SPLIT": "yes"})
+        check(False, "EXL3 wide split invalid rejected")
+    except ValueError:
+        pass
     # At 16 rows: slots=96; xh=1,966,080, part_a=1,966,080,
     # part_b=max(221184,276480)*4=1,105,920, plus 384 bucket records and the
     # unique-count word (18,436), plus S7 task/order arrays (96 * 20 = 1,920)
@@ -695,6 +717,38 @@ def test_exl3_budget_formula():
           "EXL3 9216-row split-wide scratch matches C++ per-slot buffers")
 
 
+def test_exl3_prefill_batch_and_splitwide_scratch():
+    wide_env = {"DS41_WIDE_SPLIT": "1", "DS41_WIDE_PREFILL_ROWS": "9216"}
+    check(memory_budget.exl3_scratch_row_limit(1024, wide_env) == 9216,
+          "split-wide scratch covers the wide cap for a smaller prefill batch")
+    check(memory_budget.exl3_scratch_bytes(1024, wide_env)
+          == memory_budget.exl3_scratch_bytes(2048, wide_env),
+          "split-wide scratch is independent of smaller prefill batch")
+    check(memory_budget.exl3_scratch_row_limit(1024, {}) == 1024,
+          "non-split scratch follows the engine prefill batch")
+    check(memory_budget.exl3_scratch_bytes(1024, {})
+          != memory_budget.exl3_scratch_bytes(2048, {}),
+          "non-split scratch tracks a nondefault prefill batch")
+
+
+def test_campaign_log_metrics_and_sanitize():
+    import campaign
+    with tempfile.NamedTemporaryFile("w", delete=False) as f:
+        f.write("2026-12-23 [ds41] expert cache interval: 99.9% route hits, "
+                "0.23 MiB read/token (0.0% prefetched), 0.64 ms host wait/token\n")
+        name = f.name
+    try:
+        metrics = campaign.log_read_metrics(name, 0)
+    finally:
+        os.unlink(name)
+    check(metrics.get("route_hits_pct") == 99.9,
+          "campaign parses route hit percentage")
+    check(metrics.get("read_mib_per_token") == 0.23,
+          "campaign parses read MiB/token")
+    check(campaign.sanitize("/" + "srv" + "/models/x") == "/opt/models/x",
+          "campaign sanitizes private model paths")
+
+
 def test_preflight_exl3_resolution():
     check(preflight.extra_arg_value(
         '--foo bar --exl3-expert-sidecar "/a b/sidecar"',
@@ -710,6 +764,23 @@ def test_preflight_exl3_resolution():
           "preflight EXTRA_ARGS sidecar beats env/config")
     check(preflight.resolve_exl3_sidecar(None, None, " /env ") == "/env",
           "preflight exported/config sidecar fallback")
+    check(preflight.extra_arg_option(
+        '--exl3-expert-sidecar ""', "--exl3-expert-sidecar")
+        == (True, "", False), "present-empty sidecar option detected")
+    check(preflight.extra_arg_option(
+        '--exl3-expert-sidecar', "--exl3-expert-sidecar")
+        == (True, None, True), "missing sidecar value detected")
+    import shell_args
+    check(shell_args.split_extra_args(
+        '--exl3-expert-sidecar "/a b/sidecar" --other ""')
+        == ["--exl3-expert-sidecar", "/a b/sidecar", "--other", ""],
+        "shell_args matches shlex quoting and empty tokens")
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = preflight.main(["--exl3-expert-sidecar", "", "--json"])
+    check(rc == preflight.EXIT_MODEL and
+          "must not be empty" in buf.getvalue(),
+          "preflight blocks a present-empty sidecar option")
 
 
 def main():
@@ -738,6 +809,8 @@ def main():
         test_model_accounting,
         test_v05_budget_constants,
         test_exl3_budget_formula,
+        test_exl3_prefill_batch_and_splitwide_scratch,
+        test_campaign_log_metrics_and_sanitize,
         test_preflight_exl3_resolution,
     ]
     for test in tests:

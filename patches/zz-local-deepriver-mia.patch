@@ -23,7 +23,7 @@
 +    int32_t* ids, float* weights, uint32_t n_experts, uint32_t dim, uint32_t k,
 +    float route_scale, uint32_t n, hipStream_t stream, float topp,
 +    uint32_t min_k);
- 
+
  /* out[s, i] = weight[s] * silu(min(gate, limit)) * clamp(up, -limit, limit);
   * weight may be NULL. */
 --- a/src/models/deepseek41flash/kernels/rocm/ds41_v41.hip.cpp
@@ -125,12 +125,12 @@
 +    route_finish_lane0(ids, weights, picked_id, picked, k, route_scale, topp,
 +                       min_k);
  }
- 
+
  __global__ void swiglu_kernel(const float* gate, const float* up,
 @@ -4860,17 +4914,27 @@
    return launch_ok("attention qrope");
  }
- 
+
 -extern "C" int ds41_v41_route(const float* logits, const float* bias,
 -                              int32_t* ids, float* weights, uint32_t n_experts,
 -                              uint32_t k, float route_scale, uint32_t n) {
@@ -148,7 +148,7 @@
 +                                                  topp, min_k);
    return launch_ok("route");
  }
- 
+
 +extern "C" int ds41_v41_route(const float* logits, const float* bias,
 +                              int32_t* ids, float* weights, uint32_t n_experts,
 +                              uint32_t k, float route_scale, uint32_t n) {
@@ -196,12 +196,12 @@
 +    route_finish_lane0(ids, weights, picked_id, picked, k, route_scale, topp,
 +                       min_k);
  }
- 
+
  /* The DS41 embedding width, whose router rows the matvec preloads. */
 @@ -5376,12 +5437,11 @@
    return launch_ok("hc expand sum collapse norm");
  }
- 
+
 -extern "C" int ds41_v41_router_bf16_route(const uint16_t* w, const float* x,
 -                                          float* logits, const float* bias,
 -                                          int32_t* ids, float* weights,
@@ -249,7 +249,7 @@
 +++ b/src/models/deepseek41flash/runtime/expert_store.cpp
 @@ -24,6 +24,17 @@
  namespace {
- 
+
  constexpr uint64_t kGiB = 1ull << 30;
 +
 +uint32_t wide_prefill_cap_rows() {
@@ -417,9 +417,9 @@
  #include <gufo/ext/platform/fs.hpp>
  #include <vector>
 @@ -17,6 +18,29 @@
- 
+
  namespace {
- 
+
 +/* Optional proposal-only DSpark MoE top-p pruning: DS41_DS_EXPERT_TOPP in
 + * (0,1), DS41_DS_EXPERT_MIN_K defaults to 2. Output quality is unchanged
 + * because the target verifies every draft; unset leaves routes exact. */

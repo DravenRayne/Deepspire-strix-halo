@@ -31,7 +31,7 @@
      }
 @@ -2059,12 +2059,61 @@
  }
- 
+
  namespace {
 +
 +/* DS41_GEMM_STATS=1 prints, at exit, how the routed-expert GEMM was actually
@@ -119,11 +119,11 @@
 +#include <cstdlib>
  #include <type_traits>
  #include <utility>
- 
+
 @@ -353,6 +354,69 @@
    }
  }
- 
+
 +/* Multi-token BF16 matmul with the activation tile cached once per block in
 + * LDS: the eight weight rows of a block all read the same token tiles, so
 + * staging them removes the repeated L2 traffic of the streaming kernel. The
@@ -192,7 +192,7 @@
   * the full FP32 mantissa), so every product with a BF16 weight is exact. The
 @@ -4020,7 +4084,11 @@
  __global__ void bridge_kernel() {}
- 
+
  extern "C" void ds41_v41_bridge(uint64_t bytes) {
 -  if (bytes < DS41_V41_BRIDGE_BYTES)
 +  static const bool enabled = [] {
@@ -206,7 +206,7 @@
 @@ -4030,6 +4098,46 @@
      (void)hipGetLastError();
  }
- 
+
 +static bool launch_bf16_batch_tile(const uint16_t* w, const float* x,
 +                                   float* out, uint32_t rows, uint32_t k,
 +                                   uint32_t n, uint32_t groups, uint32_t m) {

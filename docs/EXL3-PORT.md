@@ -233,8 +233,9 @@ per-stage once S4/S5 measurements land.
     sidecar>` validates the Mia sidecar, uploads descriptors and seeds the
     cache (4,629 experts / 32.36 GiB read in 12.95 s with the available
     47.3 GiB grant; cache-rate target measured in later sessions);
-  - `--decode` with the sidecar fails closed with the explicit "EXL3
-    routed-expert inference is not wired yet" error.
+  - `--decode` with the sidecar fails closed with an explicit diagnostic
+    while the GGUF prepare path rejects the EXL3 store (S5 and later wire the
+    EXL3 prepare path).
 
 ## 7. EXL3 device helpers and decode kernels (S4 / M2b)
 
@@ -478,16 +479,48 @@ per-stage once S4/S5 measurements land.
 
 ## 11. Post-S5 review fixes
 
-- **Base-checkpoint binding:** the store computes a deterministic content
-  identity over the loaded GGUF shards/tensors and requires it to match the
-  pinned IQ2_XXS base (`0x91066582fadef65e`); another validated same-geometry
-  base must set `DS41_EXL3_GGUF_FINGERPRINT`. The same identity keys persisted
-  routing hotness. `validate_only` performs the full EXL3 option, manifest/bin
-  and base-identity checks before returning.
-- **Validated handle revalidation:** `LoadExl3Manifest` uses Gufo's
-  cross-platform no-follow file APIs, records the validated `experts.bin`
-  identity, and `OpenValidatedExl3Bin()` rechecks device/inode/size/change
-  time on reopen.
+- **Base-checkpoint binding:** the store hashes the full content of every
+  GGUF tensor the hybrid actually uses (dense, shared expert, router, head,
+  token embedding; routed experts are replaced by the sidecar and the Engram
+  table has its own identity) and requires it to match the pinned IQ2_XXS
+  base (`0xb9be1bfb1fc6ae45`, versioned `DS41GV2` digest). Read/span failures
+  fail closed; another validated same-geometry base must set
+  `DS41_EXL3_GGUF_FINGERPRINT`. The same versioned identity keys persisted
+  routing hotness, so stale hotness files are ignored. `validate_only`
+  performs the full EXL3 option, manifest/bin and base-identity checks before
+  returning.
+- **Validated handle revalidation and generations:** the sidecar builder
+  publishes an immutable `generations/<id>/` directory and atomically replaces
+  the `CURRENT` generation pointer (with legacy top-level hardlinks for older
+  readers); `CURRENT` carries the generation, `sidecar_id`, full experts.bin
+  SHA-256 and byte count. `LoadExl3Manifest` resolves and binds that
+  generation, rechecks the bin identity/size/change time after validation and
+  retries if the generation changes concurrently; `OpenValidatedExl3Bin()`
+  rechecks device/inode/size/change time on reopen. The verifier does the
+  same identity/pointer rechecks after hashing and rejects a mutation during
+  verification. The builder fingerprints every shard listed in
+  `model.safetensors.index.json` (missing/unreadable/index-only shards fail
+  closed).
+- **Launcher/engine configuration:** the launcher resolves one effective
+  `PREFILL_BATCH` and exports it as `DS41_PREFILL_BATCH`; `Model::Load`
+  applies the strict override before creating the engine so engine scratch,
+  runner scheduling and preflight agree. Launcher `EXTRA_ARGS` use
+  `shlex.split` in both start.sh and preflight; explicitly empty sidecar
+  options are rejected consistently. `DS41_EXL3_CHUNK_ROWS`,
+  `DS41_EXL3_TILE_HEIGHT`, `DS41_WIDE_PREFILL_ROWS` and `DS41_WIDE_SPLIT` use
+  strict shared parsing (malformed/trailing-junk values fail closed). The
+  planner validates the pinned Mia geometry, checkpoint fingerprint, and
+  optional sidecar ID like the runtime.
+- **Rebatch, BF16 and API hardening:** rebatched wide evaluations invoke the
+  layer callback only for the slice containing the batch's last token and
+  offset multi-row argmax results correctly. All non-grouped EXL3 dispatch
+  paths use the same fused BF16-aware SwiGLU/down-transform kernel, so the
+  BF16 toggle is invariant across row counts. Expert descriptor lookup is
+  bounds-checked (<384 experts), public grouped/kernel APIs validate grid and
+  64-bit byte sizes, and grouped projection instantiates both tile heights so
+  a height mismatch cannot skip 33–128-row buckets. Fixed-mode store
+  tails/handle/state/overflow paths use RAII and checked sizes; the EXL3
+  wrapper destructor is non-throwing.
 - **Split-wide safety:** EXL3 shared-down deferral happens only from the split
   driver; ordinary `block()` runs the complete shared expert. Any split-layout
   batch that `eval_rows_split()` cannot represent (LoRA, layer callbacks,
@@ -602,12 +635,17 @@ per-stage once S4/S5 measurements land.
 
 ## 13. Prefill/streaming tuning and memory budget (S8 / M3b)
 
-### 13.1 Tuning results
+### 13.1 Tuning results (exploratory)
 
 All numbers are fresh-prefill tok/s (`campaign.py --phase prefill`,
 `cache_prompt=false`, unique UUID prompts) on the full Mia sidecar + GGUF
 IQ2_XXS dense base, DSpark/vision enabled, `DS41_WIDE_SPLIT=1`,
 `DS41_WIDE_PREFILL_ROWS=9216`, 1M context, 1 session, `maximum` profile.
+These S7/S8 arms were recorded before frozen provenance (single prefill
+sample per arm, no sidecar ID or `DS41_*` environment in the JSON, and
+dirty/prior-commit builds); treat the table as exploratory tuning evidence
+until S9 reruns the frozen protocol. The 16384-row arm predates the committed
+9216-row clamp and is not reproducible from the committed configuration.
 
 | Config | 4K | 16K | 32K | Expert cache |
 | --- | ---: | ---: | ---: | ---: |
@@ -623,11 +661,12 @@ IQ2_XXS dense base, DSpark/vision enabled, `DS41_WIDE_SPLIT=1`,
   16..9216). In split-wide mode the scratch rows are
   `min(chunk_rows, max(prefill_batch, wide_cap))`; in non-split mode they are
   bounded by `prefill_batch` as before. Matching one chunk to the 9216-row
-  wide pass roughly halves expert weight reads compared with the S7 2048-row
-  default, at a scratch cost of 2.585 GiB instead of 0.574 GiB. The
-  16384/16384 variant gained only ~1% more while losing another ~1.6 GiB of
-  cache; it was rejected. `DS41_EXL3_CHUNK_ROWS` still lowers the chunk size
-  for cache-constrained runs.
+  wide pass cut the logged 16K expert read/token from about 0.34 to 0.23 MiB
+  (about 32% fewer reads) compared with the S7 2048-row default, at a scratch
+  cost of 2.585 GiB instead of 0.574 GiB. The exploratory 16384/16384 variant
+  gained only ~1% more while losing another ~1.6 GiB of cache; it was rejected
+  and is outside the committed clamp. `DS41_EXL3_CHUNK_ROWS` still lowers the
+  chunk size for cache-constrained runs; malformed values are rejected.
 - **Route tile height:** the Crucible 32/128 policy is kept (128 when slots
   >= 32 * experts). Forcing height 32 at 2048 rows cost 7–11% across the
   matrix; `DS41_EXL3_TILE_HEIGHT=32|128` is left as an A/B tuning override.

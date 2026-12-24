@@ -38,6 +38,15 @@ EXPERT_BIAS_RE = re.compile(
     r"^layers\.\d+\.ffn\.experts\.\d+\.w[123]\.bias$"
 )
 SUPPORTED_ROUTED_WIDTHS = (1, 15, 2, 25)
+GENERATION_FORMAT = "deepriver-exl3-generation-v1"
+GENERATIONS_DIR = "generations"
+CURRENT_FILE = "CURRENT"
+
+
+def is_generation_name(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and all(
+        c.isalnum() or c in "._-" for c in name
+    )
 
 
 def reject_expert_bias(names) -> None:
@@ -79,28 +88,50 @@ def checkpoint_fingerprint(root: Path) -> str:
     names = ("config.json", "quantization_config.json", "model.safetensors.index.json")
     try:
         text = "".join(f"{name}:{file_sha256(root / name)}\n" for name in names)
+        index = json.loads((root / "model.safetensors.index.json").read_text())
+        weight_map = index.get("weight_map") if isinstance(index, dict) else None
+        if not isinstance(weight_map, dict):
+            raise ValueError("model.safetensors.index.json has no weight_map")
+        listed = set()
+        for shard in weight_map.values():
+            if not isinstance(shard, str) or not shard:
+                raise ValueError("model.safetensors.index.json has an invalid shard name")
+            if "/" in shard or "\\" in shard or shard in (".", ".."):
+                raise ValueError(f"invalid shard name in index: {shard!r}")
+            listed.add(shard)
         entries = sorted(root.iterdir(), key=lambda p: p.name)
     except OSError as exc:
         raise ValueError(f"cannot fingerprint source checkpoint {root}: {exc}") from exc
-    weights = [
+    except ValueError:
+        raise
+    disk = {
         p.name
         for p in entries
         if not p.name.startswith(".")
         and p.name.endswith(".safetensors")
         and not is_engram_sidecar(p.name)
         and p.is_file()
-    ]
+    }
+    weights = sorted(listed | disk)
     if not weights:
         raise ValueError(f"source checkpoint {root} has no safetensors shards")
+    missing = sorted(listed - disk)
+    if missing:
+        raise ValueError(
+            f"source checkpoint {root} is missing index-listed shard(s): "
+            + ", ".join(missing)
+        )
     for name in weights:
+        shard = root / name
+        if not shard.is_file():
+            raise ValueError(f"missing source shard: {shard}")
         try:
-            text += f"{name}:{file_sha256(root / name)}\n"
+            text += f"{name}:{file_sha256(shard)}\n"
         except OSError as exc:
             raise ValueError(
-                f"cannot read source shard {root / name}: {exc}"
+                f"cannot read source shard {shard}: {exc}"
             ) from exc
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
 
 def width_code(words_u16: int, tensor_name: str = "") -> int:
     if words_u16 == 16:
@@ -252,6 +283,7 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
     bin_fd, bin_tmp_name = tempfile.mkstemp(prefix=f".{bin_path.name}.", suffix=".tmp", dir=out_dir)
     bin_tmp = Path(bin_tmp_name)
     tmp_paths.add(bin_tmp)
+    bin_hasher = hashlib.sha256()
     out = None
     try:
         out = os.fdopen(bin_fd, "wb", buffering=8 * 1024 * 1024)
@@ -278,6 +310,7 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
 
                     def emit(data):
                         hasher.update(data)
+                        bin_hasher.update(data)
                         out.write(data)
 
                     record = {
@@ -451,19 +484,69 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
         "sidecar_id": sidecar_id,
         "records": written,
         "bin_bytes": bin_bytes,
+        "bin_sha256": bin_hasher.hexdigest(),
         "experts": records,
     }
 
+    bin_sha256 = manifest["bin_sha256"]
+    generation_name = f"{sidecar_id[:16]}-{time.time_ns()}"
+    generations_dir = out_dir / GENERATIONS_DIR
+    generations_dir.mkdir(parents=True, exist_ok=True)
+    gen_tmp = Path(tempfile.mkdtemp(prefix=".generation.", suffix=".tmp",
+                                    dir=out_dir))
+    tmp_paths.add(gen_tmp)
+    gen_dir = generations_dir / generation_name
     backups: dict[Path, Path] = {}
     placed: list[Path] = []
+    old_generation: Path | None = None
+    current_tmp: Path | None = None
     try:
         manifest_tmp = write_bytes_temp(
             ".manifest.json.",
             json.dumps(manifest, separators=(",", ":")).encode("utf-8"),
         )
         tsv_tmp = write_bytes_temp(".manifest.tsv.", tsv_bytes)
-        for tmp, target in ((bin_tmp, bin_path), (tsv_tmp, tsv_path),
-                            (manifest_tmp, manifest_path)):
+        # Move the complete file set into a temporary generation directory
+        # first, fsync it, then rename the whole directory into generations/.
+        for tmp, name in ((bin_tmp, "experts.bin"), (tsv_tmp, "manifest.tsv"),
+                          (manifest_tmp, "manifest.json")):
+            os.replace(tmp, gen_tmp / name)
+            tmp_paths.discard(tmp)
+            with open(gen_tmp / name, "rb") as handle:
+                os.fsync(handle.fileno())
+        gen_fd = os.open(gen_tmp, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(gen_fd)
+        finally:
+            os.close(gen_fd)
+        os.rename(gen_tmp, gen_dir)
+        tmp_paths.discard(gen_tmp)
+        gfd = os.open(generations_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(gfd)
+        finally:
+            os.close(gfd)
+
+        # Remember the active generation (for cleanup after the switch) and
+        # keep legacy top-level hardlinks in sync for older readers. Runtime
+        # and verifier readers resolve CURRENT and use the immutable generation.
+        current_path = out_dir / CURRENT_FILE
+        if current_path.exists():
+            for line in current_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("generation="):
+                    old_name = line.split("=", 1)[1]
+                    if is_generation_name(old_name):
+                        old_generation = generations_dir / old_name
+                    break
+        for gen_file, target in (
+            (gen_dir / "experts.bin", bin_path),
+            (gen_dir / "manifest.tsv", tsv_path),
+            (gen_dir / "manifest.json", manifest_path),
+        ):
+            link_tmp = Path(tempfile.mktemp(prefix=f".{target.name}.link.",
+                                            suffix=".tmp", dir=out_dir))
+            tmp_paths.add(link_tmp)
+            os.link(gen_file, link_tmp)
             if target.exists():
                 fd, bak_name = tempfile.mkstemp(
                     prefix=f".{target.name}.bak.", suffix=".tmp", dir=out_dir)
@@ -472,17 +555,34 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
                 bak.unlink()
                 os.replace(target, bak)
                 backups[target] = bak
-            os.replace(tmp, target)
+            os.replace(link_tmp, target)
+            tmp_paths.discard(link_tmp)
             placed.append(target)
-            tmp_paths.discard(tmp)
+        pointer = (
+            f"# DeepRiver EXL3 sidecar generation v1\n"
+            f"format={GENERATION_FORMAT}\n"
+            f"generation={generation_name}\n"
+            f"sidecar_id={sidecar_id}\n"
+            f"bin_sha256={bin_sha256}\n"
+            f"bin_bytes={bin_bytes}\n"
+        ).encode("utf-8")
+        current_tmp = write_bytes_temp(".CURRENT.", pointer)
+        dir_fd = os.open(out_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        os.replace(current_tmp, current_path)
+        tmp_paths.discard(current_tmp)
+        current_tmp = None
         dir_fd = os.open(out_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
         try:
             os.fsync(dir_fd)
         finally:
             os.close(dir_fd)
     except BaseException:
-        # Roll back every replaced output so the directory is never a mixed
-        # generation (new experts.bin with old manifest, etc.).
+        # CURRENT has not switched yet (or its replace failed): restore the
+        # old top-level links and remove the unpublished generation.
         for target in reversed(placed):
             try:
                 target.unlink()
@@ -494,6 +594,10 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
             except OSError:
                 pass
         cleanup_temps()
+        import shutil
+        shutil.rmtree(gen_dir, ignore_errors=True)
+        if gen_tmp.exists():
+            shutil.rmtree(gen_tmp, ignore_errors=True)
         raise
     else:
         for bak in backups.values():
@@ -501,6 +605,12 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
                 bak.unlink()
             except OSError:
                 pass
+        # The generation pointer is the atomic commit point. Older generations
+        # are removed after the switch; readers that raced the deletion retry
+        # resolution and pick up the new CURRENT.
+        if old_generation is not None and old_generation != gen_dir:
+            import shutil
+            shutil.rmtree(old_generation, ignore_errors=True)
     print(f"done: {written} experts, {bin_bytes} bytes -> {bin_path}")
 
 

@@ -1,0 +1,1894 @@
+diff -ruN a/src/models/deepseek41flash/engine.cpp b/src/models/deepseek41flash/engine.cpp
+--- a/src/models/deepseek41flash/engine.cpp	2026-12-23 18:03:29.361263735 -0600
++++ b/src/models/deepseek41flash/engine.cpp	2026-12-23 18:04:06.582899523 -0600
+@@ -2,6 +2,7 @@
+
+ #include <algorithm>
+ #include <array>
++#include <cerrno>
+ #include <cstdlib>
+ #include <gufo/ext/experimental/device_lora.hpp>
+ #include <gufo/ext/experimental/text_lora.hpp>
+@@ -37,14 +38,7 @@
+ Model::Model(ds41_engine* engine, ModelOptions options)
+     : engine_(engine),
+       options_(std::move(options)),
+-      lora_model_(std::make_unique<hip::DeviceLoraModel>()) {
+-  /* BlackRiver native-profile pass width override (DS41_PREFILL_BATCH). */
+-  if (const char* pb = std::getenv("DS41_PREFILL_BATCH")) {
+-    const long v = std::strtol(pb, nullptr, 10);
+-    if (v >= DS41_MIN_PREFILL_BATCH && v <= DS41_MAX_PREFILL_BATCH)
+-      options_.prefill_batch = static_cast<std::uint32_t>(v);
+-  }
+-}
++      lora_model_(std::make_unique<hip::DeviceLoraModel>()) {}
+
+ Model::~Model() {
+   if (engine_ != nullptr) {
+@@ -69,27 +63,54 @@
+     return nullptr;
+   }
+
+-  if (options.prefill_batch != 0 &&
+-      (options.prefill_batch < DS41_MIN_PREFILL_BATCH ||
+-       options.prefill_batch > DS41_MAX_PREFILL_BATCH)) {
++  /* Resolve the pass width once, before the engine allocation and before
++   * Model::Load hands the engine its options: the launcher planner, engine
++   * scratch allocation and runner scheduling must all use the same value. */
++  std::uint32_t prefill_batch = options.prefill_batch;
++  if (const char* pb = std::getenv("DS41_PREFILL_BATCH");
++      pb != nullptr && *pb != '\0') {
++    bool digits = true;
++    for (const char* p = pb; *p != '\0'; ++p) {
++      if (*p < '0' || *p > '9') {
++        digits = false;
++        break;
++      }
++    }
++    errno = 0;
++    char* end = nullptr;
++    const unsigned long parsed = digits ? std::strtoul(pb, &end, 10) : 0;
++    if (!digits || errno == ERANGE || end == pb ||
++        (end != nullptr && *end != '\0')) {
++      AssignError(error_msg,
++                  "DS41_PREFILL_BATCH must be a decimal token count");
++      return nullptr;
++    }
++    prefill_batch = static_cast<std::uint32_t>(parsed);
++  }
++  if (prefill_batch != 0 &&
++      (prefill_batch < DS41_MIN_PREFILL_BATCH ||
++       prefill_batch > DS41_MAX_PREFILL_BATCH)) {
+     AssignError(error_msg,
+-                "DeepSeek V4.1 Flash prefill batch must be 16 to "
+-                "4096 tokens");
++                "DeepSeek V4.1 Flash prefill batch must be 8 to 4096 tokens");
+     return nullptr;
+   }
++  if (prefill_batch == 0) prefill_batch = DS41_DEFAULT_PREFILL_BATCH;
++  ModelOptions effective = options;
++  effective.prefill_batch = prefill_batch;
+
+   ds41_engine_options engine_options{};
+   engine_options.model_path = model_path.c_str();
+-  engine_options.prefill_batch = options.prefill_batch;
+-  engine_options.stream_experts = options.stream_experts;
+-  engine_options.expert_cache_bytes = options.expert_cache_bytes;
+-  engine_options.tp = options.tp;
+-  engine_options.dspark_model_path = options.dspark_model_path.empty()
+-                                         ? nullptr
+-                                         : options.dspark_model_path.c_str();
++  engine_options.prefill_batch = prefill_batch;
++  engine_options.stream_experts = effective.stream_experts;
++  engine_options.expert_cache_bytes = effective.expert_cache_bytes;
++  engine_options.tp = effective.tp;
++  engine_options.dspark_model_path =
++      effective.dspark_model_path.empty() ? nullptr
++                                          : effective.dspark_model_path.c_str();
+   engine_options.exl3_expert_sidecar =
+-      options.exl3_expert_sidecar.empty() ? nullptr
+-                                          : options.exl3_expert_sidecar.c_str();
++      effective.exl3_expert_sidecar.empty()
++          ? nullptr
++          : effective.exl3_expert_sidecar.c_str();
+
+   ds41_engine* engine = nullptr;
+   if (ds41_engine_open(&engine, &engine_options) != 0 || engine == nullptr) {
+@@ -97,7 +118,7 @@
+     return nullptr;
+   }
+
+-  return std::shared_ptr<Model>(new Model(engine, options));
++  return std::shared_ptr<Model>(new Model(engine, std::move(effective)));
+ }
+
+ std::unique_ptr<Session> Model::CreateSession(core::SessionMode mode,
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp	2026-12-23 18:03:29.368729137 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp	2026-12-23 18:10:12.800982087 -0600
+@@ -59,6 +59,14 @@
+   return static_cast<uint32_t>(n > kMax ? kMax : n);
+ }
+
++static bool ValidDim(uint32_t value) {
++  return value > 0 && value <= 0x7fffffffu;
++}
++
++static bool ValidGridX(uint64_t blocks) {
++  return blocks > 0 && blocks <= 0x7fffffffull;
++}
++
+ template <class F>
+ static bool DispatchWidth(int width_code, F&& launch) {
+   switch (width_code) {
+@@ -1063,13 +1071,17 @@
+     uint32_t total_slots, uint32_t topk, uint32_t in_dim, int is_down,
+     uint16_t* xh_a, uint16_t* xh_b) {
+   if (!src || !base_table || !descs || !ids || !xh_a || total_slots == 0 ||
+-      topk == 0 || in_dim == 0 || (in_dim & 127) != 0) {
++      topk == 0 || !ValidDim(in_dim) || (in_dim & 127) != 0 ||
++      total_slots > 0x7fffffffu) {
+     return 1;
+   }
+   if (!is_down && !xh_b) return 1;
+-  const size_t blks = static_cast<size_t>(total_slots) * (in_dim >> 7);
++  const uint64_t blks =
++      static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(in_dim >> 7);
++  const uint64_t blocks = (blks + 7) / 8;
++  if (!ValidGridX(blocks)) return 1;
+   hipLaunchKernelGGL(Dsv41MoeExl3InTransformKernel,
+-                     dim3(static_cast<unsigned>((blks + 7) / 8)), dim3(256), 0,
++                     dim3(static_cast<unsigned>(blocks)), dim3(256), 0,
+                      nullptr, base_table, descs, ids, src,
+                      static_cast<int>(total_slots), static_cast<int>(topk),
+                      static_cast<int>(in_dim), is_down ? 1 : 0,
+@@ -1084,13 +1096,17 @@
+     uint32_t total_slots, uint32_t out_dim, uint32_t splits, int is_down,
+     int round_bf16, float* dst_a, float* dst_b) {
+   if (!part_a || !base_table || !descs || !ids || !dst_a || total_slots == 0 ||
+-      out_dim == 0 || (out_dim & 127) != 0 || splits == 0) {
++      !ValidDim(out_dim) || (out_dim & 127) != 0 || splits == 0 ||
++      splits > 0x7fffffffu || total_slots > 0x7fffffffu) {
+     return 1;
+   }
+   if (!is_down && (!part_b || !dst_b)) return 1;
+-  const size_t blks = static_cast<size_t>(total_slots) * (out_dim >> 7);
++  const uint64_t blks =
++      static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(out_dim >> 7);
++  const uint64_t blocks = (blks + 7) / 8;
++  if (!ValidGridX(blocks)) return 1;
+   hipLaunchKernelGGL(Dsv41MoeExl3OutTransformKernel,
+-                     dim3(static_cast<unsigned>((blks + 7) / 8)), dim3(256), 0,
++                     dim3(static_cast<unsigned>(blocks)), dim3(256), 0,
+                      nullptr, base_table, descs, ids, part_a, part_b,
+                      static_cast<int>(total_slots), static_cast<int>(out_dim),
+                      static_cast<int>(splits), is_down ? 1 : 0,
+@@ -1105,12 +1121,18 @@
+     uint32_t in_dim, uint32_t out_dim, uint32_t splits, int is_down,
+     float* part_a, float* part_b) {
+   if (!base_table || !descs || !ids || !xh_a || !part_a || total_slots == 0 ||
+-      splits == 0 || in_dim == 0 || out_dim == 0 || (in_dim & 127) != 0 ||
++      total_slots > 65535 || splits == 0 || splits > 0x7fffffffu ||
++      !ValidDim(in_dim) || !ValidDim(out_dim) || (in_dim & 127) != 0 ||
+       (out_dim & 127) != 0 || !SupportedRoutedWidth(width_code)) {
+     return 1;
+   }
+   if (!is_down && (!xh_b || !part_b)) return 1;
+   if ((in_dim >> 7) % splits != 0) return 1;
++  if (static_cast<uint64_t>(is_down ? 1u : 2u) * splits > 65535u) return 1;
++  if (Dsv41Exl3TilesBytes(static_cast<uint16_t>(width_code),
++                          static_cast<int>(in_dim),
++                          static_cast<int>(out_dim)) == 0)
++    return 1;
+   const int A = static_cast<int>(in_dim >> 4);
+   const int span = A / static_cast<int>(splits);
+   if (span < 8 || (span & 7) != 0) return 1;
+@@ -1153,11 +1175,17 @@
+     float* part_a, float* part_b) {
+   if (!base_table || !descs || !buckets || !n_unique || !xh_a || !part_a ||
+       total_slots == 0 || total_slots > kDsv41GroupSlots || splits == 0 ||
+-      in_dim == 0 || out_dim == 0 || (in_dim & 127) != 0 ||
+-      (out_dim & 127) != 0 || !SupportedRoutedWidth(width_code)) {
++      splits > 0x7fffffffu || !ValidDim(in_dim) || !ValidDim(out_dim) ||
++      (in_dim & 127) != 0 || (out_dim & 127) != 0 ||
++      !SupportedRoutedWidth(width_code)) {
+     return 1;
+   }
+   if (!is_down && (!xh_b || !part_b)) return 1;
++  if (static_cast<uint64_t>(is_down ? 1u : 2u) * splits > 65535u) return 1;
++  if (Dsv41Exl3TilesBytes(static_cast<uint16_t>(width_code),
++                          static_cast<int>(in_dim),
++                          static_cast<int>(out_dim)) == 0)
++    return 1;
+   const int A = static_cast<int>(in_dim >> 4);
+   if (static_cast<int>(splits) > A || (A % static_cast<int>(splits)) != 0)
+     return 1;
+@@ -1187,14 +1215,19 @@
+     uint32_t in_dim, uint32_t out_dim, int is_down, float* out_a,
+     float* out_b) {
+   if (!base_table || !descs || !buckets || !n_unique || !xh_a || !out_a ||
+-      total_slots == 0 || total_slots > kDsv41GroupSlots || in_dim == 0 ||
+-      out_dim == 0 || (in_dim & 127) != 0 || (out_dim & 127) != 0 ||
+-      !SupportedRoutedWidth(width_code)) {
++      total_slots == 0 || total_slots > kDsv41GroupSlots ||
++      !ValidDim(in_dim) || !ValidDim(out_dim) || (in_dim & 127) != 0 ||
++      (out_dim & 127) != 0 || !SupportedRoutedWidth(width_code)) {
+     return 1;
+   }
+   if (!is_down && (!xh_b || !out_b)) return 1;
+-  const size_t tasks =
+-      static_cast<size_t>(total_slots) * (is_down ? 1u : 2u) * (out_dim >> 7);
++  if (Dsv41Exl3TilesBytes(static_cast<uint16_t>(width_code),
++                          static_cast<int>(in_dim),
++                          static_cast<int>(out_dim)) == 0)
++    return 1;
++  const uint64_t tasks = static_cast<uint64_t>(total_slots) *
++                         (is_down ? 1u : 2u) *
++                         static_cast<uint64_t>(out_dim >> 7);
+   if (tasks == 0) return 1;
+   const int blocks =
+       static_cast<int>(tasks < 512u ? tasks : static_cast<size_t>(512u));
+@@ -1232,15 +1265,17 @@
+     const int32_t* ids, uint32_t total_slots, uint32_t inter_dim, float limit,
+     int round_bf16, uint16_t* xh_down, float* mid_out) {
+   if (!gate || !up || !base_table || !descs || !ids || !xh_down ||
+-      total_slots == 0 || inter_dim == 0 || (inter_dim & 127) != 0) {
++      total_slots == 0 || total_slots > 0x7fffffffu || !ValidDim(inter_dim) ||
++      (inter_dim & 127) != 0) {
+     return 1;
+   }
+-  const size_t blks =
+-      static_cast<size_t>(total_slots) * static_cast<size_t>(inter_dim >> 7);
+-  if (blks == 0) return 1;
++  const uint64_t blks =
++      static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(inter_dim >> 7);
++  const uint64_t blocks = (blks + 7) / 8;
++  if (!ValidGridX(blocks)) return 1;
+   hipLaunchKernelGGL(
+       Dsv41VerifySwiGluKernel,
+-      dim3(static_cast<unsigned>((blks + 7) / 8)), dim3(256), 0, nullptr,
++      dim3(static_cast<unsigned>(blocks)), dim3(256), 0, nullptr,
+       base_table, descs, ids, gate, up, route_w,
+       static_cast<int>(total_slots), static_cast<int>(inter_dim), limit,
+       round_bf16 ? 1 : 0, reinterpret_cast<__half*>(xh_down), mid_out);
+@@ -1254,14 +1289,17 @@
+     uint32_t in_dim, uint32_t out_dim, int is_down, float* part_a,
+     float* part_b) {
+   if (!base_table || !descs || !ids || !xh_a || !part_a || total_slots == 0 ||
+-      in_dim == 0 || out_dim == 0 || (in_dim & 15) != 0 ||
+-      (out_dim & 15) != 0 || !SupportedRoutedWidth(width_code)) {
++      total_slots > 0x7fffffffu || !ValidDim(in_dim) || !ValidDim(out_dim) ||
++      (in_dim & 15) != 0 || (out_dim & 15) != 0 ||
++      !SupportedRoutedWidth(width_code)) {
+     return 1;
+   }
+   if (!is_down && (!xh_b || !part_b)) return 1;
+-  const size_t total_y =
+-      static_cast<size_t>(total_slots) * (is_down ? 1u : 2u);
+-  const dim3 grid(static_cast<unsigned>((out_dim + 127) / 128),
++  const uint64_t total_y =
++      static_cast<uint64_t>(total_slots) * (is_down ? 1u : 2u);
++  const uint64_t blocks_x = (out_dim + 127u) / 128u;
++  if (!ValidGridX(blocks_x)) return 1;
++  const dim3 grid(static_cast<unsigned>(blocks_x),
+                   ClampGridY(total_y));
+   const bool launched = DispatchWidth(width_code, [&]<int K>() {
+     hipLaunchKernelGGL(Dsv41MoeExactGemvKernel<K>, grid, dim3(256), 0, nullptr,
+@@ -1281,7 +1319,8 @@
+     uint32_t in_dim, uint32_t out_dim, int is_down, float* part_a,
+     float* part_b) {
+   if (!base_table || !descs || !ids || !xh_a || !part_a || total_slots == 0 ||
+-      in_dim == 0 || out_dim == 0 || !SupportedRoutedWidth(width_code)) {
++      total_slots > 0x7fffffffu || !ValidDim(in_dim) || !ValidDim(out_dim) ||
++      !SupportedRoutedWidth(width_code)) {
+     return 1;
+   }
+   if (!is_down && (!xh_b || !part_b)) return 1;
+@@ -1322,13 +1361,25 @@
+                                   const uint16_t* xh, uint32_t in_dim,
+                                   uint32_t out_dim, uint32_t rows,
+                                   float* partial) {
+-  if (!tiles || !xh || !partial || rows == 0 || in_dim == 0 || out_dim == 0 ||
+-      (in_dim & 127) != 0 || (out_dim & 127) != 0 ||
++  if (!tiles || !xh || !partial || rows == 0 || !ValidDim(in_dim) ||
++      !ValidDim(out_dim) || (in_dim & 127) != 0 || (out_dim & 127) != 0 ||
+       !SupportedRoutedWidth(width_code)) {
+     return 1;
+   }
+-  const dim3 grid(static_cast<unsigned>((out_dim + 63) / 64),
+-                  static_cast<unsigned>((rows + 31) / 32));
++  if (rows > 0x7fffffffu ||
++      static_cast<uint64_t>(rows) * static_cast<uint64_t>(in_dim) * 2u >
++          0xffffffffull ||
++      static_cast<uint64_t>(rows) * static_cast<uint64_t>(out_dim) * 4u >
++          0xffffffffull ||
++      Dsv41Exl3TilesBytes(static_cast<uint16_t>(width_code),
++                          static_cast<int>(in_dim),
++                          static_cast<int>(out_dim)) == 0)
++    return 1;
++  const uint64_t grid_y = (static_cast<uint64_t>(rows) + 31u) / 32u;
++  const uint64_t grid_x = (static_cast<uint64_t>(out_dim) + 63u) / 64u;
++  if (grid_y > 65535u || !ValidGridX(grid_x)) return 1;
++  const dim3 grid(static_cast<unsigned>(grid_x),
++                  static_cast<unsigned>(grid_y));
+   const bool launched = DispatchWidth(width_code, [&]<int K>() {
+     hipLaunchKernelGGL(Dsv41Exl3GemmTestKernel<K>, grid, dim3(128), 0, nullptr,
+                        tiles, reinterpret_cast<const __half*>(xh),
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp	2026-12-23 18:03:29.379449411 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp	2026-12-23 18:10:33.835030606 -0600
+@@ -69,6 +69,14 @@
+   return active + (slots - active) / height;
+ }
+
++static bool ValidDim(uint32_t value) {
++  return value > 0 && value <= 0x7fffffffu;
++}
++
++static bool ValidGridX(uint64_t blocks) {
++  return blocks > 0 && blocks <= 0x7fffffffull;
++}
++
+ __device__ __forceinline__ const Dsv41Exl3RecordDesc* RecordDescs(
+     const ds41_v41_exl3_record_desc* descs) {
+   return reinterpret_cast<const Dsv41Exl3RecordDesc*>(descs);
+@@ -344,10 +352,12 @@
+     const int32_t* ids, uint32_t total_slots, uint32_t n_experts,
+     ds41_v41_exl3_wmma_bucket* tasks, int32_t* order, uint32_t capacity,
+     uint32_t height) {
+-  if (!ids || !tasks || !order || total_slots == 0 || n_experts == 0 ||
+-      n_experts > static_cast<uint32_t>(kDsv41RouteExperts) ||
++  if (!ids || !tasks || !order || total_slots == 0 ||
++      total_slots > 0x7fffffffu || n_experts == 0 ||
++      n_experts > static_cast<uint32_t>(kDsv41Experts) ||
+       (height != static_cast<uint32_t>(kDsv41RouteRowsSmall) &&
+-       height != static_cast<uint32_t>(kDsv41RouteRowsWide))) {
++       height != static_cast<uint32_t>(kDsv41RouteRowsWide)) ||
++      capacity == 0 || capacity > 65535u) {
+     return 1;
+   }
+   if (capacity < TileCapacity(total_slots, n_experts, height)) return 1;
+@@ -365,13 +375,16 @@
+     const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
+     uint16_t* xh_a, uint16_t* xh_b, float* drop_out) {
+   if (!ids || !order || !src || !base_table || !descs || !xh_a || !xh_b ||
+-      total_slots == 0 || topk == 0 || in_dim == 0 || (in_dim & 127) != 0) {
++      total_slots == 0 || total_slots > 0x7fffffffu || topk == 0 ||
++      topk > 0x7fffffffu || !ValidDim(in_dim) || (in_dim & 127) != 0) {
+     return 1;
+   }
+   const uint64_t total =
+       static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(in_dim >> 7);
++  const uint64_t blocks = (total + 7) / 8;
++  if (!ValidGridX(blocks)) return 1;
+   hipLaunchKernelGGL(Dsv41PackUpKernel,
+-                     dim3(static_cast<unsigned>((total + 7) / 8)), dim3(256),
++                     dim3(static_cast<unsigned>(blocks)), dim3(256),
+                      0, nullptr, ids, order, src, static_cast<int>(total_slots),
+                      static_cast<int>(topk), static_cast<int>(in_dim),
+                      base_table, descs, reinterpret_cast<__half*>(xh_a),
+@@ -386,13 +399,16 @@
+     const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
+     uint16_t* xh_down, float* mid_out) {
+   if (!ids || !order || !gate || !up || !base_table || !descs || !xh_down ||
+-      total_slots == 0 || inter_dim == 0 || (inter_dim & 127) != 0) {
++      total_slots == 0 || total_slots > 0x7fffffffu ||
++      !ValidDim(inter_dim) || (inter_dim & 127) != 0) {
+     return 1;
+   }
+   const uint64_t total =
+       static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(inter_dim >> 7);
++  const uint64_t blocks = (total + 7) / 8;
++  if (!ValidGridX(blocks)) return 1;
+   hipLaunchKernelGGL(Dsv41PackDownKernel,
+-                     dim3(static_cast<unsigned>((total + 7) / 8)), dim3(256),
++                     dim3(static_cast<unsigned>(blocks)), dim3(256),
+                      0, nullptr, ids, order, gate, up, route_w,
+                      static_cast<int>(total_slots),
+                      static_cast<int>(inter_dim), limit, round_bf16 ? 1 : 0,
+@@ -408,25 +424,33 @@
+     const uint16_t* xh, uint32_t total_slots, uint32_t in_dim,
+     uint32_t out_dim, uint32_t capacity, float* out) {
+   if (!base_table || !descs || !tasks || !order || !xh || !out ||
+-      total_slots == 0 || in_dim == 0 || out_dim == 0 || (in_dim & 127) != 0 ||
+-      (out_dim & 127) != 0 || capacity == 0 || kind < 0 || kind > 2 ||
++      total_slots == 0 || total_slots > 0x7fffffffu || !ValidDim(in_dim) ||
++      !ValidDim(out_dim) || (in_dim & 127) != 0 || (out_dim & 127) != 0 ||
++      capacity == 0 || capacity > 65535u || kind < 0 || kind > 2 ||
+       (height != static_cast<uint32_t>(kDsv41RouteRowsSmall) &&
+        height != static_cast<uint32_t>(kDsv41RouteRowsWide))) {
+     return 1;
+   }
+   if (uniform_width != 0 && !SupportedRoutedWidth(uniform_width)) return 1;
++  if (static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(in_dim) * 2u >
++          0xffffffffull ||
++      static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(out_dim) * 4u >
++          0xffffffffull)
++    return 1;
+   const dim3 grid(static_cast<unsigned>(out_dim >> 7),
+                   static_cast<unsigned>(capacity));
+   const Dsv41Exl3WmmaBucket* tb =
+       reinterpret_cast<const Dsv41Exl3WmmaBucket*>(tasks);
+   auto launch = [&]<int K>() -> bool {
+-    if (height == static_cast<uint32_t>(kDsv41RouteRowsWide)) {
+-      hipLaunchKernelGGL((Dsv41RouteProjectKernel<K, kDsv41RouteRowsWide>),
+-                         grid, dim3(128), 0, nullptr, base_table, descs, tb,
+-                         order, xh, static_cast<int>(total_slots), kind,
+-                         static_cast<int>(in_dim), static_cast<int>(out_dim),
+-                         round_bf16 ? 1 : 0, out);
+-    }
++    // Always instantiate both tile heights. The task buckets carry their own
++    // row counts, so a caller passing a different height than group_routes
++    // still processes every bucket (33..128-row tasks are skipped by the
++    // 32-row kernel and handled by the 128-row kernel; <=32 by the 32-row).
++    hipLaunchKernelGGL((Dsv41RouteProjectKernel<K, kDsv41RouteRowsWide>),
++                       grid, dim3(128), 0, nullptr, base_table, descs, tb,
++                       order, xh, static_cast<int>(total_slots), kind,
++                       static_cast<int>(in_dim), static_cast<int>(out_dim),
++                       round_bf16 ? 1 : 0, out);
+     hipLaunchKernelGGL((Dsv41RouteProjectKernel<K, kDsv41RouteRowsSmall>),
+                        grid, dim3(128), 0, nullptr, base_table, descs, tb,
+                        order, xh, static_cast<int>(total_slots), kind,
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/exl3_common.h b/src/models/deepseek41flash/kernels/rocm/exl3_common.h
+--- a/src/models/deepseek41flash/kernels/rocm/exl3_common.h	2026-12-23 18:03:29.379854835 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/exl3_common.h	2026-12-23 18:09:27.905282911 -0600
+@@ -386,7 +386,10 @@
+ __device__ __forceinline__ Exl3ProjView Exl3Proj(const void* const* base_table,
+                                                   const Dsv41Exl3RecordDesc* descs, int e, int mat) {
+   Exl3ProjView view;
+-  if (e < 0) return view;
++  if (!base_table || !descs || e < 0 || e >= kDsv41Experts || mat < 0 ||
++      mat > 2) {
++    return view;
++  }
+   const uint8_t* rec = Exl3RecordBase(base_table, e);
+   const Dsv41Exl3ProjectionDesc p = descs[e].p[mat];
+   view.tiles = reinterpret_cast<const uint32_t*>(rec + p.tiles_off);
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_env.h b/src/models/deepseek41flash/runtime/exl3_env.h
+--- a/src/models/deepseek41flash/runtime/exl3_env.h	1969-12-31 18:00:00.000000000 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_env.h	2026-12-23 18:04:06.551899263 -0600
+@@ -0,0 +1,120 @@
++// SPDX-License-Identifier: Apache-2.0
++//
++// Strict host-side parsing for the EXL3/wide-prefill tuning environment
++// variables. The launcher planner (tools/memory_budget.py) mirrors these
++// rules, so malformed values fail closed instead of silently selecting a
++// different scratch size than the engine.
++#pragma once
++
++#include <cerrno>
++#include <cctype>
++#include <cstdint>
++#include <cstdlib>
++#include <string>
++
++namespace ds41 {
++
++inline bool ParseStrictEnvU64(const char* name, unsigned long long lo,
++                              unsigned long long hi, bool clamp,
++                              unsigned long long fallback,
++                              unsigned long long* out, std::string* error) {
++  const char* text = std::getenv(name);
++  if (text == nullptr || *text == '\0') {
++    *out = fallback;
++    return true;
++  }
++  for (const char* p = text; *p != '\0'; ++p) {
++    if (std::isdigit(static_cast<unsigned char>(*p)) == 0) {
++      if (error)
++        *error = std::string("invalid ") + name + " value '" + text +
++                 "' (expected a decimal integer)";
++      return false;
++    }
++  }
++  errno = 0;
++  char* end = nullptr;
++  const unsigned long long value = std::strtoull(text, &end, 10);
++  if (errno == ERANGE || end == text || (end != nullptr && *end != '\0')) {
++    if (error)
++      *error = std::string("invalid ") + name + " value '" + text + "'";
++    return false;
++  }
++  if (value < lo || value > hi) {
++    if (!clamp) {
++      if (error)
++        *error = std::string(name) + " value " + text + " is outside " +
++                 std::to_string(lo) + ".." + std::to_string(hi);
++      return false;
++    }
++    *out = value < lo ? lo : hi;
++    return true;
++  }
++  *out = value;
++  return true;
++}
++
++inline bool ReadExl3ChunkRowsEnv(std::uint32_t* out, std::string* error) {
++  unsigned long long value = 0;
++  if (!ParseStrictEnvU64("DS41_EXL3_CHUNK_ROWS", 16, 9216, true, 9216,
++                         &value, error))
++    return false;
++  *out = static_cast<std::uint32_t>(value);
++  return true;
++}
++
++inline bool ReadExl3TileHeightEnv(int* out, std::string* error) {
++  const char* text = std::getenv("DS41_EXL3_TILE_HEIGHT");
++  if (text == nullptr || *text == '\0') {
++    *out = 0;
++    return true;
++  }
++  if (std::string(text) == "32") {
++    *out = 32;
++    return true;
++  }
++  if (std::string(text) == "128") {
++    *out = 128;
++    return true;
++  }
++  if (error)
++    *error = std::string("invalid DS41_EXL3_TILE_HEIGHT value '") + text +
++             "' (expected 32 or 128)";
++  return false;
++}
++
++inline bool ReadWidePrefillRowsEnv(std::uint32_t* out, std::string* error) {
++  unsigned long long value = 0;
++  if (!ParseStrictEnvU64("DS41_WIDE_PREFILL_ROWS", 2048, 16384, true, 16384,
++                         &value, error))
++    return false;
++  *out = static_cast<std::uint32_t>((value / 16) * 16);
++  return true;
++}
++
++inline bool ReadWideSplitEnv(bool* out, std::string* error) {
++  const char* text = std::getenv("DS41_WIDE_SPLIT");
++  if (text == nullptr || *text == '\0' || std::string(text) == "0") {
++    *out = false;
++    return true;
++  }
++  if (std::string(text) == "1") {
++    *out = true;
++    return true;
++  }
++  if (error)
++    *error = std::string("invalid DS41_WIDE_SPLIT value '") + text +
++             "' (expected 0 or 1)";
++  return false;
++}
++
++inline bool ValidateExl3Env(std::string* error) {
++  std::uint32_t rows = 0;
++  int height = 0;
++  bool split = false;
++  return ReadExl3ChunkRowsEnv(&rows, error) &&
++         ReadExl3TileHeightEnv(&height, error) &&
++         ReadWidePrefillRowsEnv(&rows, error) &&
++         ReadWideSplitEnv(&split, error);
++}
++
++}  // namespace ds41
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepseek41flash/runtime/exl3_format.h
+--- a/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-23 18:03:29.380178545 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-23 18:09:27.904875413 -0600
+@@ -222,9 +222,11 @@
+       (in_dim % 128) != 0 || (out_dim % 128) != 0) {
+     return 0;
+   }
+-  return static_cast<uint32_t>(out_dim / 16) *
+-         static_cast<uint32_t>(in_dim / 16) *
+-         static_cast<uint32_t>(TileDwords(width_code)) * 4u;
++  const uint64_t bytes =
++      static_cast<uint64_t>(out_dim / 16) *
++      static_cast<uint64_t>(in_dim / 16) *
++      static_cast<uint64_t>(TileDwords(width_code)) * 4ull;
++  return bytes <= 0xffffffffull ? static_cast<uint32_t>(bytes) : 0;
+ }
+
+ DS41_EXL3_HD constexpr uint32_t Dsv41Exl3InScaleBytes(int in_dim) {
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.cpp b/src/models/deepseek41flash/runtime/exl3_manifest.cpp
+--- a/src/models/deepseek41flash/runtime/exl3_manifest.cpp	2026-12-23 18:03:29.357162339 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_manifest.cpp	2026-12-23 18:32:17.449739309 -0600
+@@ -64,14 +64,27 @@
+   return value;
+ }
+
+-std::string ReadManifestBytes(const gufo::platform::Directory& dir,
+-                              const std::string& path) {
++struct RetryError : std::runtime_error {
++  using std::runtime_error::runtime_error;
++};
++
++struct GenerationPointer {
++  std::string format;
++  std::string generation;
++  std::string sidecar_id;
++  std::string bin_sha256;
++  uint64_t bin_bytes = 0;
++  bool operator==(const GenerationPointer&) const = default;
++};
++
++std::string ReadFileBytes(const gufo::platform::Directory& dir,
++                          const char* name, const std::string& label,
++                          uint64_t max_bytes) {
+   std::error_code ec;
+   gufo::platform::PlatformFile file =
+-      gufo::platform::OpenAt(dir, "manifest.tsv", gufo::platform::FileMode::kRead,
+-                             ec);
++      gufo::platform::OpenAt(dir, name, gufo::platform::FileMode::kRead, ec);
+   if (!gufo::platform::FileValid(file)) {
+-    throw Error("cannot open " + path + ": " + ec.message());
++    throw Error("cannot open " + label + ": " + ec.message());
+   }
+   struct FileGuard {
+     gufo::platform::PlatformFile file;
+@@ -82,8 +95,8 @@
+   } guard{file};
+   gufo::platform::FileInfo info{};
+   if (!gufo::platform::Stat(file, &info, ec) || !info.regular ||
+-      info.size == 0 || info.size > kExl3ManifestMaxBytes) {
+-    throw Error("invalid manifest size or type " + path);
++      info.size == 0 || info.size > max_bytes) {
++    throw Error("invalid file size or type " + label);
+   }
+   std::string content(static_cast<size_t>(info.size), '\0');
+   size_t done = 0;
+@@ -92,13 +105,85 @@
+         file, done, content.data() + done, content.size() - done, ec);
+     if (got == 0) {
+       if (ec == std::errc::interrupted) continue;
+-      throw Error("cannot read " + path);
++      throw Error("cannot read " + label);
+     }
+     done += got;
+   }
+   return content;
+ }
+
++bool IsSafeGenerationName(const std::string& name) {
++  if (name.empty() || name == "." || name == "..") return false;
++  for (char c : name) {
++    const bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
++                    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
++                    c == '-';
++    if (!ok) return false;
++  }
++  return true;
++}
++
++GenerationPointer ParseGenerationPointer(const std::string& content,
++                                         const std::string& label) {
++  GenerationPointer out;
++  std::vector<std::pair<std::string, std::string>> values;
++  std::istringstream in(content);
++  std::string line;
++  while (std::getline(in, line)) {
++    if (!line.empty() && line.back() == '\r') line.pop_back();
++    if (line.empty() || line[0] == '#') continue;
++    const size_t eq = line.find('=');
++    if (eq == std::string::npos || eq == 0) {
++      throw Error("malformed " + label + " line");
++    }
++    const std::string key = line.substr(0, eq);
++    const std::string value = line.substr(eq + 1);
++    for (const auto& [existing, unused] : values) {
++      (void)unused;
++      if (existing == key) throw Error("duplicate " + label + " key " + key);
++    }
++    values.emplace_back(key, value);
++  }
++  if (values.size() != 5) {
++    throw Error("unexpected or missing " + label + " fields");
++  }
++  auto get = [&](const char* key) -> const std::string& {
++    for (const auto& [k, v] : values)
++      if (k == key) return v;
++    throw Error(std::string("missing ") + label + " key " + key);
++  };
++  out.format = get("format");
++  out.generation = get("generation");
++  out.sidecar_id = get("sidecar_id");
++  out.bin_sha256 = get("bin_sha256");
++  out.bin_bytes = ParseU64(get("bin_bytes"), label.c_str());
++  if (out.format != "deepriver-exl3-generation-v1")
++    throw Error("unexpected " + label + " format");
++  if (!IsSafeGenerationName(out.generation))
++    throw Error("invalid generation name in " + label);
++  if (!IsLowerHexSha256(out.sidecar_id) ||
++      !IsLowerHexSha256(out.bin_sha256))
++    throw Error("invalid digest in " + label);
++  return out;
++}
++
++bool ReadCurrentPointer(const gufo::platform::Directory& base_dir,
++                        const std::string& base, GenerationPointer* out) {
++  std::error_code ec;
++  gufo::platform::FileInfo info{};
++  if (!gufo::platform::StatAt(base_dir, "CURRENT", false, &info, ec)) {
++    if (ec == std::errc::no_such_file_or_directory) return false;
++    throw Error("cannot stat " + base + "/CURRENT: " + ec.message());
++  }
++  if (!info.regular || info.size == 0 || info.size > 4096) {
++    throw Error("invalid CURRENT file in " + base);
++  }
++  const std::string content =
++      ReadFileBytes(base_dir, "CURRENT", base + "/CURRENT", 4096);
++  *out = ParseGenerationPointer(content, "CURRENT");
++  return true;
++}
++
+ uint64_t CheckedSectionEnd(uint64_t off, uint64_t bytes, uint64_t length,
+                            const std::string& label) {
+   if (off > length || bytes > length - off) {
+@@ -263,30 +348,54 @@
+   return desc;
+ }
+
+-Exl3Manifest LoadExl3Manifest(const Exl3ManifestOptions& options) {
+-  if (options.sidecar_dir.empty() || options.layers <= 0 ||
+-      options.experts_per_layer <= 0 || options.hidden <= 0 || options.inter <= 0 ||
+-      (options.hidden % 128) != 0 || (options.inter % 128) != 0) {
+-    throw Error("invalid manifest options or geometry");
+-  }
+-  if (!options.expected_sidecar_id.empty() &&
+-      !IsLowerHexSha256(options.expected_sidecar_id)) {
+-    throw Error("invalid expected sidecar_id pin");
+-  }
+-
+-  std::string base = options.sidecar_dir;
+-  while (base.size() > 1 && base.back() == '/') base.pop_back();
++Exl3Manifest LoadExl3ManifestOnce(const Exl3ManifestOptions& options,
++                                 const std::string& base) {
+   std::error_code ec;
+-  gufo::platform::Directory dir;
+-  if (!dir.Open(base, ec)) {
++  gufo::platform::Directory base_dir;
++  if (!base_dir.Open(base, ec)) {
+     throw Error("cannot open sidecar directory " + base + ": " +
+                 ec.message());
+   }
+-  const std::string manifest_path = base + "/manifest.tsv";
+-  const std::string content = ReadManifestBytes(dir, manifest_path);
++  GenerationPointer pointer;
++  const bool has_pointer = ReadCurrentPointer(base_dir, base, &pointer);
++  gufo::platform::Directory side_dir;
++  gufo::platform::Directory* dir = &base_dir;
++  std::string side_suffix;
++  if (has_pointer) {
++    gufo::platform::Directory generations;
++    if (!generations.Open(base + "/generations", ec)) {
++      if (ec == std::errc::no_such_file_or_directory)
++        throw RetryError("sidecar generation directory disappeared");
++      throw Error("cannot open " + base + "/generations/" + ": " +
++                  ec.message());
++    }
++    gufo::platform::Directory generation_dir;
++    if (!generation_dir.Open(base + "/generations/" + pointer.generation,
++                             ec)) {
++      if (ec == std::errc::no_such_file_or_directory)
++        throw RetryError("sidecar generation disappeared");
++      throw Error("cannot open generation " + pointer.generation + ": " +
++                  ec.message());
++    }
++    side_dir = std::move(generation_dir);
++    dir = &side_dir;
++    side_suffix = "/generations/" + pointer.generation;
++  }
++  const std::string manifest_path = base + side_suffix + "/manifest.tsv";
++  std::string content;
++  try {
++    content =
++        ReadFileBytes(*dir, "manifest.tsv", manifest_path, kExl3ManifestMaxBytes);
++  } catch (const std::exception& error) {
++    if (has_pointer) throw RetryError(error.what());
++    throw;
++  }
+   const std::string computed_sidecar_id = gufo::crypto::Sha256Hex(
+       std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(content.data()),
+                                content.size()));
++  if (has_pointer && computed_sidecar_id != pointer.sidecar_id) {
++    throw RetryError("CURRENT sidecar_id does not match its manifest.tsv");
++  }
+   if (!options.expected_sidecar_id.empty() &&
+       computed_sidecar_id != options.expected_sidecar_id) {
+     throw Error("manifest.tsv sidecar_id does not match the pinned value");
+@@ -294,6 +403,7 @@
+
+   Exl3Manifest out;
+   out.sidecar_id = computed_sidecar_id;
++  out.generation = has_pointer ? pointer.generation : std::string{};
+   out.layers = options.layers;
+   out.experts_per_layer = options.experts_per_layer;
+   out.hidden = options.hidden;
+@@ -402,11 +512,13 @@
+       throw Error("overlapping manifest records");
+     }
+   }
+-  const std::string bin_path = base + "/experts.bin";
++  const std::string bin_path = base + side_suffix + "/experts.bin";
+   gufo::platform::PlatformFile bin_fd =
+-      gufo::platform::OpenAt(dir, "experts.bin", gufo::platform::FileMode::kRead,
+-                             ec);
++      gufo::platform::OpenAt(*dir, "experts.bin",
++                             gufo::platform::FileMode::kRead, ec);
+   if (!gufo::platform::FileValid(bin_fd)) {
++    if (has_pointer && ec == std::errc::no_such_file_or_directory)
++      throw RetryError("sidecar experts.bin disappeared");
+     throw Error("cannot open " + bin_path + ": " + ec.message());
+   }
+   struct BinGuard {
+@@ -421,6 +533,9 @@
+       bin_info.size == 0) {
+     throw Error("invalid sidecar file " + bin_path);
+   }
++  if (has_pointer && bin_info.size != pointer.bin_bytes) {
++    throw RetryError("CURRENT bin_bytes does not match experts.bin");
++  }
+   out.bin_device = bin_info.device;
+   out.bin_inode = bin_info.inode;
+   out.bin_changed_ns = bin_info.changed_ns;
+@@ -433,9 +548,50 @@
+   for (size_t i = 0; i < out.records.size(); ++i) {
+     out.descriptors[i] = BuildExl3RecordDesc(out.records[i]);
+   }
++  // Recheck the bin identity and the generation pointer after validation so
++  // a concurrent rebuild cannot leave this manifest bound to mixed files.
++  gufo::platform::FileInfo bin_after{};
++  if (!gufo::platform::Stat(bin_fd, &bin_after, ec) ||
++      bin_after.device != bin_info.device ||
++      bin_after.inode != bin_info.inode ||
++      bin_after.size != bin_info.size ||
++      bin_after.changed_ns != bin_info.changed_ns ||
++      bin_after.modified_ns != bin_info.modified_ns) {
++    throw Error("experts.bin changed during validation");
++  }
++  GenerationPointer pointer_after;
++  const bool has_pointer_after =
++      ReadCurrentPointer(base_dir, base, &pointer_after);
++  if (has_pointer_after != has_pointer ||
++      (has_pointer && !(pointer_after == pointer))) {
++    throw RetryError("sidecar generation changed during validation");
++  }
+   return out;
+ }
+
++Exl3Manifest LoadExl3Manifest(const Exl3ManifestOptions& options) {
++  if (options.sidecar_dir.empty() || options.layers <= 0 ||
++      options.experts_per_layer <= 0 || options.hidden <= 0 || options.inter <= 0 ||
++      (options.hidden % 128) != 0 || (options.inter % 128) != 0) {
++    throw Error("invalid manifest options or geometry");
++  }
++  if (!options.expected_sidecar_id.empty() &&
++      !IsLowerHexSha256(options.expected_sidecar_id)) {
++    throw Error("invalid expected sidecar_id pin");
++  }
++  std::string base = options.sidecar_dir;
++  while (base.size() > 1 && base.back() == '/') base.pop_back();
++  std::string last_error;
++  for (int attempt = 0; attempt < 5; ++attempt) {
++    try {
++      return LoadExl3ManifestOnce(options, base);
++    } catch (const RetryError& error) {
++      last_error = error.what();
++    }
++  }
++  throw Error("sidecar changed during validation: " + last_error);
++}
++
+ gufo::platform::PlatformFile OpenValidatedExl3Bin(
+     const Exl3Manifest& manifest, const std::string& sidecar_dir,
+     std::string* error) {
+@@ -449,11 +605,24 @@
+   gufo::platform::Directory dir;
+   if (!dir.Open(base, ec))
+     return fail("cannot open sidecar directory " + base + ": " + ec.message());
++  std::string suffix;
++  if (!manifest.generation.empty()) {
++    gufo::platform::Directory generations;
++    if (!generations.Open(base + "/generations", ec))
++      return fail("cannot open " + base + "/generations: " + ec.message());
++    gufo::platform::Directory gen_dir;
++    if (!gen_dir.Open(base + "/generations/" + manifest.generation, ec))
++      return fail("cannot open sidecar generation " + manifest.generation +
++                  ": " + ec.message());
++    dir = std::move(gen_dir);
++    suffix = "/generations/" + manifest.generation;
++  }
+   gufo::platform::PlatformFile file =
+-      gufo::platform::OpenAt(dir, "experts.bin", gufo::platform::FileMode::kRead,
+-                             ec);
++      gufo::platform::OpenAt(dir, "experts.bin",
++                             gufo::platform::FileMode::kRead, ec);
+   if (!gufo::platform::FileValid(file))
+-    return fail("cannot open " + base + "/experts.bin: " + ec.message());
++    return fail("cannot open " + base + suffix + "/experts.bin: " +
++                ec.message());
+   gufo::platform::FileInfo info{};
+   if (!gufo::platform::Stat(file, &info, ec) || !info.regular ||
+       info.size != manifest.bin_bytes || info.device != manifest.bin_device ||
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.h b/src/models/deepseek41flash/runtime/exl3_manifest.h
+--- a/src/models/deepseek41flash/runtime/exl3_manifest.h	2026-12-23 18:03:29.357200982 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_manifest.h	2026-12-23 18:08:00.150237645 -0600
+@@ -81,6 +81,9 @@
+   int inter = 0;
+   std::string checkpoint_fingerprint;
+   std::string sidecar_id;  // SHA-256 of manifest.tsv
++  // Empty for the legacy flat layout; otherwise the immutable generation
++  // directory under generations/ that CURRENT selected.
++  std::string generation;
+   uint64_t bin_bytes = 0;
+   // File identity of the validated experts.bin (device/inode/change time);
+   // OpenValidatedExl3Bin checks it again after reopening the path.
+diff -ruN a/src/models/deepseek41flash/runtime/expert_store.cpp b/src/models/deepseek41flash/runtime/expert_store.cpp
+--- a/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-23 18:03:29.386212902 -0600
++++ b/src/models/deepseek41flash/runtime/expert_store.cpp	2026-12-23 18:28:14.334211960 -0600
+@@ -24,6 +24,7 @@
+
+ #include "model.h"
+ #include "model_data_internal.h"
++#include "runtime/exl3_env.h"
+ #include "runtime/exl3_manifest.h"
+
+ namespace {
+@@ -32,11 +33,13 @@
+
+ uint32_t wide_prefill_cap_rows() {
+   static const uint32_t rows = [] {
+-    const char* e = std::getenv("DS41_WIDE_PREFILL_ROWS");
+-    long v = e ? std::strtol(e, nullptr, 10) : DS41_WIDE_PREFILL_BATCH;
+-    if (v < DS41_DEFAULT_PREFILL_BATCH) v = DS41_DEFAULT_PREFILL_BATCH;
+-    if (v > DS41_WIDE_PREFILL_BATCH) v = DS41_WIDE_PREFILL_BATCH;
+-    return static_cast<uint32_t>(v / 16 * 16);
++    std::uint32_t value = 0;
++    std::string error;
++    if (!ds41::ReadWidePrefillRowsEnv(&value, &error)) {
++      fprintf(stderr, "ds41: %s\n", error.c_str());
++      return DS41_WIDE_PREFILL_BATCH;
++    }
++    return value;
+   }();
+   return rows;
+ }
+@@ -66,7 +69,7 @@
+  * validated against (AtomicChat DeepSeek-V4.1-Flash-1214-GSQ-RCO IQ2_XXS).
+  * A different same-geometry GGUF must supply its own explicit
+  * DS41_EXL3_GGUF_FINGERPRINT pin and a validated sidecar. */
+-constexpr uint64_t kDefaultExl3GgufIdentity = 0x91066582fadef65eull;
++constexpr uint64_t kDefaultExl3GgufIdentity = 0xb9be1bfb1fc6ae45ull;
+
+ constexpr std::array<uint16_t, DS41_N_LAYER * DS41_MAX_EXPERT>
+     kDefaultExpertRank = {
+@@ -101,16 +104,26 @@
+   std::string exl3_fingerprint;
+
+   ~ds41_expert_store() {
++    // Destructors must not throw or skip cleanup if persisting hotness fails.
+     if (store) {
+-      (void)store->SaveHotness();
+-      store.reset();
++      try {
++        (void)store->SaveHotness();
++      } catch (...) {
++      }
++      try {
++        store.reset();
++      } catch (...) {
++      }
+     }
+     if (descriptors) {
+       (void)hipFree(descriptors);
+       (void)hipGetLastError();
++      descriptors = nullptr;
+     }
+-    if (gufo::platform::FileValid(exl3_bin))
++    if (gufo::platform::FileValid(exl3_bin)) {
+       gufo::platform::CloseFile(exl3_bin);
++      exl3_bin = gufo::platform::kInvalidFile;
++    }
+   }
+ };
+
+@@ -196,95 +209,123 @@
+   return true;
+ }
+
+-uint64_t model_fingerprint(const ds41_model* model,
+-                           const ds41_weights* weights,
+-                           const char* engram_path) {
+-  (void)engram_path;
++/* Full-content 64-bit digest over the GGUF tensors the hybrid actually
++ * uses (dense, shared expert, router, head and token embedding). The routed
++ * expert tensors are replaced by the EXL3 sidecar and the 103 GiB Engram
++ * table is identified separately (its own digest sidecar / external table),
++ * so both are covered by span validation but not re-hashed here. Every byte
++ * of every used tensor enters the digest, unlike the old head/tail probes. */
++struct FingerprintHasher {
+   uint64_t h = 1469598103934665603ull;
+-  const auto mix = [&](uint64_t v) {
+-    h ^= v;
+-    h *= 1099511628211ull;
+-  };
+-  const auto mix_bytes = [&](const void* data, size_t bytes) {
++
++  void MixBytes(const void* data, size_t bytes) {
+     const auto* p = static_cast<const uint8_t*>(data);
++    while (bytes >= 8) {
++      uint64_t word = 0;
++      std::memcpy(&word, p, sizeof(word));
++      word *= 0x9e3779b185ebca87ull;
++      word ^= word >> 29;
++      h ^= word + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
++      h *= 1099511628211ull;
++      p += 8;
++      bytes -= 8;
++    }
+     for (size_t i = 0; i < bytes; ++i) {
+       h ^= p[i];
+       h *= 1099511628211ull;
+     }
++  }
++  void MixU64(uint64_t value) { MixBytes(&value, sizeof(value)); }
++  void MixI64(int64_t value) {
++    uint64_t u = static_cast<uint64_t>(value);
++    MixU64(u);
++  }
++};
++
++bool IsExl3ReplacedOrSeparateTensor(std::string_view name) {
++  auto ends_with = [&](std::string_view suffix) {
++    return name.size() >= suffix.size() &&
++           name.substr(name.size() - suffix.size()) == suffix;
+   };
+-  const auto mix_file_sample = [&](gufo::platform::PlatformFile file,
+-                                   uint64_t offset, uint64_t bytes) {
+-    std::array<uint8_t, 64> buf{};
+-    for (uint64_t done = 0; done < bytes;) {
+-      const size_t want = static_cast<size_t>(
+-          std::min<uint64_t>(bytes - done, buf.size()));
+-      const size_t got =
+-          gufo::platform::ReadFileAt(file, buf.data(), want, offset + done);
+-      if (!got) break;
+-      mix_bytes(buf.data(), got);
+-      done += got;
+-    }
+-  };
+-  mix(0x4453343147475546ull);  // "DS41GGUF"
+-  mix(model->n_shards);
+-  mix(model->version);
+-  mix(model->n_kv);
+-  mix(model->n_tensors);
+-  mix(model->alignment);
+-  if (weights) mix(weights->n_expert);
++  return ends_with("ffn_gate_exps.weight") ||
++         ends_with("ffn_up_exps.weight") ||
++         ends_with("ffn_down_exps.weight") ||
++         name == "per_layer_token_embd.weight";
++}
++
++bool ModelFingerprint(const ds41_model* model, const ds41_weights* weights,
++                      uint64_t* identity, std::string* error) {
++  FingerprintHasher hash;
++  hash.MixU64(0x4453343147475632ull);  // "DS41GV2": versioned algorithm
++  hash.MixU64(model->n_shards);
++  hash.MixU64(model->version);
++  hash.MixU64(model->n_kv);
++  hash.MixU64(model->n_tensors);
++  hash.MixU64(model->alignment);
++  if (weights) hash.MixU64(weights->n_expert);
+   for (uint32_t i = 0; i < model->n_shards && i < DS41_MAX_SHARDS; ++i) {
+-    const uint64_t size = model->shard_size[i];
+-    mix(size);
+-    const uint64_t probes[3] = {0, size / 2, size > 64 ? size - 64 : 0};
+-    for (uint64_t off : probes) {
+-      const uint64_t probe = std::min<uint64_t>(64, size - off);
+-      if (!probe) continue;
+-      if (model->shard_data[i]) {
+-        mix_bytes(model->shard_data[i] + off, static_cast<size_t>(probe));
+-      } else if (gufo::platform::FileValid(model->shard_fd[i])) {
+-        mix_file_sample(model->shard_fd[i], off, probe);
+-      }
+-    }
++    hash.MixU64(model->shard_size[i]);
+   }
++  std::vector<uint8_t> buffer(1u << 20);
+   for (uint64_t i = 0; i < model->n_tensors; ++i) {
+     const ds41_tensor& t = model->tensors[i];
+-    mix_bytes(t.name.ptr, static_cast<size_t>(t.name.len));
+-    mix(t.type);
+-    mix(t.ndim);
++    hash.MixU64(t.name.len);
++    if (t.name.len) hash.MixBytes(t.name.ptr, static_cast<size_t>(t.name.len));
++    hash.MixU64(t.type);
++    hash.MixU64(t.ndim);
+     for (uint32_t d = 0; d < t.ndim && d < DS41_MAX_DIMS; ++d)
+-      mix(t.dim[d]);
+-    mix(t.bytes);
++      hash.MixU64(t.dim[d]);
++    hash.MixU64(t.bytes);
+     if (!t.bytes) continue;
+     uint32_t shard = 0;
+     while (shard + 1 < model->n_shards &&
+            t.abs_offset >= model->shard_offset[shard + 1])
+       ++shard;
+-    if (model->shard_data[shard] &&
+-        t.abs_offset >= model->shard_offset[shard] &&
+-        t.abs_offset - model->shard_offset[shard] <= model->shard_size[shard] &&
+-        t.bytes <= model->shard_size[shard] -
++    if (shard >= model->n_shards || shard >= DS41_MAX_SHARDS) {
++      if (error) *error = "tensor lies outside the loaded shards";
++      return false;
++    }
++    if (t.abs_offset < model->shard_offset[shard] ||
++        t.abs_offset - model->shard_offset[shard] >
++            model->shard_size[shard] ||
++        t.bytes > model->shard_size[shard] -
+                        (t.abs_offset - model->shard_offset[shard])) {
+-      const uint8_t* data = ds41_model_bytes(model, t.abs_offset);
+-      const uint64_t first = std::min<uint64_t>(t.bytes, 64);
+-      mix_bytes(data, static_cast<size_t>(first));
+-      if (t.bytes > first) {
+-        const uint64_t last = std::min<uint64_t>(t.bytes - first, 64);
+-        mix_bytes(data + t.bytes - last, static_cast<size_t>(last));
+-      }
+-    } else if (gufo::platform::FileValid(model->shard_fd[shard]) &&
+-               t.abs_offset >= model->shard_offset[shard] &&
+-               t.bytes <= model->shard_size[shard] -
+-                            (t.abs_offset - model->shard_offset[shard])) {
+-      const uint64_t off = t.abs_offset - model->shard_offset[shard];
+-      const uint64_t first = std::min<uint64_t>(t.bytes, 64);
+-      mix_file_sample(model->shard_fd[shard], off, first);
+-      if (t.bytes > first) {
+-        const uint64_t last = std::min<uint64_t>(t.bytes - first, 64);
+-        mix_file_sample(model->shard_fd[shard], off + t.bytes - last, last);
++      if (error)
++        *error = "truncated shard or tensor span outside bound for " +
++                 std::string(t.name.ptr, static_cast<size_t>(t.name.len));
++      return false;
++    }
++    const uint64_t rel = t.abs_offset - model->shard_offset[shard];
++    const std::string_view name(t.name.ptr, static_cast<size_t>(t.name.len));
++    if (IsExl3ReplacedOrSeparateTensor(name)) continue;
++    if (model->shard_data[shard]) {
++      hash.MixBytes(ds41_model_bytes(model, t.abs_offset),
++                    static_cast<size_t>(t.bytes));
++      continue;
++    }
++    if (!gufo::platform::FileValid(model->shard_fd[shard])) {
++      if (error)
++        *error = "no data or file handle for shard " +
++                 std::to_string(shard);
++      return false;
++    }
++    uint64_t done = 0;
++    while (done < t.bytes) {
++      const size_t want = static_cast<size_t>(
++          std::min<uint64_t>(t.bytes - done, buffer.size()));
++      const size_t got = gufo::platform::ReadFileAt(
++          model->shard_fd[shard], buffer.data(), want, rel + done);
++      if (got == 0) {
++        if (error)
++          *error = "short read of tensor " + std::string(name);
++        return false;
+       }
++      hash.MixBytes(buffer.data(), got);
++      done += got;
+     }
+   }
+-  return h;
++  if (identity) *identity = hash.h;
++  return true;
+ }
+
+ /* Blend the persisted hotness ranking into the built-in prior: one observed
+@@ -323,7 +364,15 @@
+ bool ds41_exl3_check_gguf_identity(const ds41_model* model,
+                                    const ds41_weights* weights,
+                                    uint64_t* identity_out) {
+-  const uint64_t gguf_identity = model_fingerprint(model, weights, nullptr);
++  uint64_t gguf_identity = 0;
++  std::string fingerprint_error;
++  if (!ModelFingerprint(model, weights, &gguf_identity,
++                        &fingerprint_error)) {
++    fprintf(stderr, "ds41: cannot compute GGUF content identity: %s\n",
++            fingerprint_error.c_str());
++    if (identity_out) *identity_out = 0;
++    return false;
++  }
+   if (identity_out) *identity_out = gguf_identity;
+   uint64_t expected = kDefaultExl3GgufIdentity;
+   if (const char* pin = std::getenv("DS41_EXL3_GGUF_FINGERPRINT");
+@@ -548,8 +597,14 @@
+               "ranking\n",
+               histogram_path);
+   }
+-  const uint64_t fingerprint =
+-      model_fingerprint(model, weights, engram_path);
++  uint64_t fingerprint = 0;
++  std::string fingerprint_error;
++  if (!ModelFingerprint(model, weights, &fingerprint,
++                        &fingerprint_error)) {
++    fprintf(stderr, "ds41: cannot compute GGUF content identity: %s\n",
++            fingerprint_error.c_str());
++    return nullptr;
++  }
+   policy.hotness_fingerprint = fingerprint;
+   if (hotness_path && *hotness_path) {
+     policy.hotness_path = hotness_path;
+@@ -654,8 +709,8 @@
+     if (!warned) {
+       warned = true;
+       fprintf(stderr,
+-              "ds41: EXL3 routed-expert inference is not wired yet; the GGUF "
+-              "prepare path refuses an EXL3 store\n");
++              "ds41: the GGUF expert-store prepare path refuses an EXL3 "
++              "store; use ds41_expert_store_prepare_exl3()\n");
+     }
+     return false;
+   }
+diff -ruN a/src/models/deepseek41flash/runtime/model_data.cpp b/src/models/deepseek41flash/runtime/model_data.cpp
+--- a/src/models/deepseek41flash/runtime/model_data.cpp	2026-12-23 18:03:29.362584553 -0600
++++ b/src/models/deepseek41flash/runtime/model_data.cpp	2026-12-23 18:04:29.262736543 -0600
+@@ -31,6 +31,7 @@
+ #include "../kernels/rocm/resident_api.h"
+ #include "engram_row_cache.h"
+ #include "expert_store.h"
++#include "exl3_env.h"
+ #include "exl3_manifest.h"
+ #include "model.h"
+ #include "model_data_internal.h"
+@@ -1980,6 +1981,13 @@
+             DS41_MAX_PREFILL_BATCH);
+     return 1;
+   }
++  {
++    std::string env_error;
++    if (!ds41::ValidateExl3Env(&env_error)) {
++      fprintf(stderr, "ds41: %s\n", env_error.c_str());
++      return 1;
++    }
++  }
+   static std::mutex load_mutex;
+   const std::lock_guard lock(load_mutex);
+   if (g_ds41_lock.valid()) {
+diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deepseek41flash/runtime/v41_decode.cpp
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 18:03:29.386554435 -0600
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-23 18:10:45.849798170 -0600
+@@ -32,6 +32,7 @@
+ #include "ds41_v41.h"
+ #include "engram_row_cache.h"
+ #include "expert_store.h"
++#include "exl3_env.h"
+ #include "mmq/ds41_mmq.h"
+ #include "model.h"
+ #include "model_data_internal.h"
+@@ -69,11 +70,13 @@
+  * expert cache; prompts above it simply take more wide passes. */
+ uint64_t wide_prefill_cap_rows() {
+   static const uint64_t rows = [] {
+-    const char* e = std::getenv("DS41_WIDE_PREFILL_ROWS");
+-    long v = e ? std::strtol(e, nullptr, 10) : DS41_WIDE_PREFILL_BATCH;
+-    if (v < DS41_DEFAULT_PREFILL_BATCH) v = DS41_DEFAULT_PREFILL_BATCH;
+-    if (v > DS41_WIDE_PREFILL_BATCH) v = DS41_WIDE_PREFILL_BATCH;
+-    return static_cast<uint64_t>(v / 16 * 16);
++    std::uint32_t value = 0;
++    std::string error;
++    if (!ds41::ReadWidePrefillRowsEnv(&value, &error)) {
++      std::fprintf(stderr, "ds41: %s\n", error.c_str());
++      return static_cast<uint64_t>(DS41_WIDE_PREFILL_BATCH);
++    }
++    return static_cast<uint64_t>(value);
+   }();
+   return rows;
+ }
+@@ -84,8 +87,13 @@
+  * stay at the narrow batch size and run over row slices. */
+ bool wide_split_enabled() {
+   static const bool on = [] {
+-    const char* e = std::getenv("DS41_WIDE_SPLIT");
+-    return e && e[0] == '1';
++    bool value = false;
++    std::string error;
++    if (!ds41::ReadWideSplitEnv(&value, &error)) {
++      std::fprintf(stderr, "ds41: %s\n", error.c_str());
++      return false;
++    }
++    return value;
+   }();
+   return on;
+ }
+@@ -157,11 +165,13 @@
+ }
+ uint32_t exl3_chunk_rows() {
+   static const uint32_t rows = [] {
+-    const char* e = std::getenv("DS41_EXL3_CHUNK_ROWS");
+-    long v = e ? std::strtol(e, nullptr, 10) : kExl3ChunkRows;
+-    if (v < 16) v = 16;
+-    if (v > kExl3ChunkRows) v = kExl3ChunkRows;
+-    return static_cast<uint32_t>(v);
++    std::uint32_t value = 0;
++    std::string error;
++    if (!ds41::ReadExl3ChunkRowsEnv(&value, &error)) {
++      std::fprintf(stderr, "ds41: %s\n", error.c_str());
++      return kExl3ChunkRows;
++    }
++    return value;
+   }();
+   return rows;
+ }
+@@ -170,10 +180,13 @@
+  * active expert). */
+ int exl3_tile_height_override() {
+   static const int height = [] {
+-    const char* e = std::getenv("DS41_EXL3_TILE_HEIGHT");
+-    if (!e) return 0;
+-    const long v = std::strtol(e, nullptr, 10);
+-    return v == 32 || v == 128 ? static_cast<int>(v) : 0;
++    int value = 0;
++    std::string error;
++    if (!ds41::ReadExl3TileHeightEnv(&value, &error)) {
++      std::fprintf(stderr, "ds41: %s\n", error.c_str());
++      return 0;
++    }
++    return value;
+   }();
+   return height;
+ }
+@@ -1103,6 +1116,7 @@
+    * where eval_rows leaves them on the host (null: not wanted). */
+   int32_t* row_argmax = nullptr;
+   int32_t* argmax_out = nullptr;
++  uint32_t argmax_offset = 0;
+   /* Streamed-expert prefetch (expert_store.h): the next layer's router is
+    * evaluated one layer early on this layer's FFN input, and the store's
+    * thread submits a background read when each prediction's ids land. The
+@@ -2769,12 +2783,10 @@
+               (uint32_t)s_up, /*is_down=*/0, round_bf16 ? 1 : 0,
+               d->exl3_part_a, d->exl3_part_b) != 0)
+         return false;
+-      if (ds41_v41_swiglu(d->exl3_part_a, d->exl3_part_b, weights, mid_dst,
+-                          slots, ff, kSwigluLimit) != 0)
+-        return false;
+-      if (ds41_v41_exl3_moe_in_transform(
+-              mid_dst, table, descs, ids, slots, (uint32_t)used, ff,
+-              /*is_down=*/1, d->exl3_xh_a, nullptr) != 0)
++      if (ds41_v41_exl3_moe_verify_swiglu(
++              d->exl3_part_a, d->exl3_part_b, weights, table, descs, ids,
++              slots, ff, kSwigluLimit, round_bf16 ? 1 : 0, d->exl3_xh_a,
++              use_mid6 ? mid_dst : nullptr) != 0)
+         return false;
+       const int s_dn = ds41::exl3::Dsv41MoeProjectionSplits(
+           ff, dim_out, (int)slots, d->exl3_part_cap, true);
+@@ -2830,12 +2842,10 @@
+             (uint32_t)s_up, /*is_down=*/0, round_bf16 ? 1 : 0,
+             d->exl3_part_a, d->exl3_part_b) != 0)
+       return false;
+-    if (ds41_v41_swiglu(d->exl3_part_a, d->exl3_part_b, weights, mid_dst,
+-                        slots, ff, kSwigluLimit) != 0)
+-      return false;
+-    if (ds41_v41_exl3_moe_in_transform(
+-            mid_dst, table, descs, ids, slots, (uint32_t)used, ff,
+-            /*is_down=*/1, d->exl3_xh_a, nullptr) != 0)
++    if (ds41_v41_exl3_moe_verify_swiglu(
++            d->exl3_part_a, d->exl3_part_b, weights, table, descs, ids,
++            slots, ff, kSwigluLimit, round_bf16 ? 1 : 0, d->exl3_xh_a,
++            use_mid6 ? mid_dst : nullptr) != 0)
+       return false;
+     int s_dn = 1;
+     if (use_fast) {
+@@ -5568,10 +5578,12 @@
+       if (ok && !d->argmax_out) ok = lora_read_status(d, lr);
+     }
+     if (ok && d->argmax_out) {
+-      ok = hipMemcpy(d->argmax_out, d->row_argmax, logit_rows * sizeof(int32_t),
++      int32_t* argmax_dst = d->argmax_out + d->argmax_offset;
++      ok = hipMemcpy(argmax_dst, d->row_argmax,
++                     logit_rows * sizeof(int32_t),
+                      hipMemcpyDeviceToHost) == hipSuccess;
+       if (ok && d->lora &&
+-          std::any_of(d->argmax_out, d->argmax_out + logit_rows,
++          std::any_of(argmax_dst, argmax_dst + logit_rows,
+                       [](int32_t id) { return id < 0; })) {
+         d->lora_nonfinite = true;
+         ok = false;
+@@ -5845,7 +5857,7 @@
+     /* block() leaves this layer's FFN pre-mix in pre[prev]. */
+     ok = ok && block(d, il, prev, prev ^ 1, rows, nullptr, &mixed,
+                      next_layer(d, il, skip != 0));
+-    if (ok && layer_fn) {
++    if (ok && layer_fn && rows > 0) {
+       ok = hipMemcpy(d->host_h.data(), d->h + (rows - 1) * hd,
+                      hd * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess &&
+            hipMemcpy(d->host_ids.data(),
+@@ -5949,6 +5961,7 @@
+               uint32_t keep_from, float* logits, uint32_t logit_rows,
+               ds41_decoder_layer_fn layer_fn, void* ctx) {
+   if (!d) return 1;
++  d->argmax_offset = 0;
+   sync_views(d);
+   const SharedActivations& sh = *d->shared;
+   if (!sh.split || n <= sh.narrow.capacity ||
+@@ -5978,18 +5991,23 @@
+     const uint32_t slice_end = slice_pos + m;
+     float* slice_logits = nullptr;
+     uint32_t slice_logit_rows = 0;
++    uint32_t slice_argmax_offset = 0;
+     if (logit_rows && slice_end > out_start) {
+       const uint32_t begin = std::max(slice_kept_start, out_start);
+       if (slice_end > begin) {
+         slice_logit_rows = slice_end - begin;
++        slice_argmax_offset = begin - out_start;
+         if (logits)
+           slice_logits = logits +
+                          static_cast<size_t>(begin - out_start) * DS41_N_VOCAB;
+       }
+     }
++    const bool last_slice = off + m >= n;
++    d->argmax_offset = slice_argmax_offset;
+     const int rc = eval_rows_inner(d, tokens + off, m, keep_from,
+                                    slice_logits, slice_logit_rows,
+-                                   layer_fn, ctx);
++                                   last_slice ? layer_fn : nullptr, ctx);
++    d->argmax_offset = 0;
+     if (rc != 0) return rc;
+     off += m;
+   }
+diff -ruN a/src/models/deepseek41flash/tests/exl3_format_test.cpp b/src/models/deepseek41flash/tests/exl3_format_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_format_test.cpp	2026-12-23 18:03:29.352929646 -0600
++++ b/src/models/deepseek41flash/tests/exl3_format_test.cpp	2026-12-23 18:29:52.304236346 -0600
+@@ -2,6 +2,7 @@
+ // No GPU or model is required; the real Mia layer-0 expert-0 check runs when
+ // the source shard is present (DS41_EXL3_MIA_ROOT or the local default) and
+ // otherwise the test exits 77 (ctest SKIP_RETURN_CODE).
++#include "runtime/exl3_env.h"
+ #include "runtime/exl3_format.h"
+
+ #include <gufo/ext/json.hpp>
+@@ -698,6 +699,61 @@
+   return true;
+ }
+
++void TestExl3EnvParsing() {
++  const char* saved_chunk = std::getenv("DS41_EXL3_CHUNK_ROWS");
++  const char* saved_height = std::getenv("DS41_EXL3_TILE_HEIGHT");
++  const char* saved_split = std::getenv("DS41_WIDE_SPLIT");
++  const std::string chunk = saved_chunk ? saved_chunk : "";
++  const std::string height = saved_height ? saved_height : "";
++  const std::string split = saved_split ? saved_split : "";
++  const bool had_chunk = saved_chunk != nullptr;
++  const bool had_height = saved_height != nullptr;
++  const bool had_split = saved_split != nullptr;
++  auto restore = [&] {
++    if (had_chunk) setenv("DS41_EXL3_CHUNK_ROWS", chunk.c_str(), 1);
++    else unsetenv("DS41_EXL3_CHUNK_ROWS");
++    if (had_height) setenv("DS41_EXL3_TILE_HEIGHT", height.c_str(), 1);
++    else unsetenv("DS41_EXL3_TILE_HEIGHT");
++    if (had_split) setenv("DS41_WIDE_SPLIT", split.c_str(), 1);
++    else unsetenv("DS41_WIDE_SPLIT");
++  };
++  unsetenv("DS41_EXL3_CHUNK_ROWS");
++  unsetenv("DS41_EXL3_TILE_HEIGHT");
++  unsetenv("DS41_WIDE_SPLIT");
++  std::string error;
++  std::uint32_t rows = 0;
++  int tile_height = -1;
++  bool wide_split = true;
++  Expect(ds41::ReadExl3ChunkRowsEnv(&rows, &error) && rows == 9216,
++         "EXL3 chunk rows default 9216");
++  Expect(ds41::ReadExl3TileHeightEnv(&tile_height, &error) &&
++             tile_height == 0,
++         "EXL3 tile height default host policy");
++  Expect(ds41::ReadWideSplitEnv(&wide_split, &error) && !wide_split,
++         "EXL3 wide split default off");
++  setenv("DS41_EXL3_CHUNK_ROWS", "2048junk", 1);
++  Expect(!ds41::ReadExl3ChunkRowsEnv(&rows, &error),
++         "EXL3 chunk rows rejects trailing junk");
++  setenv("DS41_EXL3_CHUNK_ROWS", "99999", 1);
++  Expect(ds41::ReadExl3ChunkRowsEnv(&rows, &error) && rows == 9216,
++         "EXL3 chunk rows clamps valid range");
++  setenv("DS41_EXL3_TILE_HEIGHT", "64", 1);
++  Expect(!ds41::ReadExl3TileHeightEnv(&tile_height, &error),
++         "EXL3 tile height rejects malformed values");
++  setenv("DS41_EXL3_TILE_HEIGHT", "32", 1);
++  Expect(ds41::ReadExl3TileHeightEnv(&tile_height, &error) &&
++             tile_height == 32,
++         "EXL3 tile height accepts 32");
++  setenv("DS41_WIDE_SPLIT", "1", 1);
++  Expect(ds41::ReadWideSplitEnv(&wide_split, &error) && wide_split,
++         "EXL3 wide split accepts 1");
++  setenv("DS41_WIDE_SPLIT", "yes", 1);
++  Expect(!ds41::ReadWideSplitEnv(&wide_split, &error),
++         "EXL3 wide split rejects malformed values");
++  restore();
++  error.clear();
++}
++
+ }  // namespace
+
+ int main() {
+@@ -707,6 +763,7 @@
+   TestHadamardAndRounding();
+   TestSyntheticMatvec();
+   TestHostDispatchPolicy();
++  TestExl3EnvParsing();
+   bool skipped = false;
+   TestRealMiaLayer0Expert0(&skipped);
+   if (failures != 0) {
+diff -ruN a/src/models/deepseek41flash/tests/exl3_manifest_test.cpp b/src/models/deepseek41flash/tests/exl3_manifest_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_manifest_test.cpp	2026-12-23 18:03:29.357304186 -0600
++++ b/src/models/deepseek41flash/tests/exl3_manifest_test.cpp	2026-12-23 18:29:30.988126332 -0600
+@@ -567,6 +567,54 @@
+   RemoveTree(dir);
+ }
+
++void TestGenerationPointer() {
++  const SynthGeometry geom;
++  const SynthSidecar sidecar = BuildSynth(geom);
++  const std::string root = TempRoot();
++  const std::string gens = root + "/generations";
++  const std::string gen = gens + "/gen1";
++  Expect(::mkdir(gens.c_str(), 0700) == 0, "create generations dir");
++  Expect(::mkdir(gen.c_str(), 0700) == 0, "create generation dir");
++  WriteFile(gen + "/manifest.tsv", sidecar.tsv);
++  WriteBin(gen + "/experts.bin", sidecar.bin_bytes);
++  const std::string sidecar_id = gufo::crypto::Sha256Hex(
++      std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(sidecar.tsv.data()),
++                               sidecar.tsv.size()));
++  const std::string pointer =
++      "# DeepRiver EXL3 sidecar generation v1\n"
++      "format=deepriver-exl3-generation-v1\n"
++      "generation=gen1\n"
++      "sidecar_id=" + sidecar_id + "\n"
++      "bin_sha256=" + std::string(64, 'b') + "\n"
++      "bin_bytes=" + std::to_string(sidecar.bin_bytes) + "\n";
++  WriteFile(root + "/CURRENT", pointer);
++  Exl3ManifestOptions options = SynthOptions(root, geom);
++  options.expected_sidecar_id = sidecar_id;
++  {
++    const Exl3Manifest manifest = LoadExl3Manifest(options);
++    Expect(manifest.generation == "gen1",
++           "generation pointer binds manifest to generation");
++    std::string error;
++    gufo::platform::PlatformFile file =
++        OpenValidatedExl3Bin(manifest, root, &error);
++    Expect(gufo::platform::FileValid(file),
++           "generation experts.bin reopens with matching identity");
++    if (gufo::platform::FileValid(file))
++      gufo::platform::CloseFile(file);
++  }
++  WriteFile(root + "/CURRENT",
++            pointer.substr(0, pointer.find("bin_bytes=")) +
++                "bin_bytes=" + std::to_string(sidecar.bin_bytes + 1) + "\n");
++  ExpectThrows([&] { LoadExl3Manifest(options); }, "sidecar changed",
++               "mismatched CURRENT bin_bytes fails closed");
++  ::unlink((gen + "/manifest.tsv").c_str());
++  ::unlink((gen + "/experts.bin").c_str());
++  ::unlink((root + "/CURRENT").c_str());
++  ::rmdir(gen.c_str());
++  ::rmdir(gens.c_str());
++  ::rmdir(root.c_str());
++}
++
+ void TestRealMiaLayer0() {
+   const char* env = std::getenv("DS41_EXL3_SIDECAR_DIR");
+   const std::string dir =
+@@ -626,6 +674,7 @@
+ int main() {
+   TestSyntheticValid();
+   TestSyntheticRejections();
++  TestGenerationPointer();
+   TestRealMiaLayer0();
+   if (failures != 0) {
+     std::fprintf(stderr, "exl3_manifest_test: %d failure(s)\n", failures);
+diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deepseek41flash/tests/exl3_moe_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-23 18:03:29.381861325 -0600
++++ b/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-23 18:30:15.920525441 -0600
+@@ -1733,7 +1733,8 @@
+                       const std::vector<int32_t>& ids, int topk,
+                       int uniform_width, bool round_bf16,
+                       int height_override, bool check_mid,
+-                      const std::string& tag) -> bool {
++                      const std::string& tag,
++                      int project_height_override = 0) -> bool {
+     const int slots = static_cast<int>(ids.size());
+     if (slots == 0 || slots % topk != 0) {
+       Check(false, tag + ": invalid slots");
+@@ -1745,6 +1746,8 @@
+         height_override > 0
+             ? height_override
+             : Dsv41RouteHeightFor(true, slots, n_experts);
++    const int project_height =
++        project_height_override > 0 ? project_height_override : height;
+     const uint32_t capacity = static_cast<uint32_t>(
+         Dsv41RouteTileCapacity(slots, n_experts, height));
+     DeviceLayer layer;
+@@ -1824,13 +1827,15 @@
+         layer.table(), layer.descs(), d_xh_a, d_xh_b, d_down);
+     Check(rc == 0, tag + ": pack_up launch");
+     rc = ds41_v41_exl3_moe_grouped_project(
+-        uniform_width, static_cast<uint32_t>(height), 0, round_bf16 ? 1 : 0,
++        uniform_width, static_cast<uint32_t>(project_height), 0,
++        round_bf16 ? 1 : 0,
+         layer.table(), layer.descs(), d_tasks, d_order, d_xh_a,
+         static_cast<uint32_t>(slots), static_cast<uint32_t>(hidden),
+         static_cast<uint32_t>(inter), capacity, d_part_a);
+     Check(rc == 0, tag + ": project gate launch");
+     rc = ds41_v41_exl3_moe_grouped_project(
+-        uniform_width, static_cast<uint32_t>(height), 1, round_bf16 ? 1 : 0,
++        uniform_width, static_cast<uint32_t>(project_height), 1,
++        round_bf16 ? 1 : 0,
+         layer.table(), layer.descs(), d_tasks, d_order, d_xh_b,
+         static_cast<uint32_t>(slots), static_cast<uint32_t>(hidden),
+         static_cast<uint32_t>(inter), capacity, d_part_b);
+@@ -1841,9 +1846,9 @@
+         round_bf16 ? 1 : 0, layer.table(), layer.descs(), d_xh_a, d_mid);
+     Check(rc == 0, tag + ": pack_down launch");
+     rc = ds41_v41_exl3_moe_grouped_project(
+-        uniform_width, static_cast<uint32_t>(height), 2, round_bf16 ? 1 : 0,
+-        layer.table(), layer.descs(), d_tasks, d_order, d_xh_a,
+-        static_cast<uint32_t>(slots), static_cast<uint32_t>(inter),
++        uniform_width, static_cast<uint32_t>(project_height), 2,
++        round_bf16 ? 1 : 0, layer.table(), layer.descs(), d_tasks, d_order,
++        d_xh_a, static_cast<uint32_t>(slots), static_cast<uint32_t>(inter),
+         static_cast<uint32_t>(hidden), capacity, d_down);
+     Check(rc == 0, tag + ": project down launch");
+
+@@ -2007,6 +2012,10 @@
+     }
+     run_case(mixed, ids, topk, 0, false, 0, true, "grouped mixed rows63 fp32");
+     run_case(mixed, ids, topk, 0, true, 0, true, "grouped mixed rows63 bf16");
++    // Mismatched height: group with 128-row buckets but project with the
++    // 32-row height; 33..128-row buckets must still be processed.
++    run_case(mixed, ids, topk, 0, false, 128, true,
++             "grouped mixed height128 project32", 32);
+     // Explicit height 32 on a 17-row batch to exercise the split path there.
+     const int small_rows = 17, small_slots = small_rows * topk;
+     std::vector<int32_t> small(static_cast<size_t>(small_slots));
+@@ -2063,6 +2072,9 @@
+         Check(ds41_v41_exl3_moe_group_routes(
+                   d_ids, 0, 1, d_tasks, d_order, 8, 32) != 0,
+               "grouped rejects zero slots");
++        Check(ds41_v41_exl3_moe_group_routes(
++                  d_ids, slots, 385, d_tasks, d_order, 8, 32) != 0,
++              "grouped rejects expert count above the 384 table");
+         Check(ds41_v41_exl3_moe_pack_up(
+                   d_ids, d_order, d_out, slots, 0, hidden, layer.table(),
+                   layer.descs(), d_xh, d_xh, nullptr) != 0,
+diff -ruN a/src/models/deepseek41flash/tests/expert_store_test.cpp b/src/models/deepseek41flash/tests/expert_store_test.cpp
+--- a/src/models/deepseek41flash/tests/expert_store_test.cpp	2026-12-23 18:03:29.363222334 -0600
++++ b/src/models/deepseek41flash/tests/expert_store_test.cpp	2026-12-23 18:16:31.365067191 -0600
+@@ -10,6 +10,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <cstdlib>
++#include <string>
+ #include <vector>
+
+ #include "runtime/model_data_internal.h"
+@@ -34,6 +35,8 @@
+   ds41_model model{};
+   ds41_weights weights{};
+   std::array<std::array<ds41_tensor, 3>, DS41_N_LAYER> tensors{};
++  std::array<std::array<std::string, 3>, DS41_N_LAYER> names{};
++  std::vector<ds41_tensor> model_tensors;
+   std::array<int, 2> fds{-1, -1};
+   bool ok = true;
+
+@@ -79,6 +82,20 @@
+     }
+     model.shard_size[0] = offsets[0];
+     model.shard_size[1] = offsets[1];
++    if (ok) {
++      model_tensors.reserve(DS41_N_LAYER * 3);
++      for (uint32_t layer = 0; layer < DS41_N_LAYER; ++layer) {
++        for (uint32_t p = 0; p < 3; ++p) {
++          names[layer][p] = "fixture.tensor." + std::to_string(layer) + "." +
++                            std::to_string(p);
++          tensors[layer][p].name = {names[layer][p].data(),
++                                    names[layer][p].size()};
++          model_tensors.push_back(tensors[layer][p]);
++        }
++      }
++      model.tensors = model_tensors.data();
++      model.n_tensors = model_tensors.size();
++    }
+   }
+
+   ~Fixture() {
+@@ -131,15 +148,24 @@
+   if (!ds41_exl3_check_gguf_identity(&a.model, &a.weights, &id_a2) ||
+       id_a2 != id_a)
+     return false;
+-  // Same geometry and path-independent identity, but changed shard bytes.
++  // Same geometry, but changed bytes in the interior of a used tensor (not
++  // the old head/tail probe windows) must change the identity.
+   uint8_t byte = 0;
+-  if (pread(b.fds[0], &byte, 1, 0) != 1) return false;
++  constexpr off_t kInterior = 64 + 200;
++  if (pread(b.fds[0], &byte, 1, kInterior) != 1) return false;
+   byte ^= 0x5a;
+-  if (pwrite(b.fds[0], &byte, 1, 0) != 1) return false;
++  if (pwrite(b.fds[0], &byte, 1, kInterior) != 1) return false;
+   const bool b_rejected =
+       !ds41_exl3_check_gguf_identity(&b.model, &b.weights, &id_b);
++  // Truncated shard metadata/span fails closed too.
++  ds41_model truncated = b.model;
++  truncated.shard_size[0] -= 1;
++  uint64_t id_truncated = 0;
++  const bool trunc_rejected =
++      !ds41_exl3_check_gguf_identity(&truncated, &b.weights, &id_truncated);
+   unsetenv("DS41_EXL3_GGUF_FINGERPRINT");
+-  return b_rejected && id_b != id_a;
++  return b_rejected && id_b != id_a && trunc_rejected &&
++         id_truncated == 0;
+ }
+ }  // namespace
+
+diff -ruN a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_stream/store.cpp
+--- a/src/runtime/hip/expert_stream/store.cpp	2026-12-23 18:03:29.363658225 -0600
++++ b/src/runtime/hip/expert_stream/store.cpp	2026-12-23 18:10:52.209860278 -0600
+@@ -809,6 +809,18 @@
+   std::atomic<uint64_t> orphaned_{0};
+ };
+
++struct OwnedFileGuard {
++  platform::PlatformFile file = platform::kInvalidFile;
++  ~OwnedFileGuard() {
++    if (platform::FileValid(file)) platform::CloseFile(file);
++  }
++  platform::PlatformFile Release() {
++    const platform::PlatformFile released = file;
++    file = platform::kInvalidFile;
++    return released;
++  }
++};
++
+ }  // namespace
+
+ struct Store::Impl {
+@@ -1676,7 +1688,18 @@
+   store->record_mode = record_mode;
+   if (record_mode)
+     store->records = layout.records;
+-  store->split_rows = layout.max_batch_tokens * layout.top_k;
++  {
++    const uint64_t split_rows64 =
++        static_cast<uint64_t>(layout.max_batch_tokens) * layout.top_k;
++    if (split_rows64 > UINT32_MAX ||
++        split_rows64 > SIZE_MAX / (2 * sizeof(int32_t))) {
++      gufo::server::Logger::LogFormatted(
++          gufo::server::LogLevel::kError, tag,
++          "invalid streamed expert split layout (rows overflow)");
++      return nullptr;
++    }
++    store->split_rows = static_cast<uint32_t>(split_rows64);
++  }
+   store->source.resize(n_layer);
+   store->tail.resize(n_layer);
+   store->clock.assign(n_layer, 0);
+@@ -1724,8 +1747,9 @@
+     const platform::PlatformFile handle =
+         platform::ReopenRandomReadFile(file, direct);
+     if (platform::FileValid(handle)) {
++      OwnedFileGuard guard{handle};
++      store->owned_files.push_back(guard.Release());
+       (direct ? to.direct : to.file) = handle;
+-      store->owned_files.push_back(handle);
+     }
+     reopened.emplace_back(file, to);
+     return to;
+@@ -1837,11 +1861,14 @@
+   for (uint32_t p = 0; p < store->n_pieces && ok; ++p)
+     std::fill_n(store->table_host[p], uint64_t{n_layer} * store->table_stride,
+                 nullptr);
+-  if (ok)
+-    ok = hipMalloc(reinterpret_cast<void**>(&store->split),
+-                   2 * store->split_rows * sizeof(int32_t)) == hipSuccess &&
++  if (ok) {
++    const size_t split_bytes =
++        static_cast<size_t>(2) * store->split_rows * sizeof(int32_t);
++    ok = hipMalloc(reinterpret_cast<void**>(&store->split), split_bytes) ==
++             hipSuccess &&
+          hipHostMalloc(reinterpret_cast<void**>(&store->split_host),
+-                       2 * store->split_rows * sizeof(int32_t)) == hipSuccess;
++                       split_bytes) == hipSuccess;
++  }
+   if (!ok) {
+     gufo::server::Logger::LogFormatted(
+         gufo::server::LogLevel::kError, tag,
+@@ -1928,9 +1955,11 @@
+     return false;
+   };
+   std::string error;
+-  const platform::PlatformFile tails = platform::OpenReadFile(path, &error);
+-  if (!platform::FileValid(tails))
++  OwnedFileGuard tails_guard;
++  tails_guard.file = platform::OpenReadFile(path, &error);
++  if (!platform::FileValid(tails_guard.file))
+     return fail(error.c_str());
++  const platform::PlatformFile tails = tails_guard.file;
+   std::vector<uint8_t> header(kTailHeader);
+   std::vector<std::array<TailSource, kMaxPieces>> tail(n_layer);
+   bool ok = read_all(tails, header.data(), header.size(), 0);
+@@ -1939,7 +1968,6 @@
+       read_le<uint32_t>(h + 8) != kTailVersion ||
+       read_le<uint32_t>(h + 12) != n_layer ||
+       read_le<uint32_t>(h + 16) != store->n_expert) {
+-    platform::CloseFile(tails);
+     return fail("not a tails file for this model layout");
+   }
+   const uint32_t head_ppm = read_le<uint32_t>(h + 20);
+@@ -1991,10 +2019,8 @@
+   const std::optional<uint64_t> tails_size = platform::FileSizeBytes(tails);
+   if (ok && (!tails_size || *tails_size < end))
+     ok = false;
+-  if (!ok) {
+-    platform::CloseFile(tails);
++  if (!ok)
+     return fail("it does not match this model's expert tensors; rebuild it");
+-  }
+   /* Spot check: the tails of a few experts equal the model's bytes. */
+   std::vector<uint8_t> a, b;
+   for (const auto [l, e] : {std::pair<uint32_t, uint32_t>{0, 0},
+@@ -2011,19 +2037,52 @@
+            read_all(tails, b.data(), n, t.first + (uint64_t)e * t.stride) &&
+            a == b;
+     }
+-  if (!ok) {
+-    platform::CloseFile(tails);
++  if (!ok)
+     return fail("its bytes differ from the model's; rebuild it");
+-  }
+   bool direct = false;
+-  const platform::PlatformFile reopened =
+-      platform::ReopenRandomReadFile(tails, direct);
+-  store->tail_file = tails;
+-  store->owned_files.push_back(tails);
+-  if (platform::FileValid(reopened)) {
+-    (direct ? store->tail_direct : store->tail_file) = reopened;
+-    store->owned_files.push_back(reopened);
++  OwnedFileGuard reopened_guard;
++  reopened_guard.file = platform::ReopenRandomReadFile(tails, direct);
++  platform::PlatformFile new_tail_file = tails;
++  platform::PlatformFile new_tail_direct = platform::kInvalidFile;
++  bool keep_tails = true;
++  if (platform::FileValid(reopened_guard.file)) {
++    if (direct) {
++      new_tail_direct = reopened_guard.file;
++    } else {
++      new_tail_file = reopened_guard.file;
++      keep_tails = false;
++    }
+   }
++  try {
++    store->owned_files.reserve(store->owned_files.size() + 2);
++  } catch (...) {
++    return fail("out of memory tracking the tails file");
++  }
++  if (keep_tails) store->owned_files.push_back(tails_guard.Release());
++  if (platform::FileValid(reopened_guard.file))
++    store->owned_files.push_back(reopened_guard.Release());
++  // Commit the new pair only after both handles are owned, then close any
++  // previous tails pair so repeated attachments cannot mix handles.
++  const auto close_old = [&](platform::PlatformFile file) {
++    if (!platform::FileValid(file)) return;
++    for (auto it = store->owned_files.begin();
++         it != store->owned_files.end(); ++it) {
++      if (*it == file) {
++        store->owned_files.erase(it);
++        break;
++      }
++    }
++    platform::CloseFile(file);
++  };
++  const platform::PlatformFile old_tail_file = store->tail_file;
++  const platform::PlatformFile old_tail_direct = store->tail_direct;
++  if (old_tail_file != new_tail_file) close_old(old_tail_file);
++  if (old_tail_direct != old_tail_file &&
++      old_tail_direct != new_tail_direct &&
++      old_tail_direct != new_tail_file)
++    close_old(old_tail_direct);
++  store->tail_file = new_tail_file;
++  store->tail_direct = new_tail_direct;
+   store->tail = tail;
+   gufo::server::Logger::LogFormatted(gufo::server::LogLevel::kInfo, tag,
+                                      "expert tails %s: %.2f GiB, %.0f%% of "
