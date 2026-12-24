@@ -227,6 +227,84 @@ def resolve_exl3_sidecar(cli: str | None, extra: str | None,
     return (env_value or "").strip()
 
 
+UINT64_MAX = (1 << 64) - 1
+
+
+def parse_decimal_setting(name: str, raw: str | None, fallback: int,
+                          lo: int | None = None,
+                          hi: int | None = None) -> int:
+    if raw is None or str(raw).strip() == "":
+        return fallback
+    text = str(raw).strip()
+    if not text.isascii() or not text.isdigit():
+        raise ValueError(
+            f"invalid {name} value {raw!r} (expected a decimal integer)")
+    if int(text) > UINT64_MAX:
+        raise ValueError(f"invalid {name} value {raw!r} (exceeds 2^64-1)")
+    value = int(text)
+    if lo is not None and value < lo or hi is not None and value > hi:
+        raise ValueError(f"{name} value {value} is outside {lo}..{hi}")
+    return value
+
+
+def parse_prefill_batch(raw: str) -> int:
+    if not raw.isascii() or not raw.isdigit():
+        raise ValueError(
+            f"invalid PREFILL_BATCH value {raw!r} (expected a decimal integer)")
+    if int(raw) > UINT64_MAX:
+        raise ValueError(f"invalid PREFILL_BATCH value {raw!r} (exceeds 2^64-1)")
+    value = int(raw)
+    if value < 16 or value > 4096 or value % 16 != 0:
+        raise ValueError(
+            f"PREFILL_BATCH value {value} must be a multiple of 16 in 16..4096")
+    return value
+
+
+def parse_cache_ram_setting(raw: str | None) -> tuple[str, int | None]:
+    if raw is None:
+        return "auto", None
+    text = str(raw).strip()
+    if text == "":
+        return "auto", None
+    if text.lower() in ("off", "none", "no", "0"):
+        return "disabled", 0
+    if not text.isascii() or not text.isdigit():
+        raise ValueError(
+            f"invalid CACHE_RAM_BYTES value {raw!r} (expected off, none, 0, "
+            "or a decimal byte count)")
+    if int(text) > UINT64_MAX:
+        raise ValueError(
+            f"invalid CACHE_RAM_BYTES value {raw!r} (exceeds 2^64-1)")
+    value = int(text)
+    if value == 0:
+        return "disabled", 0
+    return "explicit", value
+
+
+def parse_expert_cache_setting(raw: str | None) -> int | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    text = str(raw).strip()
+    if not text.isascii() or not text.isdigit():
+        raise ValueError(
+            f"invalid EXPERT_CACHE_BYTES value {raw!r} (expected a decimal "
+            "byte count)")
+    if int(text) > (1 << 63) - 1:
+        raise ValueError(
+            f"invalid EXPERT_CACHE_BYTES value {raw!r} (exceeds 2^63-1)")
+    value = int(text)
+    if value == 0:
+        raise ValueError(
+            "EXPERT_CACHE_BYTES must be positive when set (empty means "
+            "automatic)")
+    return value
+
+
+def disk_cache_enabled_setting(raw: str | None) -> bool:
+    text = "" if raw is None else str(raw).strip()
+    return text.lower() not in ("off", "none", "no", "0")
+
+
 def sidecar_sha256(path: str) -> str:
     """First SHA-256 token from a sidecar (two- or three-field lines)."""
     try:
@@ -305,6 +383,9 @@ def main(argv=None):
     ap.add_argument("--exl3-expert-sidecar", default=None,
                     help="EXL3 routed-expert sidecar directory (also "
                          "EXL3_EXPERT_SIDECAR / DS41_EXL3_SIDECAR)")
+    ap.add_argument("--disable-exl3", "--no-exl3-expert-sidecar",
+                    dest="disable_exl3", action="store_true",
+                    help="force the GGUF lane, ignoring sidecar env/EXTRA_ARGS")
     ap.add_argument("--allow-coexist", action="store_true")
     ap.add_argument("--hash-mode", choices=("none", "sample", "full"), default="none")
     ap.add_argument("--skip-compat", action="store_true")
@@ -322,40 +403,79 @@ def main(argv=None):
         env = merged
 
     def setting(name: str, fallback=None):
-        value = os.environ.get(name)
-        return value if value not in (None, "") else env.get(name, fallback)
+        # scripts/load-config.sh exports every sourced value (set -a), so a
+        # key present on the process environment -- including an explicitly
+        # exported empty overlay value -- wins over the parsed config file.
+        if name in os.environ:
+            return os.environ[name]
+        return env.get(name, fallback)
 
-    # Child tools see the merged configuration environment (process env wins
-    # over config files where nonempty, matching setting()).
+    def setting_or(name: str, fallback):
+        value = setting(name)
+        return fallback if value in (None, "") else value
+
+    # Child tools see the merged configuration environment; an explicitly
+    # exported empty override must win the same way as in start.sh.
     subprocess_env = dict(env)
-    for key, value in os.environ.items():
-        if value != "" or key not in subprocess_env:
-            subprocess_env[key] = value
+    subprocess_env.update(os.environ)
 
-    model_root = args.model_root or setting("MODEL_ROOT")
-    dspark_enabled = setting("DSPARK_ENABLED", "0") == "1"
-    vision_enabled = setting("VISION_ENABLED", "0") == "1"
+    config_problems = []
+    model_root = args.model_root or setting_or("MODEL_ROOT", None)
+    dspark_enabled = setting_or("DSPARK_ENABLED", "0") == "1"
+    vision_enabled = setting_or("VISION_ENABLED", "0") == "1"
     dspark = args.dspark if args.dspark is not None else (
-        setting("DSPARK_MODEL", "") if dspark_enabled else "")
+        setting_or("DSPARK_MODEL", "") if dspark_enabled else "")
     mmproj = args.mmproj if args.mmproj is not None else (
-        setting("MMPROJ_MODEL", "") if vision_enabled else "")
+        setting_or("MMPROJ_MODEL", "") if vision_enabled else "")
     loras = [p for p in (args.lora or []) if p]
     if not loras:
-        raw_lora = setting("DS41_LORA", "")
+        raw_lora = setting_or("DS41_LORA", "")
         if raw_lora and raw_lora.lower() not in ("off", "none", "0"):
             loras = [raw_lora]
-    host = args.host or setting("HOST", "127.0.0.1")
-    port = args.port or int(setting("PORT", "8091"))
-    context = args.context or int(setting("CONTEXT", "1048576"))
-    sessions = args.sessions or int(setting("SESSIONS", "1"))
-    profile = args.profile or setting("MEMORY_PROFILE", "safe")
-    prefill_batch = args.prefill_batch or int(setting("PREFILL_BATCH", "2048"))
-    explicit_cache = args.expert_cache_bytes
-    if explicit_cache is None:
-        raw = setting("EXPERT_CACHE_BYTES", "")
-        explicit_cache = int(raw) if raw and raw.isdigit() else None
-    raw_ram = setting("CACHE_RAM_BYTES", "")
-    cache_ram_bytes = int(raw_ram) if raw_ram.isdigit() else 0
+    host = args.host or setting_or("HOST", "127.0.0.1")
+    try:
+        port_raw = (str(args.port) if args.port is not None
+                    else setting_or("PORT", None))
+        context_raw = (str(args.context) if args.context is not None
+                       else setting_or("CONTEXT", None))
+        sessions_raw = (str(args.sessions) if args.sessions is not None
+                        else setting_or("SESSIONS", None))
+        port = parse_decimal_setting("PORT", port_raw, 8091, 1, 65535)
+        context = parse_decimal_setting("CONTEXT", context_raw,
+                                        32768, 512, 2097152)
+        sessions = parse_decimal_setting("SESSIONS", sessions_raw,
+                                         1, 1, 1024)
+        profile = args.profile or setting_or("MEMORY_PROFILE", "safe")
+        raw_prefill = setting_or("PREFILL_BATCH", "2048")
+        env_prefill = os.environ.get("DS41_PREFILL_BATCH")
+        if env_prefill not in (None, ""):
+            prefill_batch = parse_prefill_batch(env_prefill)
+        elif args.prefill_batch is not None:
+            prefill_batch = parse_prefill_batch(str(args.prefill_batch))
+        else:
+            prefill_batch = parse_prefill_batch(str(raw_prefill))
+        explicit_cache = args.expert_cache_bytes
+        if explicit_cache is not None:
+            if explicit_cache <= 0:
+                raise ValueError(
+                    "EXPERT_CACHE_BYTES must be positive when set (empty "
+                    "means automatic)")
+        else:
+            explicit_cache = parse_expert_cache_setting(
+                setting("EXPERT_CACHE_BYTES", ""))
+        cache_ram_mode, cache_ram_bytes = parse_cache_ram_setting(
+            setting("CACHE_RAM_BYTES", ""))
+    except ValueError as exc:
+        config_problems.append(str(exc))
+        port = args.port if args.port is not None else 8091
+        context = args.context if args.context is not None else 32768
+        sessions = args.sessions if args.sessions is not None else 1
+        profile = args.profile or setting_or("MEMORY_PROFILE", "safe")
+        prefill_batch = args.prefill_batch if args.prefill_batch is not None else 2048
+        explicit_cache = args.expert_cache_bytes
+        cache_ram_mode, cache_ram_bytes = "auto", None
+    disk_cache_enabled = disk_cache_enabled_setting(
+        setting("CACHE_DISK", ""))
     extra_present, extra_exl3, extra_missing = extra_arg_option(
         setting("EXTRA_ARGS", ""), "--exl3-expert-sidecar")
     # Launcher configuration (EXL3_EXPERT_SIDECAR, local overlay or caller
@@ -364,13 +484,20 @@ def main(argv=None):
     if not env_exl3:
         env_exl3 = (setting("DS41_EXL3_SIDECAR", "") or "").strip()
     sidecar_problems = []
+    if args.disable_exl3 and args.exl3_expert_sidecar is not None:
+        sidecar_problems.append(
+            "--disable-exl3 conflicts with --exl3-expert-sidecar")
     if args.exl3_expert_sidecar is not None and not args.exl3_expert_sidecar.strip():
         sidecar_problems.append("--exl3-expert-sidecar must not be empty")
-    if extra_missing:
-        sidecar_problems.append("--exl3-expert-sidecar in EXTRA_ARGS needs a value")
-    elif extra_present and not (extra_exl3 or "").strip():
-        sidecar_problems.append("--exl3-expert-sidecar in EXTRA_ARGS must not be empty")
-    if args.exl3_expert_sidecar is not None:
+    if not args.disable_exl3:
+        if extra_missing:
+            sidecar_problems.append("--exl3-expert-sidecar in EXTRA_ARGS needs a value")
+        elif extra_present and not (extra_exl3 or "").strip():
+            sidecar_problems.append("--exl3-expert-sidecar in EXTRA_ARGS must not be empty")
+    if args.disable_exl3:
+        # Explicit disable wins over environment/config and EXTRA_ARGS.
+        exl3_sidecar = ""
+    elif args.exl3_expert_sidecar is not None:
         exl3_sidecar = args.exl3_expert_sidecar
     elif extra_present:
         exl3_sidecar = extra_exl3 or ""
@@ -378,16 +505,21 @@ def main(argv=None):
         exl3_sidecar = env_exl3
     dspark = dspark if dspark and dspark.lower() not in ("off", "none", "0") else ""
     mmproj = mmproj if mmproj and mmproj.lower() not in ("off", "none", "0") else ""
-    binary = setting("SERVER_BINARY", os.path.join(PROJECT, "bin", "gufo"))
+    binary = setting_or("SERVER_BINARY",
+                        os.path.join(PROJECT, "bin", "gufo"))
 
     report: dict = {"ok": False, "config": {
         "model_root": model_root, "host": host, "port": port,
         "context": context, "sessions": sessions, "profile": profile,
+        "prefill_batch": prefill_batch,
         "dspark": dspark, "mmproj": mmproj, "lora": loras, "binary": binary,
+        "cache_ram_mode": cache_ram_mode,
         "cache_ram_bytes": cache_ram_bytes,
         "cache_disk": setting("CACHE_DISK", ""),
+        "cache_disk_enabled": disk_cache_enabled,
         "exl3_sidecar": exl3_sidecar,
-    }, "problems": list(sidecar_problems), "warnings": [], "notes": []}
+    }, "problems": list(config_problems) + list(sidecar_problems),
+        "warnings": [], "notes": []}
 
     if dspark_enabled and args.dspark is None and not dspark:
         report["problems"].append("DSPARK_ENABLED=1 but DSPARK_MODEL is empty or disabled")
@@ -537,12 +669,11 @@ def main(argv=None):
         budget_args += ["--expert-cache-bytes", str(explicit_cache)]
     if exl3_sidecar:
         budget_args += ["--exl3-expert-sidecar", exl3_sidecar]
-    budget_args += ["--cache-ram-bytes", str(cache_ram_bytes)]
-    if not cache_ram_bytes:
-        report["warnings"].append(
-            "CACHE_RAM_BYTES is empty or not a byte count: the engine will "
-            "auto-size the RAM prompt cache (up to half of free RAM) and the "
-            "expert-cache estimate assumes none")
+    if cache_ram_mode == "explicit":
+        budget_args += ["--cache-ram-bytes", str(cache_ram_bytes)]
+    elif cache_ram_mode == "disabled":
+        budget_args += ["--cache-ram-bytes", "off"]
+    budget_args += ["--disk-cache" if disk_cache_enabled else "--no-disk-cache"]
     code, budget, err = run_json("memory_budget.py", budget_args,
                                  env=subprocess_env)
     report["budget"] = budget
@@ -553,6 +684,9 @@ def main(argv=None):
         report["problems"].extend(budget.get("warnings", ["not enough memory"]))
         return finish(report, args, EXIT_MEMORY)
     report["warnings"].extend(budget.get("warnings", []))
+    budget_ram = (budget.get("budget") or {}).get("ram_cache_bytes")
+    if budget_ram is not None:
+        report["config"]["cache_ram_bytes"] = int(budget_ram)
 
     # 4. Port.
     free, detail = check_port(host, port)

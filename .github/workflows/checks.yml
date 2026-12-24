@@ -57,6 +57,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 tests/test_tools.py
+          python3 tests/test_benchmarks.py
+          python3 tests/test_reports.py
           DS41_EXL3_MIA_ROOT=/nonexistent DS41_EXL3_SIDECAR_DIR=/nonexistent \
             python3 tests/test_exl3_ref.py
           DS41_EXL3_MIA_ROOT=/nonexistent DS41_EXL3_SIDECAR_DIR=/nonexistent \
@@ -68,6 +70,29 @@ jobs:
           set -euo pipefail
           scripts/prepare-source.sh
           scripts/test-exl3-cpu.sh
+          python3 tests/test_quality_tools.py
 
       - name: Run the publication gate
         run: ./scripts/check-publication.sh --history
+
+  # Asset-gated GPU/EXL3 integration job. Hosted ubuntu-latest has no ROCm,
+  # gfx1151 GPU or local model/sidecar assets, so this job is skipped by
+  # default and runs only on manual dispatch when a self-hosted gfx1151 runner
+  # (labels: self-hosted, linux, gfx1151) is configured and the repository
+  # variable DR_GPU_CI=true is set. Local validation remains required; see
+  # docs/KNOWN_ISSUES.md DR-19 and docs/VALIDATION.md.
+  gpu-exl3:
+    if: ${{ github.event_name == 'workflow_dispatch' && vars.DR_GPU_CI == 'true' }}
+    runs-on: [self-hosted, linux, gfx1151]
+    steps:
+      - name: Check out the repository and the pinned engine
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build patched engine and run local-asset CTest
+        run: |
+          set -euo pipefail
+          scripts/prepare-source.sh
+          BUILD_TESTS=1 JOBS="${JOBS:-8}" scripts/build.sh
+          ctest --test-dir build/out --output-on-failure

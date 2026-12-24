@@ -1,0 +1,1874 @@
+diff -ruN a/src/models/deepseek41flash/engine.cpp b/src/models/deepseek41flash/engine.cpp
+--- a/src/models/deepseek41flash/engine.cpp	2026-12-24 09:01:38.286622092 -0600
++++ b/src/models/deepseek41flash/engine.cpp	2026-12-24 09:04:43.246910617 -0600
+@@ -78,20 +78,31 @@
+     }
+     errno = 0;
+     char* end = nullptr;
+-    const unsigned long parsed = digits ? std::strtoul(pb, &end, 10) : 0;
++    const unsigned long long parsed =
++        digits ? std::strtoull(pb, &end, 10) : 0;
+     if (!digits || errno == ERANGE || end == pb ||
+         (end != nullptr && *end != '\0')) {
+       AssignError(error_msg,
+                   "DS41_PREFILL_BATCH must be a decimal token count");
+       return nullptr;
+     }
++    // Range/alignment check before narrowing so values above UINT32_MAX
++    // cannot wrap to zero and silently select the default batch.
++    if (parsed < DS41_MIN_PREFILL_BATCH || parsed > DS41_MAX_PREFILL_BATCH ||
++        parsed % 16 != 0) {
++      AssignError(error_msg,
++                  "DeepSeek V4.1 Flash prefill batch must be a multiple of 16 "
++                  "from 16 to 4096 tokens");
++      return nullptr;
++    }
+     prefill_batch = static_cast<std::uint32_t>(parsed);
+   }
+   if (prefill_batch != 0 &&
+       (prefill_batch < DS41_MIN_PREFILL_BATCH ||
+-       prefill_batch > DS41_MAX_PREFILL_BATCH)) {
++       prefill_batch > DS41_MAX_PREFILL_BATCH || prefill_batch % 16 != 0)) {
+     AssignError(error_msg,
+-                "DeepSeek V4.1 Flash prefill batch must be 8 to 4096 tokens");
++                "DeepSeek V4.1 Flash prefill batch must be a multiple of 16 "
++                "from 16 to 4096 tokens");
+     return nullptr;
+   }
+   if (prefill_batch == 0) prefill_batch = DS41_DEFAULT_PREFILL_BATCH;
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp	2026-12-24 09:01:38.286698647 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_moe.hip.cpp	2026-12-24 09:04:43.247177922 -0600
+@@ -21,6 +21,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
++#include <limits>
+ 
+ #include "ds41_v41.h"
+ #include "exl3_common.h"
+@@ -67,6 +68,18 @@
+   return blocks > 0 && blocks <= 0x7fffffffull;
+ }
+ 
++/* One expert column's tile resource must fit the signed 32-bit raw-buffer
++ * size accepted by StreamRsrc. The offsets inside a column then cannot wrap
++ * signed 32-bit arithmetic either. */
++static bool ValidTileColumn(int width_code, uint32_t in_dim) {
++  if (!SupportedRoutedWidth(width_code) || in_dim == 0 || (in_dim & 15) != 0)
++    return false;
++  const uint64_t a = static_cast<uint64_t>(in_dim >> 4);
++  const uint64_t bytes =
++      a * static_cast<uint64_t>(TileDwords(width_code)) * 4ull;
++  return bytes > 0 && bytes <= 0x7fffffffull;
++}
++
+ template <class F>
+ static bool DispatchWidth(int width_code, F&& launch) {
+   switch (width_code) {
+@@ -104,7 +117,7 @@
+   const int lane = threadIdx.x & 31;
+   const int c0 = blk * 128 + lane * 4;
+   const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
+-  if (e < 0) return;
++  if (e < 0 || e >= kDsv41Experts) return;
+   const int src_row = is_down ? slot : (slot / topk);
+   const float* sr =
+       src + static_cast<size_t>(src_row) * static_cast<size_t>(in_dim) + c0;
+@@ -170,7 +183,7 @@
+   const int lane = threadIdx.x & 31;
+   const int c0 = blk * 128 + lane * 4;
+   const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
+-  if (e < 0) {
++  if (e < 0 || e >= kDsv41Experts) {
+     float* out_a =
+         dst_a + static_cast<size_t>(slot) * static_cast<size_t>(out_dim) + c0;
+ #pragma unroll
+@@ -261,7 +274,8 @@
+   uint32_t tail;
+ 
+   __device__ __forceinline__ void Load(__amdgpu_buffer_rsrc_t rs, int lane, int chunk) {
+-    const int offset = chunk * lines * 128;
++    const uint32_t offset =
++        static_cast<uint32_t>(chunk) * static_cast<uint32_t>(lines * 128);
+     if constexpr (lines >= 4)
+       first = __builtin_amdgcn_raw_buffer_load_b128(rs, lane * 16, offset, kStreamOnceAux);
+     if constexpr (lines == 8)
+@@ -675,10 +689,10 @@
+ }
+ 
+ // Fused multi-row verify projection (S6; ported from Crucible v0.53.0
+-// non-split Dsv41VerifyExpertKernel, R_MAX=6). Each bucket of up to six route
+-// slots of one expert is read once and transformed in-kernel before writing
+-// each slot's output row. Buckets come from group_small_rows(max_rows=6).
+-// slots absent from the buckets are left untouched (host zeroes them).
++// non-split Dsv41VerifyExpertKernel). Each bucket of up to eight route slots
++// of one expert is read once and transformed in-kernel before writing each
++// slot's output row. Buckets come from group_small_rows(max_rows<=8). Slots
++// absent from the buckets are left untouched (host zeroes them).
+ template <int K>
+ __global__ void __launch_bounds__(256)
+ Dsv41VerifyExpertKernel(const void* const* base_table,
+@@ -692,7 +706,7 @@
+                         float* __restrict__ out_b) {
+ #if defined(__HIP_DEVICE_COMPILE__)
+   const Dsv41Exl3RecordDesc* descs = RecordDescs(raw_descs);
+-  constexpr int R_MAX = kDsv41VerifyMaxRows;  // 6
++  constexpr int R_MAX = kDsv41MultiRowMaxSlots;  // 8
+   constexpr int kT = TileDwords(K);
+   constexpr int kChunk = 8;
+   constexpr int kChunkDw = kChunk * kT;
+@@ -892,7 +906,7 @@
+   const int lane = static_cast<int>(threadIdx.x & 31);
+   const int c0 = blk * 128 + lane * 4;
+   const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
+-  if (e < 0) {
++  if (e < 0 || e >= kDsv41Experts) {
+     __half* dst = xh_down + static_cast<size_t>(slot) *
+                                  static_cast<size_t>(inter_dim) +
+                    static_cast<size_t>(c0);
+@@ -989,7 +1003,7 @@
+     if (slot >= total_slots) continue;
+ 
+     const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
+-    if (e < 0) continue;
++    if (e < 0 || e >= kDsv41Experts) continue;
+     const int mat =
+         is_down ? kDsv41Exl3Down : (z == 0 ? kDsv41Exl3Gate : kDsv41Exl3Up);
+     const Exl3ProjView lin = Exl3Proj(base_table, descs, e, mat);
+@@ -1007,7 +1021,8 @@
+     float acc0 = 0.0f;
+     float acc1 = 0.0f;
+     for (int a = 0; a < A; ++a) {
+-      const int so = column.Offset(a) * T * 4;
++      const uint32_t so =
++          static_cast<uint32_t>(column.Offset(a)) * static_cast<uint32_t>(T * 4);
+       const uint32_t w0 = __builtin_amdgcn_raw_buffer_load_b32(rs, o0, so, 4);
+       const uint32_t w1 = __builtin_amdgcn_raw_buffer_load_b32(rs, o1, so, 4);
+       const uint32_t w2 =
+@@ -1071,8 +1086,8 @@
+     uint32_t total_slots, uint32_t topk, uint32_t in_dim, int is_down,
+     uint16_t* xh_a, uint16_t* xh_b) {
+   if (!src || !base_table || !descs || !ids || !xh_a || total_slots == 0 ||
+-      topk == 0 || !ValidDim(in_dim) || (in_dim & 127) != 0 ||
+-      total_slots > 0x7fffffffu) {
++      topk == 0 || topk > 0x7fffffffu || !ValidDim(in_dim) ||
++      (in_dim & 127) != 0 || total_slots > 0x7fffffffu) {
+     return 1;
+   }
+   if (!is_down && !xh_b) return 1;
+@@ -1246,7 +1261,11 @@
+ 
+ extern "C" int ds41_v41_exl3_moe_zero_f32(float* dst_a, float* dst_b,
+                                            uint32_t rows, uint32_t dim) {
+-  if (!dst_a || rows == 0 || dim == 0) return 1;
++  if (!dst_a || rows == 0 || !ValidDim(dim)) return 1;
++  if (static_cast<uint64_t>(rows) >
++      std::numeric_limits<size_t>::max() / sizeof(float) /
++          static_cast<uint64_t>(dim))
++    return 1;
+   const uint64_t bytes = static_cast<uint64_t>(rows) *
+                          static_cast<uint64_t>(dim) * sizeof(float);
+   if (hipMemsetAsync(dst_a, 0, static_cast<size_t>(bytes), nullptr) !=
+@@ -1291,7 +1310,7 @@
+   if (!base_table || !descs || !ids || !xh_a || !part_a || total_slots == 0 ||
+       total_slots > 0x7fffffffu || !ValidDim(in_dim) || !ValidDim(out_dim) ||
+       (in_dim & 15) != 0 || (out_dim & 15) != 0 ||
+-      !SupportedRoutedWidth(width_code)) {
++      !SupportedRoutedWidth(width_code) || !ValidTileColumn(width_code, in_dim)) {
+     return 1;
+   }
+   if (!is_down && (!xh_b || !part_b)) return 1;
+@@ -1341,7 +1360,8 @@
+ extern "C" int ds41_v41_exl3_moe_group_small_rows(
+     const int32_t* ids, uint32_t total_slots,
+     ds41_v41_exl3_small_bucket* buckets, int32_t* n_unique, uint32_t max_rows) {
+-  if (!ids || !buckets || !n_unique || max_rows == 0 || total_slots == 0)
++  if (!ids || !buckets || !n_unique || max_rows == 0 ||
++      max_rows > kDsv41MultiRowMaxSlots || total_slots == 0)
+     return 1;
+   if (total_slots > kDsv41GroupSlots) {
+     std::fprintf(stderr,
+@@ -1366,11 +1386,11 @@
+       !SupportedRoutedWidth(width_code)) {
+     return 1;
+   }
++  const uint64_t padded_rows = (static_cast<uint64_t>(rows) + 15u) / 16u * 16u;
+   if (rows > 0x7fffffffu ||
+       static_cast<uint64_t>(rows) * static_cast<uint64_t>(in_dim) * 2u >
+-          0xffffffffull ||
+-      static_cast<uint64_t>(rows) * static_cast<uint64_t>(out_dim) * 4u >
+-          0xffffffffull ||
++          0x7fffffffull ||
++      padded_rows * static_cast<uint64_t>(out_dim) * 4u > 0x7fffffffull ||
+       Dsv41Exl3TilesBytes(static_cast<uint16_t>(width_code),
+                           static_cast<int>(in_dim),
+                           static_cast<int>(out_dim)) == 0)
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp	2026-12-24 09:01:38.286783677 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_exl3_routed.hip.cpp	2026-12-24 09:04:43.247494218 -0600
+@@ -29,6 +29,7 @@
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstdio>
++#include <initializer_list>
+ 
+ #include "ds41_v41.h"
+ #include "exl3_common.h"
+@@ -77,6 +78,15 @@
+   return blocks > 0 && blocks <= 0x7fffffffull;
+ }
+ 
++static bool ValidTileColumn(int width_code, uint32_t in_dim) {
++  if (!SupportedRoutedWidth(width_code) || in_dim == 0 || (in_dim & 15) != 0)
++    return false;
++  const uint64_t a = static_cast<uint64_t>(in_dim >> 4);
++  const uint64_t bytes =
++      a * static_cast<uint64_t>(TileDwords(width_code)) * 4ull;
++  return bytes > 0 && bytes <= 0x7fffffffull;
++}
++
+ __device__ __forceinline__ const Dsv41Exl3RecordDesc* RecordDescs(
+     const ds41_v41_exl3_record_desc* descs) {
+   return reinterpret_cast<const Dsv41Exl3RecordDesc*>(descs);
+@@ -141,22 +151,29 @@
+                   const ds41_v41_exl3_record_desc* raw_descs,
+                   __half* __restrict__ xh_a, __half* __restrict__ xh_b,
+                   float* __restrict__ drop_out) {
+-  const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
+-  const int blocks = dim >> 7;
+-  const int row = w / blocks;
+-  if (row >= slots) return;
++  const size_t w = static_cast<size_t>(blockIdx.x) * 8u +
++                   static_cast<size_t>(threadIdx.x >> 5);
++  const size_t blocks = static_cast<size_t>(dim >> 7);
++  const size_t row = w / blocks;
++  if (row >= static_cast<size_t>(slots)) return;
+   const int slot = __builtin_amdgcn_readfirstlane(order[row]);
+-  const int col = (w - row * blocks) * 128 + (threadIdx.x & 31) * 4;
+-  if (slot < 0) {
++  const int col =
++      static_cast<int>((w - row * blocks) * 128u +
++                       static_cast<size_t>(threadIdx.x & 31) * 4u);
++  const int e = slot >= 0 ? __builtin_amdgcn_readfirstlane(ids[slot]) : -1;
++  if (slot < 0 || e < 0 || e >= kDsv41Experts) {
+     if (drop_out != nullptr) {
+-      float* dst = drop_out + static_cast<size_t>(~slot) * dim + col;
++      const int raw_slot = slot < 0 ? ~slot : slot;
++      float* dst = drop_out + static_cast<size_t>(raw_slot) * dim + col;
+ #pragma unroll
+       for (int i = 0; i < 4; ++i) dst[i] = 0.0f;
+     }
++    __half* da = xh_a + PackedIndex(static_cast<int>(row), col, slots);
++    __half* db = xh_b + PackedIndex(static_cast<int>(row), col, slots);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) { da[i] = __float2half(0.0f); db[i] = __float2half(0.0f); }
+     return;
+   }
+-  const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
+-  if (e < 0) return;
+   const Dsv41Exl3RecordDesc* descs = RecordDescs(raw_descs);
+   const Exl3ProjView l1 = Exl3Proj(base_table, descs, e, kDsv41Exl3Gate);
+   const Exl3ProjView l3 = Exl3Proj(base_table, descs, e, kDsv41Exl3Up);
+@@ -198,22 +215,28 @@
+                     const ds41_v41_exl3_record_desc* raw_descs,
+                     __half* __restrict__ xh_down,
+                     float* __restrict__ mid_out) {
+-  const int w = blockIdx.x * 8 + (threadIdx.x >> 5);
+-  const int blocks = dim >> 7;
+-  const int row = w / blocks;
+-  if (row >= slots) return;
++  const size_t w = static_cast<size_t>(blockIdx.x) * 8u +
++                   static_cast<size_t>(threadIdx.x >> 5);
++  const size_t blocks = static_cast<size_t>(dim >> 7);
++  const size_t row = w / blocks;
++  if (row >= static_cast<size_t>(slots)) return;
+   const int slot = __builtin_amdgcn_readfirstlane(order[row]);
+-  const int col = (w - row * blocks) * 128 + (threadIdx.x & 31) * 4;
+-  if (slot < 0) {
++  const int col =
++      static_cast<int>((w - row * blocks) * 128u +
++                       static_cast<size_t>(threadIdx.x & 31) * 4u);
++  const int e = slot >= 0 ? __builtin_amdgcn_readfirstlane(ids[slot]) : -1;
++  if (slot < 0 || e < 0 || e >= kDsv41Experts) {
+     if (mid_out != nullptr) {
+-      float* m = mid_out + static_cast<size_t>(~slot) * dim + col;
++      const int raw_slot = slot < 0 ? ~slot : slot;
++      float* m = mid_out + static_cast<size_t>(raw_slot) * dim + col;
+ #pragma unroll
+       for (int i = 0; i < 4; ++i) m[i] = 0.0f;
+     }
++    __half* dst = xh_down + PackedIndex(static_cast<int>(row), col, slots);
++#pragma unroll
++    for (int i = 0; i < 4; ++i) dst[i] = __float2half(0.0f);
+     return;
+   }
+-  const int e = __builtin_amdgcn_readfirstlane(ids[slot]);
+-  if (e < 0) return;
+   const Dsv41Exl3RecordDesc* descs = RecordDescs(raw_descs);
+   const Exl3ProjView lin = Exl3Proj(base_table, descs, e, kDsv41Exl3Down);
+   if (__builtin_amdgcn_readfirstlane(lin.width_code) <= 0) return;
+@@ -375,7 +398,7 @@
+     const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
+     uint16_t* xh_a, uint16_t* xh_b, float* drop_out) {
+   if (!ids || !order || !src || !base_table || !descs || !xh_a || !xh_b ||
+-      total_slots == 0 || total_slots > 0x7fffffffu || topk == 0 ||
++      !drop_out || total_slots == 0 || total_slots > 0x7fffffffu || topk == 0 ||
+       topk > 0x7fffffffu || !ValidDim(in_dim) || (in_dim & 127) != 0) {
+     return 1;
+   }
+@@ -432,6 +455,12 @@
+     return 1;
+   }
+   if (uniform_width != 0 && !SupportedRoutedWidth(uniform_width)) return 1;
++  if (uniform_width != 0) {
++    if (!ValidTileColumn(uniform_width, in_dim)) return 1;
++  } else {
++    for (int w : {1, 15, 2, 25})
++      if (!ValidTileColumn(w, in_dim)) return 1;
++  }
+   if (static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(in_dim) * 2u >
+           0xffffffffull ||
+       static_cast<uint64_t>(total_slots) * static_cast<uint64_t>(out_dim) * 4u >
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h
+--- a/src/models/deepseek41flash/kernels/rocm/ds41_v41.h	2026-12-24 09:01:38.283974349 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/ds41_v41.h	2026-12-24 09:04:43.247670340 -0600
+@@ -237,7 +237,8 @@
+     uint32_t in_dim, uint32_t out_dim, int is_down, float* part_a,
+     float* part_b);
+ /* Group route slots into deduplicated expert buckets (max_rows <= 8 slots
+- * each) in buckets[total_slots]; n_unique is a device int. */
++ * each) in buckets[total_slots]; n_unique is a device int. Expert ids outside
++ * [0, 384) are dropped. */
+ int ds41_v41_exl3_moe_group_small_rows(
+     const int32_t* ids, uint32_t total_slots,
+     ds41_v41_exl3_small_bucket* buckets, int32_t* n_unique, uint32_t max_rows);
+@@ -254,7 +255,7 @@
+     uint32_t in_dim, uint32_t out_dim, uint32_t splits, int is_down,
+     float* part_a, float* part_b);
+ /* Fused multi-row verify projection (S6): buckets come from
+- * group_small_rows with max_rows == 6 (R_MAX=6), up to 8 output columns per
++ * group_small_rows with max_rows <= 8 (R_MAX=8), up to 8 output columns per
+  * thread lane. Transforms the output in-kernel (FP32 or BF16 epilogue) and
+  * writes out_a (gate/down) / out_b (up) directly; slots absent from the
+  * buckets (dropped or missing routes) must be zeroed by the caller. */
+@@ -301,8 +302,8 @@
+     ds41_v41_exl3_wmma_bucket* tasks, int32_t* order, uint32_t capacity,
+     uint32_t height);
+ /* Pack gate/up input transforms in grouped order into xh_a/xh_b. drop_out
+- * (F32, stride in_dim) is the chunk's down output buffer: dropped slots are
+- * written as zeros there, matching Crucible's PackRoutes<false>. */
++ * (F32, stride in_dim) is required: it is the chunk's down output buffer and
++ * dropped/out-of-range slots are written as zeros there. */
+ int ds41_v41_exl3_moe_pack_up(
+     const int32_t* ids, const int32_t* order, const float* src,
+     uint32_t total_slots, uint32_t topk, uint32_t in_dim,
+@@ -320,9 +321,9 @@
+ /* Grouped WMMA projection for kind 0 gate/w1, 1 up/w3, 2 down/w2. Writes F32
+  * (or BF16-rounded F32 when round_bf16) per-slot outputs out[slot][out_dim].
+  * uniform_width 0 selects per-task width-code dispatch (mixed-K layers); a
+- * width code in {1,15,2,25} instantiates that width only. height 128 launches
+- * the wide 128-row tile and the 32-row tile (short buckets); height 32 runs
+- * only the 32-row tile. */
++ * width code in {1,15,2,25} instantiates that width only. Both the 128-row
++ * and 32-row kernel specializations are launched because each task bucket
++ * carries its own row count (group_routes builds buckets up to `height`). */
+ int ds41_v41_exl3_moe_grouped_project(
+     int uniform_width, uint32_t height, int kind, int round_bf16,
+     const void* const* base_table, const ds41_v41_exl3_record_desc* descs,
+diff -ruN a/src/models/deepseek41flash/kernels/rocm/exl3_common.h b/src/models/deepseek41flash/kernels/rocm/exl3_common.h
+--- a/src/models/deepseek41flash/kernels/rocm/exl3_common.h	2026-12-24 09:01:38.286838821 -0600
++++ b/src/models/deepseek41flash/kernels/rocm/exl3_common.h	2026-12-24 09:04:43.247925351 -0600
+@@ -221,7 +221,8 @@
+   if constexpr (DPP) Wht128Dpp(v);
+   else Wht128(v);
+ #pragma unroll
+-  for (int i = 0; i < 4; ++i) v[i] *= kHadNorm * __half2float(svh[i]);
++  for (int i = 0; i < 4; ++i)
++    v[i] = (v[i] * kHadNorm) * __half2float(svh[i]);
+ }
+ 
+ __device__ __forceinline__ void LinOutLaneAt(const float* p, const __half svh[4], float v[4], int lane) {
+@@ -229,7 +230,8 @@
+   for (int i = 0; i < 4; ++i) v[i] = 0.f + p[i];
+   Wht128Lane(v, lane);
+ #pragma unroll
+-  for (int i = 0; i < 4; ++i) v[i] *= kHadNorm * __half2float(svh[i]);
++  for (int i = 0; i < 4; ++i)
++    v[i] = (v[i] * kHadNorm) * __half2float(svh[i]);
+ }
+ 
+ template <bool NO_SUH = false>
+@@ -324,8 +326,12 @@
+   P[3] = Mul1Pair(p[6], p[7]);
+ }
+ 
+-// Half-integer widths ({15,25,...}) never read a third dword; only K=5..8 do.
+-constexpr bool NeedsThirdWord(int k) { return !IsHalfK(k) && k >= 5; }
++// Integer K=5..8 and wider half-integer widths (K>=3.5: 35,45,55,65) read a
++// third dword. The routed width set {1,15,2,25} does not; wider half-K device
++// paths are not instantiated by the routed dispatcher.
++constexpr bool NeedsThirdWord(int k) {
++  return IsHalfK(k) ? (k / 10 >= 3) : (k >= 5 && k <= 8);
++}
+ 
+ // ---------------------------------------------------------------------------
+ // Expert column layout and descriptor lookup
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_format.h b/src/models/deepseek41flash/runtime/exl3_format.h
+--- a/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-24 09:01:38.286920275 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_format.h	2026-12-24 09:04:43.248123314 -0600
+@@ -226,7 +226,9 @@
+       static_cast<uint64_t>(out_dim / 16) *
+       static_cast<uint64_t>(in_dim / 16) *
+       static_cast<uint64_t>(TileDwords(width_code)) * 4ull;
+-  return bytes <= 0xffffffffull ? static_cast<uint32_t>(bytes) : 0;
++  // Raw-buffer resource sizes are signed 32-bit (StreamRsrc); a larger
++  // section cannot be represented and is rejected by every dispatcher.
++  return bytes <= 0x7fffffffull ? static_cast<uint32_t>(bytes) : 0;
+ }
+ 
+ DS41_EXL3_HD constexpr uint32_t Dsv41Exl3InScaleBytes(int in_dim) {
+@@ -241,14 +243,18 @@
+ // Routed-MoE host dispatch policy (host/device constexpr)
+ // ---------------------------------------------------------------------------
+ 
+-// Verify bucket cap (Dsv41VerifyExpertKernel R_MAX=6) vs the multi-row
+-// kernel's 8-slot bucket. Do not pass 7-8 routes to the verify path.
+-constexpr int kDsv41VerifyMaxRows = 6;
++// Verify bucket cap (Dsv41VerifyExpertKernel R_MAX, now 8 slots) and the
++// multi-row kernel's 8-slot bucket. The verify row path handles up to 16
++// token rows; grouped WMMA prefill handles rows above that.
++constexpr int kDsv41VerifyMaxRows = 6;   // default verify bucket cap (runtime)
+ constexpr int kDsv41MultiRowMaxSlots = 8;
++constexpr int kDsv41VerifyRowCap = 16;   // rows <= this use verify/multi-row
+ constexpr int kDsv41RouteRowsSmall = 32;
+ constexpr int kDsv41RouteRowsWide = 128;
+ constexpr int kDsv41PackedMinRows = 64;
+-constexpr int kDsv41RouteExperts = 512;
++// One expert bound for descriptors, routing and grouping (384). Route ids
++// at or above this bound are dropped/zeroed uniformly by every transform.
++constexpr int kDsv41RouteExperts = kDsv41Experts;
+ constexpr int kDsv41GroupSlots = 384;
+ 
+ // Wide MoE: 9-63 rows read each active expert once (Crucible v0.53 policy).
+@@ -267,6 +273,7 @@
+ 
+ DS41_EXL3_HD constexpr int Dsv41RouteTileCapacity(
+     int slots, int experts, int height = kDsv41RouteRowsSmall) {
++  if (slots <= 0 || experts <= 0 || height <= 0) return 0;
+   const int active = slots < experts ? slots : experts;
+   return active + (slots - active) / height;
+ }
+@@ -293,7 +300,8 @@
+   DS41_EXL3_HD static constexpr bool CoalescedExact(int k, int slots,
+                                                     int in_dim, int out_dim) {
+     return FastWidth(k) && slots > 0 && slots <= 65535 && in_dim > 0 &&
+-           out_dim > 0 && in_dim % 128 == 0 && out_dim % 128 == 0;
++           out_dim > 0 && in_dim % 128 == 0 && out_dim % 128 == 0 &&
++           Dsv41Exl3TilesBytes(static_cast<uint16_t>(k), in_dim, out_dim) != 0;
+   }
+ 
+   DS41_EXL3_HD constexpr bool Mixed() const {
+@@ -303,8 +311,9 @@
+     return gate_up > 0 && down > 0;
+   }
+   DS41_EXL3_HD constexpr bool UseGrouped(int rows) const {
+-    return Grouped() &&
+-           (Mixed() ? rows >= kDsv41RouteRowsSmall : rows > 8);
++    // Matches runtime/v41_decode.cpp: grouped WMMA prefill for rows above
++    // the verify/multi-row cap (16), regardless of mixed or uniform widths.
++    return Grouped() && Fast() && rows > kDsv41VerifyRowCap;
+   }
+   DS41_EXL3_HD constexpr bool Fast() const {
+     return Mixed() || (FastWidth(gate_up) && FastWidth(down));
+@@ -331,11 +340,14 @@
+     const int first_gu = experts[0].w1;
+     const int first_dn = experts[0].w2;
+     uint64_t up = 0, dn = 0;
+-    bool uniform = true, supported = true;
++    bool uniform = true, up_uniform = true, down_uniform = true;
++    bool supported = true;
+     for (int i = 0; i < count; ++i) {
+       const int a = experts[i].w1, b = experts[i].w2, c = experts[i].w3;
+       if (a <= 0 || b <= 0 || c <= 0) return {};
+       uniform &= a == first_gu && c == first_gu && b == first_dn;
++      up_uniform &= a == first_gu && c == first_gu;
++      down_uniform &= b == first_dn;
+       supported &= FastWidth(a) && FastWidth(b) && FastWidth(c);
+       if (supported) {
+         up |= (uint64_t{1} << a) | (uint64_t{1} << c);
+@@ -344,7 +356,10 @@
+     }
+     if (!supported) return {};
+     if (uniform) return Dsv41MoeWidths{first_gu, first_dn, 0, 0};
+-    return Dsv41MoeWidths{first_gu, first_dn, up, dn};
++    // Build independent masks: a down-only mixed layer keeps uniform gate/up
++    // dispatch (and vice versa) instead of forcing mixed dispatch on both.
++    return Dsv41MoeWidths{first_gu, first_dn, up_uniform ? 0 : up,
++                          down_uniform ? 0 : dn};
+   }
+ };
+ 
+@@ -629,6 +644,10 @@
+ }
+ 
+ inline void HostWht128Blocks(float* x, int dim) {
++  if (!x || dim <= 0 || (dim % kHadSize) != 0) {
++    throw std::invalid_argument(
++        "exl3_format: HostWht128Blocks requires a multiple of 128 floats");
++  }
+   for (int blk = 0; blk < dim; blk += kHadSize) {
+     HostWht128(x + blk);
+   }
+diff -ruN a/src/models/deepseek41flash/runtime/exl3_manifest.cpp b/src/models/deepseek41flash/runtime/exl3_manifest.cpp
+--- a/src/models/deepseek41flash/runtime/exl3_manifest.cpp	2026-12-24 09:01:38.286975338 -0600
++++ b/src/models/deepseek41flash/runtime/exl3_manifest.cpp	2026-12-24 09:04:43.248369769 -0600
+@@ -16,7 +16,9 @@
+ #include <array>
+ #include <charconv>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstring>
++#include <span>
+ #include <limits>
+ #include <sstream>
+ #include <stdexcept>
+@@ -112,6 +114,24 @@
+   return content;
+ }
+ 
++std::string HashOpenFile(gufo::platform::PlatformFile file, uint64_t size) {
++  gufo::crypto::Sha256Hasher hasher;
++  std::vector<uint8_t> buffer(8ull << 20);
++  size_t offset = 0;
++  std::error_code ec;
++  while (offset < size) {
++    const size_t want = static_cast<size_t>(std::min<uint64_t>(buffer.size(), size - offset));
++    const size_t got = gufo::platform::ReadAt(file, offset, buffer.data(), want, ec);
++    if (got == 0) {
++      if (ec == std::errc::interrupted) continue;
++      throw Error("cannot read experts.bin while hashing");
++    }
++    hasher.Update(std::span<const uint8_t>(buffer.data(), got));
++    offset += got;
++  }
++  return hasher.FinishHex();
++}
++
+ bool IsSafeGenerationName(const std::string& name) {
+   if (name.empty() || name == "." || name == "..") return false;
+   for (char c : name) {
+@@ -548,6 +568,34 @@
+   for (size_t i = 0; i < out.records.size(); ++i) {
+     out.descriptors[i] = BuildExl3RecordDesc(out.records[i]);
+   }
++  // Re-read manifest.tsv and compare the exact bytes parsed above, so a
++  // same-size mutation during validation fails closed.
++  {
++    std::string again;
++    try {
++      again = ReadFileBytes(*dir, "manifest.tsv", manifest_path,
++                            kExl3ManifestMaxBytes);
++    } catch (const std::exception& error) {
++      if (has_pointer) throw RetryError(error.what());
++      throw;
++    }
++    if (again != content) {
++      throw Error("manifest.tsv changed during validation");
++    }
++  }
++  // Optional startup whole-file digest check (DS41_EXL3_VERIFY_BIN=1). The
++  // default trusted-generation policy avoids hashing 98.7 GiB at every
++  // startup; the offline verifier always checks every record and this digest.
++  if (const char* verify = std::getenv("DS41_EXL3_VERIFY_BIN");
++      verify && *verify == '1') {
++    if (!has_pointer) {
++      throw Error("DS41_EXL3_VERIFY_BIN requires a generation CURRENT pointer");
++    }
++    const std::string digest = HashOpenFile(bin_fd, bin_info.size);
++    if (digest != pointer.bin_sha256) {
++      throw Error("experts.bin digest does not match CURRENT bin_sha256");
++    }
++  }
+   // Recheck the bin identity and the generation pointer after validation so
+   // a concurrent rebuild cannot leave this manifest bound to mixed files.
+   gufo::platform::FileInfo bin_after{};
+diff -ruN a/src/models/deepseek41flash/runtime/model.h b/src/models/deepseek41flash/runtime/model.h
+--- a/src/models/deepseek41flash/runtime/model.h	2026-12-24 09:01:38.280265165 -0600
++++ b/src/models/deepseek41flash/runtime/model.h	2026-12-24 09:04:43.248711924 -0600
+@@ -43,10 +43,10 @@
+   const char* dspark_model_path;
+   /* Parse, validate and bind the artifacts without uploading any weights. */
+   bool validate_only;
+-  /* Most prompt tokens per prefill batch, DS41_MIN_PREFILL_BATCH to
+-   * DS41_MAX_PREFILL_BATCH; 0 takes DS41_DEFAULT_PREFILL_BATCH. Larger
+-   * batches fill the routed expert tiles better for about 0.6 MiB of
+-   * activations per token. */
++  /* Most prompt tokens per prefill batch, a multiple of 16 from
++   * DS41_MIN_PREFILL_BATCH to DS41_MAX_PREFILL_BATCH; 0 takes
++   * DS41_DEFAULT_PREFILL_BATCH. Larger batches fill the routed expert tiles
++   * better for about 0.6 MiB of activations per token. */
+   uint32_t prefill_batch;
+   /* Prefill runs every decoder layer over every prompt token instead of the
+    * decoder SWA bounded replay (ds41_decoder_eval_prompt). Not served: the
+@@ -73,7 +73,7 @@
+   const char* exl3_expert_sidecar;
+ };
+ 
+-inline constexpr uint32_t DS41_MIN_PREFILL_BATCH = 8;
++inline constexpr uint32_t DS41_MIN_PREFILL_BATCH = 16;
+ inline constexpr uint32_t DS41_DEFAULT_PREFILL_BATCH = 2048;
+ inline constexpr uint32_t DS41_MAX_PREFILL_BATCH = 4096;
+ /* Rows of a streamed engine's wide prefill passes (ds41_decoder_map_wide).
+diff -ruN a/src/models/deepseek41flash/runtime/v41_decode.cpp b/src/models/deepseek41flash/runtime/v41_decode.cpp
+--- a/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-24 09:01:38.287422932 -0600
++++ b/src/models/deepseek41flash/runtime/v41_decode.cpp	2026-12-24 09:04:43.249045413 -0600
+@@ -1117,6 +1117,10 @@
+   int32_t* row_argmax = nullptr;
+   int32_t* argmax_out = nullptr;
+   uint32_t argmax_offset = 0;
++  /* Outer rebatched eval_rows slices place their resident logits at this
++   * global row offset and set the resident metadata once after the loop. */
++  uint32_t logits_row_offset = 0;
++  bool rebatch_active = false;
+   /* Streamed-expert prefetch (expert_store.h): the next layer's router is
+    * evaluated one layer early on this layer's FFN input, and the store's
+    * thread submits a background read when each prediction's ids land. The
+@@ -1499,7 +1503,8 @@
+  * ds41_v41_argmax_rows), nonfinite rows overwrite their token with
+  * UINT32_MAX (-1) in place so the caller's single argmax copy detects them
+  * without an extra sync; otherwise d->lora_status is zeroed and written. */
+-bool lora_queue_check(const ds41_decoder* d, uint32_t n, uint32_t* target) {
++bool lora_queue_check(const ds41_decoder* d, uint32_t n, uint32_t* target,
++                      const float* logits_ptr = nullptr) {
+   if (!d->lora)
+     return true;
+   if (n > kLogitRows)
+@@ -1510,7 +1515,8 @@
+       return false;
+     target = d->lora_status;
+   }
+-  d->lora->check_logits(d->logits, target, n, DS41_N_VOCAB, nullptr);
++  d->lora->check_logits(logits_ptr ? logits_ptr : d->logits, target, n,
++                        DS41_N_VOCAB, nullptr);
+   return true;
+ }
+ 
+@@ -2661,7 +2667,7 @@
+         d->down6 + (uint64_t)r0 * used * dim_out;
+     float* mid_dst = use_mid6 ? d->mid6 + (uint64_t)r0 * used * ff
+                               : d->exl3_part_a;
+-    if (grouped_layer && rc > kExl3VerifyMaxRows) {
++    if (grouped_layer) {
+       const int forced_height = exl3_tile_height_override();
+       const int height =
+           forced_height ? forced_height
+@@ -4134,6 +4140,15 @@
+              slots * sizeof(ds41_v41_exl3_wmma_bucket) +
+              slots * sizeof(int32_t);
+   }
++  {
++    const uint64_t pb = engine->prefill_batch ? engine->prefill_batch
++                                              : DS41_DEFAULT_PREFILL_BATCH;
++    const uint64_t plan_rows =
++        engine->expert_store
++            ? std::max<uint64_t>(wide_prefill_cap_rows(), pb)
++            : kMaxBatch;
++    fixed += routed_plan_ints(plan_rows) * sizeof(int32_t);
++  }
+   size_t free_bytes = 0, total_bytes = 0;
+   bool ok = hipMemGetInfo(&free_bytes, &total_bytes) == hipSuccess;
+   const uint64_t budget = free_bytes > kDeviceReserve + fixed
+@@ -4994,6 +5009,16 @@
+   if (header[0] != kStateMagic || header[1] > d->context ||
+       header[3] != header[1])
+     return 1;
++  int64_t comp_layer = 0;
++  memcpy(&comp_layer, &header[2], sizeof(comp_layer));
++  if (comp_layer < -1 || comp_layer >= DS41_N_LAYER) return 1;
++  if (comp_layer == -1) {
++    if (header[1] != 0) return 1;
++  } else {
++    if (header[1] == 0 ||
++        !ds41_layer_is_kv_source(static_cast<uint32_t>(comp_layer)))
++      return 1;
++  }
+   uint64_t at = sizeof(header);
+   if (size - at < header[3] * sizeof(int64_t))
+     return 1;
+@@ -5014,7 +5039,7 @@
+   d->pos = (uint32_t)header[1];
+   d->spec_n = 0;
+   d->feature_rows = 0;
+-  d->comp_layer = (int)(int64_t)header[2];
++  d->comp_layer = static_cast<int>(comp_layer);
+   d->engram_history = std::move(history);
+   if (consumed)
+     *consumed = at;
+@@ -5881,34 +5906,41 @@
+                                    d->pre[prev] + (uint64_t)first * kHc,
+                                    f32(d, w->output_norm), d->xn, kHc, kDim,
+                                    DS41_RMS_EPS, logit_rows) == 0;
++    const bool resident_layout = logit_rows <= kLogitRows;
+     for (uint32_t r = 0; r < logit_rows && ok; r += kLogitRows) {
+       const uint32_t rows = std::min(kLogitRows, logit_rows - r);
++      const uint32_t shared_row =
++          resident_layout ? d->logits_row_offset + r : 0;
++      float* dev_out = d->logits + (uint64_t)shared_row * DS41_N_VOCAB;
+       /* A TP2 rank projects its vocabulary rows and gathers the rest. */
+-      float* own = d->engine->tp ? static_cast<float*>(tp_own(d)) : d->logits;
++      float* own = d->engine->tp ? static_cast<float*>(tp_own(d)) : dev_out;
+       ok = linear(d, w->output, d->xn + (uint64_t)r * kDim, own, rows) &&
+            (!d->engine->tp ||
+-            tp_gather(d, own, d->logits, rows, DS41_N_VOCAB,
++            tp_gather(d, own, dev_out, rows, DS41_N_VOCAB,
+                       ds41_tp_split::kVocabRows, sizeof(float)));
+       if (ok && d->argmax_out) {
+-        ok = ds41_v41_argmax_rows(d->logits, DS41_N_VOCAB, rows,
++        ok = ds41_v41_argmax_rows(dev_out, DS41_N_VOCAB, rows,
+                                   d->row_argmax + r) == 0 &&
+              lora_queue_check(d, rows,
+-                              reinterpret_cast<uint32_t*>(d->row_argmax + r));
++                              reinterpret_cast<uint32_t*>(d->row_argmax + r),
++                              dev_out);
+       } else if (ok) {
+-        ok = lora_queue_check(d, rows, nullptr);
++        ok = lora_queue_check(d, rows, nullptr, dev_out);
+       }
+       ok = ok &&
+-           (!logits || hipMemcpy(logits + (uint64_t)r * DS41_N_VOCAB, d->logits,
++           (!logits || hipMemcpy(logits + (uint64_t)r * DS41_N_VOCAB, dev_out,
+                                  (uint64_t)rows * DS41_N_VOCAB * sizeof(float),
+                                  hipMemcpyDeviceToHost) == hipSuccess);
+       if (ok && !d->argmax_out)
+         ok = lora_read_status(d, rows);
+     }
+     if (ok && d->argmax_out) {
+-      ok = hipMemcpy(d->argmax_out, d->row_argmax, logit_rows * sizeof(int32_t),
++      int32_t* argmax_dst = d->argmax_out + d->argmax_offset;
++      ok = hipMemcpy(argmax_dst, d->row_argmax,
++                     logit_rows * sizeof(int32_t),
+                      hipMemcpyDeviceToHost) == hipSuccess;
+       if (ok && d->lora &&
+-          std::any_of(d->argmax_out, d->argmax_out + logit_rows,
++          std::any_of(argmax_dst, argmax_dst + logit_rows,
+                       [](int32_t id) { return id < 0; })) {
+         d->lora_nonfinite = true;
+         ok = false;
+@@ -5933,9 +5965,11 @@
+     d->pos = pos0;
+     return 1;
+   }
+-  d->resident_logits = logit_rows <= kLogitRows ? logit_rows : 0;
+-  d->logits_row0 = 0;
+-  d->logits_gen = ++d->shared->logits_gen;
++  if (!d->rebatch_active) {
++    d->resident_logits = logit_rows <= kLogitRows ? logit_rows : 0;
++    d->logits_row0 = 0;
++    d->logits_gen = ++d->shared->logits_gen;
++  }
+   if (d->features) {
+     d->feature_pos0 = pos0 + n - feature_rows;
+     d->feature_rows = feature_rows;
+@@ -5963,7 +5997,7 @@
+   if (!d) return 1;
+   d->argmax_offset = 0;
+   sync_views(d);
+-  const SharedActivations& sh = *d->shared;
++  SharedActivations& sh = *d->shared;
+   if (!sh.split || n <= sh.narrow.capacity ||
+       n > ds41_decoder_batch_capacity(d) || !tokens || n == 0)
+     return eval_rows_inner(d, tokens, n, keep_from, logits, logit_rows,
+@@ -5983,6 +6017,10 @@
+                            layer_fn, ctx);
+   const uint32_t S = sh.narrow.capacity;
+   const uint32_t out_start = pos0 + n - logit_rows;
++  const bool resident_layout = logit_rows <= kLogitRows;
++  d->rebatch_active = true;
++  d->logits_row_offset = 0;
++  int result = 0;
+   for (uint32_t off = 0; off < n;) {
+     const uint32_t m = std::min<uint32_t>(S, n - off);
+     const uint32_t slice_pos = d->pos;
+@@ -6004,13 +6042,25 @@
+     }
+     const bool last_slice = off + m >= n;
+     d->argmax_offset = slice_argmax_offset;
+-    const int rc = eval_rows_inner(d, tokens + off, m, keep_from,
+-                                   slice_logits, slice_logit_rows,
+-                                   last_slice ? layer_fn : nullptr, ctx);
++    d->logits_row_offset = resident_layout ? slice_argmax_offset : 0;
++    result = eval_rows_inner(d, tokens + off, m, keep_from,
++                             slice_logits, slice_logit_rows,
++                             last_slice ? layer_fn : nullptr, ctx);
+     d->argmax_offset = 0;
+-    if (rc != 0) return rc;
++    d->logits_row_offset = 0;
++    if (result != 0) break;
+     off += m;
+   }
++  d->rebatch_active = false;
++  d->argmax_offset = 0;
++  d->logits_row_offset = 0;
++  if (result != 0) {
++    d->resident_logits = 0;
++    return result;
++  }
++  d->resident_logits = resident_layout ? logit_rows : 0;
++  d->logits_row0 = 0;
++  d->logits_gen = ++sh.logits_gen;
+   return 0;
+ }
+ 
+diff -ruN a/src/models/deepseek41flash/tests/exl3_format_test.cpp b/src/models/deepseek41flash/tests/exl3_format_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_format_test.cpp	2026-12-24 09:01:38.287633730 -0600
++++ b/src/models/deepseek41flash/tests/exl3_format_test.cpp	2026-12-24 09:04:43.249957112 -0600
+@@ -256,6 +256,26 @@
+   HostWht128Blocks(block.data(), 256);
+   for (int i = 0; i < 128; ++i) Expect(block[i] == kHadNorm, "block 0");
+   for (int i = 128; i < 256; ++i) Expect(block[i] == 0.0f, "block 1");
++  // Unaligned or empty dimensions fail closed instead of over-reading.
++  for (int bad : {0, 1, 127, 129}) {
++    bool threw = false;
++    try {
++      HostWht128Blocks(block.data(), bad);
++    } catch (const std::invalid_argument&) {
++      threw = true;
++    }
++    Expect(threw, "HostWht128Blocks rejects unaligned dim " +
++                      std::to_string(bad));
++  }
++  {
++    bool threw = false;
++    try {
++      HostWht128Blocks(nullptr, 128);
++    } catch (const std::invalid_argument&) {
++      threw = true;
++    }
++    Expect(threw, "HostWht128Blocks rejects null buffer");
++  }
+ 
+   // Activation transform scaling and rounding contract.
+   std::vector<uint16_t> suh(256), svh(256);
+@@ -483,6 +503,10 @@
+   Expect(!Dsv41UseWideMoe(true, true, 12, 384), "exact disables wide MoE");
+   Expect(Dsv41RouteTileCapacity(10, 384) == 10, "route capacity short list");
+   Expect(Dsv41RouteTileCapacity(384, 384) == 384, "route capacity one each");
++  Expect(Dsv41RouteTileCapacity(10, 384, 0) == 0,
++         "route capacity rejects zero height");
++  Expect(Dsv41RouteTileCapacity(0, 384, 32) == 0,
++         "route capacity rejects zero slots");
+   Expect(Dsv41RouteHeightFor(true, 384 * 32, 384) == 128, "route height 128");
+   Expect(Dsv41RouteHeightFor(true, 10, 384) == 32, "route height 32");
+ 
+@@ -522,6 +546,27 @@
+   Expect(Dsv41MoeWidths::CoalescedExact(15, 6, H, I), "coalesced exact");
+   Expect(!Dsv41MoeWidths::CoalescedExact(3, 6, H, I),
+          "coalesced exact rejects width 3");
++  // Too large for the signed 32-bit raw-buffer size cap.
++  Expect(Dsv41Exl3TilesBytes(1, 262144, 65536) == 0,
++         "tiles bytes rejects > signed raw-buffer limit");
++  Expect(!Dsv41MoeWidths::CoalescedExact(1, 1, 262144, 65536),
++         "coalesced exact rejects oversized tile bytes");
++  // UseGrouped matches the runtime: verify/multi-row up to 16 rows, grouped
++  // above 16 for both uniform and mixed widths.
++  Expect(!uw.UseGrouped(16) && uw.UseGrouped(17), "uniform UseGrouped rows");
++  Expect(!mw.UseGrouped(16) && mw.UseGrouped(17), "mixed UseGrouped rows");
++  const Dsv41Exl3Widths down_only[2] = {{15, 25, 15}, {15, 2, 15}};
++  const Dsv41MoeWidths dm = Dsv41MoeWidths::Detect(down_only, 2);
++  Expect(dm.Mixed() && dm.up_mask == 0 && dm.down_mask != 0 &&
++             dm.gate_up == 15 && dm.down == 25,
++         "down-only mixed layer keeps gate/up mask uniform");
++  const Dsv41Exl3Widths up_only[2] = {{15, 25, 15}, {2, 25, 2}};
++  const Dsv41MoeWidths um = Dsv41MoeWidths::Detect(up_only, 2);
++  Expect(um.Mixed() && um.down_mask == 0 && um.up_mask != 0 &&
++             um.gate_up == 15 && um.down == 25,
++         "up-only mixed layer keeps down mask uniform");
++  Expect(kDsv41RouteExperts == kDsv41Experts,
++         "one shared expert bound for routing and descriptors");
+ 
+   Expect(kDsv41Layers == 40 && kDsv41Experts == 384 && kDsv41Hidden == 5120 &&
+              kDsv41Inter == 2304,
+diff -ruN a/src/models/deepseek41flash/tests/exl3_manifest_test.cpp b/src/models/deepseek41flash/tests/exl3_manifest_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_manifest_test.cpp	2026-12-24 09:01:38.287683253 -0600
++++ b/src/models/deepseek41flash/tests/exl3_manifest_test.cpp	2026-12-24 09:04:43.250151679 -0600
+@@ -14,6 +14,7 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <fcntl.h>
++#include <filesystem>
+ #include <string>
+ #include <sys/stat.h>
+ #include <unistd.h>
+@@ -602,6 +603,27 @@
+     if (gufo::platform::FileValid(file))
+       gufo::platform::CloseFile(file);
+   }
++  // Optional explicit startup digest verification checks CURRENT bin_sha256.
++  {
++    const std::string digest =
++        gufo::crypto::Sha256FileHex(gen + "/experts.bin");
++    setenv("DS41_EXL3_VERIFY_BIN", "1", 1);
++    ExpectThrows([&] { LoadExl3Manifest(options); }, "digest does not match",
++                 "DS41_EXL3_VERIFY_BIN rejects digest mismatch");
++    const std::string good_pointer =
++        "# DeepRiver EXL3 sidecar generation v1\n"
++        "format=deepriver-exl3-generation-v1\n"
++        "generation=gen1\n"
++        "sidecar_id=" + sidecar_id + "\n"
++        "bin_sha256=" + digest + "\n"
++        "bin_bytes=" + std::to_string(sidecar.bin_bytes) + "\n";
++    WriteFile(root + "/CURRENT", good_pointer);
++    const Exl3Manifest verified = LoadExl3Manifest(options);
++    Expect(verified.generation == "gen1",
++           "DS41_EXL3_VERIFY_BIN accepts matching digest");
++    unsetenv("DS41_EXL3_VERIFY_BIN");
++    WriteFile(root + "/CURRENT", pointer);
++  }
+   WriteFile(root + "/CURRENT",
+             pointer.substr(0, pointer.find("bin_bytes=")) +
+                 "bin_bytes=" + std::to_string(sidecar.bin_bytes + 1) + "\n");
+diff -ruN a/src/models/deepseek41flash/tests/exl3_moe_test.cpp b/src/models/deepseek41flash/tests/exl3_moe_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-24 09:01:38.287766560 -0600
++++ b/src/models/deepseek41flash/tests/exl3_moe_test.cpp	2026-12-24 09:04:43.250350254 -0600
+@@ -1087,6 +1087,10 @@
+       Check(false, "bucket alloc");
+       return false;
+     }
++    rc = ds41_v41_exl3_moe_group_small_rows(d_rids,
++                                            static_cast<uint32_t>(n),
++                                            d_buckets, d_n_unique, 9);
++    Check(rc != 0, "group_small_rows rejects max_rows > 8");
+     for (uint32_t cap : {6u, 8u}) {
+       rc = ds41_v41_exl3_moe_group_small_rows(d_rids,
+                                               static_cast<uint32_t>(n),
+@@ -1423,6 +1427,96 @@
+   return true;
+ }
+ 
++bool RunInvalidExpertAndBoundsTests(int hidden, int inter,
++                                    std::mt19937& rng) {
++  SynthExpert ex = MakeSynthExpert(hidden, inter, 1, 1, 1, rng);
++  DeviceLayer layer;
++  if (!layer.Init({ex.record}, {ex.desc})) {
++    Check(false, "invalid-id test upload");
++    return false;
++  }
++  // Expert ids at/above the 384 bound must be treated as dropped in every
++  // transform, exactly like negative slots.
++  const std::vector<int32_t> bad_ids = {384, 511, -1};
++  const int slots = static_cast<int>(bad_ids.size());
++  int32_t* d_ids = nullptr;
++  float* d_src = nullptr;
++  uint16_t* d_xh_a = nullptr;
++  uint16_t* d_xh_b = nullptr;
++  float* d_dst_a = nullptr;
++  float* d_dst_b = nullptr;
++  float* d_part = nullptr;
++  if (!Upload(bad_ids, &d_ids) ||
++      hipMalloc(&d_src, static_cast<size_t>(slots) * inter * 4) != hipSuccess ||
++      hipMalloc(&d_xh_a, static_cast<size_t>(slots) * inter * 2) != hipSuccess ||
++      hipMalloc(&d_xh_b, static_cast<size_t>(hidden) * 2) != hipSuccess ||
++      hipMalloc(&d_dst_a, static_cast<size_t>(slots) * inter * 4) != hipSuccess ||
++      hipMalloc(&d_dst_b, static_cast<size_t>(slots) * inter * 4) != hipSuccess ||
++      hipMalloc(&d_part, static_cast<size_t>(slots) * inter * 4) != hipSuccess) {
++    Check(false, "invalid-id test alloc");
++    return false;
++  }
++  std::vector<float> x(static_cast<size_t>(slots) * inter, 0.5f);
++  (void)hipMemcpy(d_src, x.data(), x.size() * 4, hipMemcpyHostToDevice);
++  std::vector<float> ones(static_cast<size_t>(slots) * inter, 1.0f);
++  (void)hipMemcpy(d_dst_a, ones.data(), ones.size() * 4,
++                  hipMemcpyHostToDevice);
++  (void)hipMemcpy(d_dst_b, ones.data(), ones.size() * 4,
++                  hipMemcpyHostToDevice);
++  int rc = ds41_v41_exl3_moe_in_transform(
++      d_src, layer.table(), layer.descs(), d_ids, slots, 1, inter, 1, d_xh_a,
++      nullptr);
++  Check(rc == 0, "invalid-id down in_transform launch");
++  rc = ds41_v41_exl3_moe_out_transform(
++      d_part, nullptr, layer.table(), layer.descs(), d_ids, slots, inter, 1, 1,
++      0, d_dst_a, nullptr);
++  Check(rc == 0, "invalid-id down out_transform launch");
++  std::vector<float> got_a;
++  (void)Download(d_dst_a, ones.size(), &got_a);
++  bool zeros = true;
++  for (int s = 0; s < slots; ++s)
++    for (int i = 0; i < inter; ++i)
++      if (got_a[static_cast<size_t>(s) * inter + i] != 0.0f) zeros = false;
++  Check(zeros, "out-of-range ids 384/511 zero output rows");
++  (void)hipMemcpy(d_dst_a, ones.data(), ones.size() * 4,
++                  hipMemcpyHostToDevice);
++  (void)hipMemcpy(d_dst_b, ones.data(), ones.size() * 4,
++                  hipMemcpyHostToDevice);
++  rc = ds41_v41_exl3_moe_out_transform(
++      d_part, d_part, layer.table(), layer.descs(), d_ids, slots, inter, 1, 0,
++      0, d_dst_a, d_dst_b);
++  Check(rc == 0, "invalid-id gate/up out_transform launch");
++  std::vector<float> got_g, got_u;
++  (void)Download(d_dst_a, ones.size(), &got_g);
++  (void)Download(d_dst_b, ones.size(), &got_u);
++  bool gu_zeros = true;
++  for (size_t i = 0; i < ones.size(); ++i)
++    if (got_g[i] != 0.0f || got_u[i] != 0.0f) gu_zeros = false;
++  Check(gu_zeros, "out-of-range ids 384/511 zero gate/up rows");
++  // Public API bounds.
++  Check(ds41_v41_exl3_moe_in_transform(
++            d_src, layer.table(), layer.descs(), d_ids, slots, 0x80000000u,
++            inter, 1, d_xh_a, nullptr) != 0,
++        "in_transform rejects topk > INT_MAX");
++  Check(ds41_v41_exl3_moe_zero_f32(d_part, nullptr, 0xffffffffu,
++                                   0x7fffffffu) != 0,
++        "zero_f32 rejects overflowing byte count");
++  Check(ds41_v41_exl3_gemm(1, reinterpret_cast<const uint32_t*>(1),
++                           reinterpret_cast<const uint16_t*>(1), 128, 640,
++                           1677721, reinterpret_cast<float*>(1)) != 0,
++        "gemm rejects padded-offset overflow shape");
++  Check(ds41_v41_exl3_gemm(1, reinterpret_cast<const uint32_t*>(1),
++                           reinterpret_cast<const uint16_t*>(1), 262144, 65536,
++                           1, reinterpret_cast<float*>(1)) != 0,
++        "gemm rejects oversized tile resource");
++  for (void* q : {static_cast<void*>(d_ids), static_cast<void*>(d_src),
++                  static_cast<void*>(d_xh_a), static_cast<void*>(d_xh_b),
++                  static_cast<void*>(d_dst_a), static_cast<void*>(d_dst_b),
++                  static_cast<void*>(d_part)})
++    if (q) (void)hipFree(q);
++  return true;
++}
++
+ bool RunVerifyParity(int hidden, int inter, std::mt19937& rng) {
+   const int widths[4] = {1, 15, 2, 25};
+   std::vector<SynthExpert> experts;
+@@ -1510,9 +1604,12 @@
+       Check(false, "verify parity alloc n=" + std::to_string(n));
+       return false;
+     }
++    const uint32_t verify_bucket_cap =
++        (n == 16) ? static_cast<uint32_t>(kDsv41MultiRowMaxSlots)
++                  : static_cast<uint32_t>(kDsv41VerifyMaxRows);
+     int rc = ds41_v41_exl3_moe_group_small_rows(
+         d_ids, static_cast<uint32_t>(slots), d_buckets, d_n_unique,
+-        static_cast<uint32_t>(kDsv41VerifyMaxRows));
++        verify_bucket_cap);
+     Check(rc == 0, "verify parity group launch n=" + std::to_string(n));
+     int32_t n_unique = 0;
+     (void)hipMemcpy(&n_unique, d_n_unique, sizeof(int32_t),
+@@ -2890,6 +2987,7 @@
+     RunGenericExactMultiSlot(width, hidden, inter, rng);
+   }
+   RunSyntheticMixedBatch(hidden, inter, rng);
++  RunInvalidExpertAndBoundsTests(hidden, inter, rng);
+   RunMultiRowParity(hidden, inter, rng);
+   RunVerifyParity(hidden, inter, rng);
+   RunGroupedPrefillParity(hidden, inter, rng);
+diff -ruN a/src/models/deepseek41flash/tests/exl3_store_test.cpp b/src/models/deepseek41flash/tests/exl3_store_test.cpp
+--- a/src/models/deepseek41flash/tests/exl3_store_test.cpp	2026-12-24 09:01:38.280375733 -0600
++++ b/src/models/deepseek41flash/tests/exl3_store_test.cpp	2026-12-24 09:04:43.250740129 -0600
+@@ -629,6 +629,79 @@
+ }
+ 
+ 
++
++void TestGrantBoundsPhysicalAllocations(int32_t* routes) {
++  // Read margins and managed-alignment overhead must be charged against the
++  // Fit grant, not just the slot payload. Managed path (cache_limit_bytes=0).
++  RecordModel m(1, 1, {{4096}});
++  m.layout.read_margin_bytes = 4096;
++  Policy managed;
++  managed.log_tag = "exl3_store_test";
++  managed.cache_limit_bytes = 0;
++  managed.demand_stage_rows = 2;
++  managed.prefetch_stage_rows = 2;
++  auto managed_store = Store::Create(m.layout, managed);
++  Check(managed_store != nullptr, "grant managed create");
++  if (managed_store) {
++    // Prefetch stage is bytes*rows + margin; grant leaves exactly one slot's
++    // payload plus margin plus alignment overhead.
++    const uint64_t stage = 4096ull * 2 + 4096ull;
++    const uint64_t grant = stage + 4096ull + 4096ull + kRecordAlign;
++    Check(managed_store->Fit(grant), "grant managed fit");
++    Runner run{m, *managed_store, routes};
++    Check(run.Run(0, {0}), "grant managed miss");
++    Check(managed_store->GetStats().cache_bytes == 4096,
++          "grant bounds managed allocation including overhead");
++    (void)managed_store->Release(UINT64_MAX);
++    Check(managed_store->Restore() > 0, "grant managed restore");
++  }
++  // Device-page path: page rounding and margin must not map past the grant.
++  Policy pages;
++  pages.log_tag = "exl3_store_test";
++  const uint64_t requested = 2ull << 20;  // one 2 MiB page
++  pages.cache_limit_bytes = requested;
++  pages.demand_stage_rows = 2;
++  pages.prefetch_stage_rows = 2;
++  auto page_store = Store::Create(m.layout, pages);
++  Check(page_store != nullptr, "grant page create");
++  if (page_store) {
++    const uint64_t stage = 4096ull * 2 + 4096ull;
++    const uint64_t grant = stage + requested;
++    Check(page_store->Fit(grant), "grant page fit");
++    Runner run{m, *page_store, routes};
++    Check(run.Run(0, {0}), "grant page miss");
++    const auto stats = page_store->GetStats();
++    if (stats.map_bytes > 0) {
++      Check(stats.map_bytes <= requested,
++            "grant bounds device-page mapping including page rounding");
++      Check(stats.cache_bytes + 4096 <= requested,
++            "device-page payload plus margin stays within grant");
++    } else {
++      // Managed fallback when device pages are unavailable on this host.
++      Check(stats.cache_bytes <= requested, "fallback managed stays bounded");
++    }
++    (void)page_store->Release(UINT64_MAX);
++    Check(page_store->Restore() > 0, "grant page restore");
++  }
++}
++
++void TestReleaseZeroHoldsCache() {
++  RecordModel m(1, 1, {{4096}});
++  Policy policy;
++  policy.log_tag = "exl3_store_test";
++  policy.cache_limit_bytes = 6144;
++  policy.demand_stage_rows = 2;
++  auto store = Store::Create(m.layout, policy);
++  Check(store != nullptr, "release-zero create");
++  if (!store) return;
++  Check(store->Fit(kAmpleGrant), "release-zero fit");
++  const auto seeded = store->GetStats();
++  Check(seeded.cache_bytes == 4096, "release-zero one slot seeded");
++  // Release(0) must still hold the cache at what is left until Restore.
++  Check(store->Release(0) == 0, "release-zero frees nothing");
++  Check(store->Restore() > 0, "release-zero holds the cache until Restore");
++}
++
+ void TestManagedMisalignedAllocation() {
+   setenv("DS41_EXPERT_TEST_MANAGED_MISALIGN", "1", 1);
+   RecordModel m(4, 2, {{4096, 8192, 12288, 4096}});
+@@ -673,6 +746,8 @@
+   TestPaddedRecordStageAlignment();
+   TestClosedRecordFileRejected();
+   TestAlignmentBothPaths(routes);
++  TestGrantBoundsPhysicalAllocations(routes);
++  TestReleaseZeroHoldsCache();
+   TestManagedMisalignedAllocation();
+   (void)hipFree(routes);
+   std::printf("exl3 store: %s\n", ok ? "PASS" : "FAIL");
+diff -ruN a/src/runtime/hip/expert_stream/store.cpp b/src/runtime/hip/expert_stream/store.cpp
+--- a/src/runtime/hip/expert_stream/store.cpp	2026-12-24 09:01:38.287951770 -0600
++++ b/src/runtime/hip/expert_stream/store.cpp	2026-12-24 09:14:51.953921504 -0600
+@@ -67,6 +67,7 @@
+   uint8_t* base = nullptr;
+   void* raw = nullptr;  // managed allocation base (may precede aligned base)
+   uint64_t bytes = 0;                                  // mapped (or allocated)
++  uint64_t physical = 0;  // bytes charged against the grant (incl. overhead)
+   std::vector<hipMemGenericAllocationHandle_t> pages;  // empty: managed
+   uint32_t size_class = 0;
+   uint64_t class_used = 0;  // the class's slot bytes before this chunk's
+@@ -111,6 +112,10 @@
+ }
+ 
+ bool DevicePagesAvailable(int device, uint64_t cache_limit_bytes) {
++  if (const char* test_managed =
++          std::getenv("DS41_EXPERT_TEST_NO_DEVICE_PAGES");
++      test_managed && *test_managed)
++    return false;
+   if (!platform::DevicePagesUseHostMemory())
+     return false;
+   int supported = 0;
+@@ -705,12 +710,19 @@
+       // Device work of this thread's own: a remap barrier elsewhere waits
+       // for it and holds the next upload back (RemapBarrier).
+       const mem::DeviceWorkScope device_work;
+-      if (hipMemcpyAsync(task.destination, buffer + skip, task.bytes,
+-                         hipMemcpyHostToDevice,
+-                         streams_[index]) != hipSuccess ||
+-          hipEventRecord(events_[index], streams_[index]) != hipSuccess ||
+-          hipEventSynchronize(events_[index]) != hipSuccess)
++      bool ok = hipMemcpyAsync(task.destination, buffer + skip, task.bytes,
++                               hipMemcpyHostToDevice,
++                               streams_[index]) == hipSuccess;
++      if (ok && hipEventRecord(events_[index], streams_[index]) != hipSuccess)
++        ok = false;
++      if (ok && hipEventSynchronize(events_[index]) != hipSuccess) ok = false;
++      if (!ok) {
++        (void)hipGetLastError();
++        // A failed event record/synchronize does not cancel the queued copy;
++        // drain the stream before the caller can reuse or release the target.
++        (void)hipStreamSynchronize(streams_[index]);
+         return false;
++      }
+     }
+     if (task.job_bytes)
+       task.job_bytes->fetch_add(task.bytes);
+@@ -1024,6 +1036,8 @@
+   uint32_t demand_layer = kNoSlot;
+   std::unique_ptr<ReadPool> readers;
+   uint64_t cache_limit = 0;
++  uint64_t physical_limit = std::numeric_limits<uint64_t>::max();
++  uint64_t physical_bytes = 0;  // actual cache allocations incl. overhead
+   uint64_t requested_limit = 0;  // Policy::cache_limit_bytes; 0: the grant
+   bool granted = false;          // Fit ran: the host sized the cache
+   uint64_t granted_limit = 0;    // the cache's limit from Fit; Release lowers
+@@ -1121,6 +1135,7 @@
+    * class's range ends where the chunk began. */
+   void free_last_chunk() {
+     Chunk& chunk = chunks.back();
++    physical_bytes -= chunk.physical;
+     if (chunk.pages.empty()) {
+       (void)hipFree(chunk.raw ? chunk.raw : chunk.base);
+       (void)hipGetLastError();
+@@ -1167,6 +1182,9 @@
+     if (stats.cache_bytes >= cache_limit)
+       return false;
+     available = std::min(available, cache_limit - stats.cache_bytes);
++    if (physical_bytes >= physical_limit)
++      return false;
++    const uint64_t physical_room = physical_limit - physical_bytes;
+     const uint64_t slot_bytes = class_bytes[size_class];
+     // A chunk holds at least one slot, even of an expert above kChunkBytes.
+     uint64_t count =
+@@ -1180,11 +1198,32 @@
+       if (pages_refused)
+         return false;
+       ClassRange& range = ranges[size_class];
+-      const uint64_t end = range.used + count * slot_bytes + read_margin;
+-      const uint64_t bytes =
+-          end > range.mapped
+-              ? (end - range.mapped + kPageBytes - 1) / kPageBytes * kPageBytes
+-              : kPageBytes;
++      const auto bytes_for = [&](uint64_t c) {
++        const uint64_t end = range.used + c * slot_bytes + read_margin;
++        return end > range.mapped
++                   ? (end - range.mapped + kPageBytes - 1) / kPageBytes *
++                         kPageBytes
++                   : kPageBytes;
++      };
++      // Bound the page mapping by the grant as well as by the payload
++      // budget and the reserved address range.
++      if (range.base && range.mapped + bytes_for(1) > range.reserved)
++        return false;
++      auto fits = [&](uint64_t c) {
++        const uint64_t need = bytes_for(c);
++        return need <= physical_room &&
++               (!range.base || range.mapped + need <= range.reserved);
++      };
++      if (!fits(1)) return false;
++      if (!fits(count)) {
++        uint64_t lo = 1, hi = count;
++        while (lo < hi) {
++          const uint64_t mid = lo + (hi - lo + 1) / 2;
++          if (fits(mid)) lo = mid; else hi = mid - 1;
++        }
++        count = lo;
++      }
++      const uint64_t bytes = bytes_for(count);
+       if (settle_backoff.count() != 0 &&
+           mem::RemapBarrier::Clean(settle_failed_at)) {
+         settle_backoff = std::chrono::milliseconds{0};
+@@ -1229,15 +1268,21 @@
+       count = std::min((range.mapped - read_margin - range.used) / slot_bytes,
+                        available / slot_bytes);
+       chunk.class_used = range.used;
++      chunk.physical = bytes;
+       first = range.base + range.used;
+       range.used += count * slot_bytes;
+     } else {
+       // Managed allocations are only guaranteed to be suitably aligned for
+       // any object, not 4 KiB. Over-allocate and align the usable base,
+       // retaining the raw pointer for hipFree.
++      const uint64_t overhead = read_margin + kRecordAlign;
++      if (physical_room <= overhead) return false;
++      count = std::min(count, (physical_room - overhead) / slot_bytes);
++      if (!count) return false;
+       void* allocation = nullptr;
+       const uint64_t usable = count * slot_bytes + read_margin;
+-      if (gufo::hip::AllocateManaged(&allocation, usable + kRecordAlign) !=
++      const uint64_t allocation_bytes = usable + kRecordAlign;
++      if (gufo::hip::AllocateManaged(&allocation, allocation_bytes) !=
+           hipSuccess)
+         return false;
+       uintptr_t address = reinterpret_cast<uintptr_t>(allocation);
+@@ -1253,6 +1298,7 @@
+       chunk.raw = allocation;
+       chunk.base = reinterpret_cast<uint8_t*>(aligned);
+       chunk.bytes = usable;
++      chunk.physical = allocation_bytes;
+       first = chunk.base;
+     }
+     if (record_mode &&
+@@ -1276,6 +1322,7 @@
+     }
+     const uint64_t bytes = count * slot_bytes;
+     chunks.push_back(std::move(chunk));
++    physical_bytes += chunks.back().physical;
+     chunk_first.push_back(static_cast<uint32_t>(slots.size()));
+     stats.cache_bytes += bytes;
+     for (uint64_t i = 0; i < count; ++i) {
+@@ -1284,7 +1331,6 @@
+     }
+     return true;
+   }
+-
+   /* Refills the class's victim list: the kVictims lowest keep values among
+    * occupied slots of class `own`, ascending, or among larger classes when
+    * `own` has none, so a smaller class does not take a larger class's slots
+@@ -1309,8 +1355,8 @@
+     const auto scan = [&](bool larger) {
+       for (uint32_t i = 0; i < slots.size(); ++i) {
+         const Slot& s = slots[i];
+-        if (s.layer == kNoSlot ||
+-            (larger ? s.size_class <= own : s.size_class != own))
++        if (s.layer == kNoSlot || s.size_class < own ||
++            (larger ? s.size_class == own : s.size_class != own))
+           continue;
+         const Entry& e = entry(s.layer, s.expert);
+         /* Decode weighs an expert held in a larger class's slot by the
+@@ -1429,13 +1475,16 @@
+       return true;
+     const auto t0 = std::chrono::steady_clock::now();
+     size_t drop = chunks.size();
+-    uint64_t freed = 0;
+-    while (drop > 0 && stats.cache_bytes - freed > limit) {
++    uint64_t freed = 0, physical_freed = 0;
++    while (drop > 0 &&
++           (stats.cache_bytes - freed > limit ||
++            physical_bytes - physical_freed > physical_limit)) {
+       --drop;
+       const uint32_t first = chunk_first[drop];
+       const uint32_t end =
+           drop + 1 < chunks.size() ? chunk_first[drop + 1] : slots.size();
+       freed += uint64_t(end - first) * class_bytes[slots[first].size_class];
++      physical_freed += chunks[drop].physical;
+     }
+     const uint32_t cut = chunk_first[drop];
+     if (hipDeviceSynchronize() != hipSuccess) {
+@@ -1748,7 +1797,8 @@
+         platform::ReopenRandomReadFile(file, direct);
+     if (platform::FileValid(handle)) {
+       OwnedFileGuard guard{handle};
+-      store->owned_files.push_back(guard.Release());
++      store->owned_files.push_back(guard.file);
++      guard.Release();
+       (direct ? to.direct : to.file) = handle;
+     }
+     reopened.emplace_back(file, to);
+@@ -2058,9 +2108,14 @@
+   } catch (...) {
+     return fail("out of memory tracking the tails file");
+   }
+-  if (keep_tails) store->owned_files.push_back(tails_guard.Release());
+-  if (platform::FileValid(reopened_guard.file))
+-    store->owned_files.push_back(reopened_guard.Release());
++  if (keep_tails) {
++    store->owned_files.push_back(tails_guard.file);
++    tails_guard.Release();
++  }
++  if (platform::FileValid(reopened_guard.file)) {
++    store->owned_files.push_back(reopened_guard.file);
++    reopened_guard.Release();
++  }
+   // Commit the new pair only after both handles are owned, then close any
+   // previous tails pair so repeated attachments cannot mix handles.
+   const auto close_old = [&](platform::PlatformFile file) {
+@@ -3354,7 +3409,7 @@
+ 
+ uint64_t Store::Release(uint64_t bytes) {
+   Impl* store = impl_.get();
+-  if (!bytes || !store->granted)
++  if (!store->granted)
+     return 0;
+   PredictFlush();
+   // Held so no prediction starts a prefetch while slots move.
+@@ -3533,6 +3588,9 @@
+   uint64_t limit = grant_bytes > stage_bytes ? grant_bytes - stage_bytes : 0;
+   if (store->requested_limit)
+     limit = std::min(limit, store->requested_limit);
++  // The grant bounds actual cache allocations, not just slot payloads.
++  store->physical_limit =
++      grant_bytes > stage_bytes ? grant_bytes - stage_bytes : 0;
+   store->cache_limit = limit;
+   store->granted_limit = limit;
+   store->released = 0;
+diff -ruN a/tests/runtime/hip/expert_stream_test.cpp b/tests/runtime/hip/expert_stream_test.cpp
+--- a/tests/runtime/hip/expert_stream_test.cpp	2026-12-24 09:01:38.270104204 -0600
++++ b/tests/runtime/hip/expert_stream_test.cpp	2026-12-24 09:15:28.089215008 -0600
+@@ -212,6 +212,12 @@
+ // A grant large enough that cache_limit_bytes alone bounds the cache.
+ constexpr uint64_t kAmpleGrant = uint64_t{1} << 40;
+ 
++// Grants are physical budgets: add worst-case device-page rounding (2 MiB
++// per chunk) so small test payloads can still map a page.
++uint64_t Grant(uint64_t stage, uint64_t payload, uint64_t chunks = 8) {
++  return stage + payload + chunks * (uint64_t{2} << 20);
++}
++
+ // Fit fills the cache; the checks of cold misses, admission and eviction
+ // start from an empty one that misses refill.
+ bool FitEmpty(Store& store) {
+@@ -315,7 +321,7 @@
+   if (!m.ok)
+     return;
+   Policy policy;
+-  policy.cache_limit_bytes = 64 * m.Slot(0);
++  policy.cache_limit_bytes = 4 * m.Slot(0);
+   policy.log_tag = "expert_stream_test";
+   policy.ranking_source = "test ranking";
+   policy.ranking = {{3, 0, 1}};
+@@ -339,7 +345,7 @@
+   // room left from the ranking, outside the statistics.
+   const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+   const auto before = store->GetStats();
+-  Check(store->Fit(stage + 4 * m.Slot(0)), "one-piece fit");
++  Check(store->Fit(Grant(stage, 4 * m.Slot(0))), "one-piece fit");
+   Check(store->GetStats().cache_bytes > 0 &&
+             store->GetStats().cache_bytes <= 4 * m.Slot(0),
+         "one-piece fit bound");
+@@ -383,23 +389,28 @@
+ void ReleaseKeepsHottest(int32_t* routes) {
+   // One size class filled in two chunks: the older holds the two experts
+   // ranked first, the newer the next two, which then take every route.
+-  Model m(16, 2, {{3000}, {3000}});
++  Model m(16, 2, {{8000}, {8000}});
+   Check(m.ok, "release-keep fixture");
+   if (!m.ok)
+     return;
+   Policy policy;
+-  policy.cache_limit_bytes = 64 * m.Slot(0);
++  policy.cache_limit_bytes = 4 * m.Slot(0);
+   policy.log_tag = "expert_stream_test";
+   policy.ranking_source = "test ranking";
+   policy.ranking = {{0, 0, 4}, {0, 1, 3}, {0, 2, 2}, {0, 3, 1}};
++  // Force managed memory so per-chunk alignment overhead is below one slot
++  // and the two incremental grants allocate one chunk of two slots each.
++  setenv("DS41_EXPERT_TEST_NO_DEVICE_PAGES", "1", 1);
+   auto store = Store::Create(m.layout, policy);
++  unsetenv("DS41_EXPERT_TEST_NO_DEVICE_PAGES");
+   Check(store != nullptr, "release-keep create");
+   if (!store)
+     return;
+   Runner run{m, *store, routes};
+-  const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + 2 * m.Slot(0)) &&
+-            store->Fit(stage + 4 * m.Slot(0)) &&
++  const uint64_t stage = uint64_t{8000} * policy.prefetch_stage_rows;
++  const uint64_t align = 4096;
++  Check(store->Fit(stage + 2 * m.Slot(0) + align) &&
++            store->Fit(stage + 4 * m.Slot(0) + 2 * align) &&
+             store->GetStats().cache_bytes == 4 * m.Slot(0),
+         "release-keep fit in two chunks");
+   for (int i = 0; i < 4; ++i)
+@@ -422,7 +433,7 @@
+   // Two layers in two size classes, each class filled in its own chunk of two
+   // slots. The larger class's coldest expert is colder than every smaller
+   // one, yet a smaller layer's miss evicts a slot of its own class.
+-  Model m(16, 2, {{3072}, {2048}});
++  Model m(16, 2, {{3072}, {1000}});
+   Check(m.ok, "eviction-class fixture");
+   if (!m.ok)
+     return;
+@@ -437,8 +448,8 @@
+     return;
+   Runner run{m, *store, routes};
+   const uint64_t stage = uint64_t{3072} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + 2 * m.Slot(1)) &&
+-            store->Fit(stage + policy.cache_limit_bytes) &&
++  Check(store->Fit(Grant(stage, 2 * m.Slot(1))) &&
++            store->Fit(Grant(stage, policy.cache_limit_bytes)) &&
+             store->GetStats().cache_bytes == policy.cache_limit_bytes,
+         "eviction-class fit fills both classes");
+   // Layer 0's expert 1 ages on its layer's clock; layer 1's experts do not.
+@@ -461,7 +472,7 @@
+   // (a long prompt's last pass); decode then evicts within the class by keep
+   // value per byte, so the prompt's expert, as used as the class's own but
+   // holding a larger slot than it fills, goes first.
+-  Model m(16, 2, {{3072}, {2048}});
++  Model m(16, 2, {{3072}, {1000}});
+   Check(m.ok, "eviction-batch fixture");
+   if (!m.ok)
+     return;
+@@ -477,8 +488,8 @@
+     return;
+   Runner run{m, *store, routes};
+   const uint64_t stage = uint64_t{3072} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + 2 * m.Slot(1)) &&
+-            store->Fit(stage + policy.cache_limit_bytes) &&
++  Check(store->Fit(Grant(stage, 2 * m.Slot(1))) &&
++            store->Fit(Grant(stage, policy.cache_limit_bytes)) &&
+             store->GetStats().cache_bytes == policy.cache_limit_bytes,
+         "eviction-batch fit fills both classes");
+   for (int i = 0; i < 8; ++i)
+@@ -510,7 +521,7 @@
+   // As EvictionFollowsBatch, but the class's own expert has aged well past
+   // the prompt's expert in its larger slot: decode keeps the prompt's expert,
+   // whose keep value per byte stays higher, and evicts the colder one.
+-  Model m(16, 2, {{3072}, {2048}});
++  Model m(16, 2, {{3072}, {1000}});
+   Check(m.ok, "eviction-bytes fixture");
+   if (!m.ok)
+     return;
+@@ -526,8 +537,8 @@
+     return;
+   Runner run{m, *store, routes};
+   const uint64_t stage = uint64_t{3072} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + 2 * m.Slot(1)) &&
+-            store->Fit(stage + policy.cache_limit_bytes) &&
++  Check(store->Fit(Grant(stage, 2 * m.Slot(1))) &&
++            store->Fit(Grant(stage, policy.cache_limit_bytes)) &&
+             store->GetStats().cache_bytes == policy.cache_limit_bytes,
+         "eviction-bytes fit fills both classes");
+   for (int i = 0; i < 8; ++i)
+@@ -570,7 +581,7 @@
+     return;
+   Runner run{m, *store, routes};
+   const uint64_t stage = uint64_t{2048} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + policy.cache_limit_bytes) &&
++  Check(store->Fit(Grant(stage, policy.cache_limit_bytes)) &&
+             store->GetStats().cache_bytes == policy.cache_limit_bytes,
+         "cycle-shift fit fills the class");
+   const auto hits = [&] { return store->GetStats().hits; };
+@@ -612,7 +623,7 @@
+     return;
+   Runner run{m, *store, routes};
+   const uint64_t stage = uint64_t{2048} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + policy.cache_limit_bytes) &&
++  Check(store->Fit(Grant(stage, policy.cache_limit_bytes)) &&
+             store->GetStats().cache_bytes == policy.cache_limit_bytes,
+         "cycle-rebuild fit fills the class");
+   const auto hits = [&] { return store->GetStats().hits; };
+@@ -655,7 +666,7 @@
+     return;
+   Runner run{m, *store, routes};
+   const uint64_t stage = uint64_t{2048} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + policy.cache_limit_bytes) &&
++  Check(store->Fit(Grant(stage, policy.cache_limit_bytes)) &&
+             store->GetStats().cache_bytes == policy.cache_limit_bytes,
+         "ranked fit fills the class");
+   const auto hits = [&] { return store->GetStats().hits; };
+@@ -755,7 +766,7 @@
+   if (!m.ok)
+     return;
+   Policy policy;
+-  policy.cache_limit_bytes = 6 * m.Slot(0);
++  policy.cache_limit_bytes = 2 * m.Slot(0);
+   policy.log_tag = "expert_stream_test";
+   auto store = Store::Create(m.layout, policy);
+   Check(store != nullptr, "caller-stream create");
+@@ -780,7 +791,7 @@
+   // The prefetch stage: each piece's widest layer, plus its margin.
+   const uint64_t stage = uint64_t{1200 + 700} * policy.prefetch_stage_rows +
+                          2 * uint64_t{m.layout.read_margin_bytes};
+-  Check(store->Fit(stage + 2 * m.Slot(0)), "caller-stream refit");
++  Check(store->Fit(Grant(stage, 2 * m.Slot(0))), "caller-stream refit");
+   Check(store->GetStats().cache_bytes <= 2 * m.Slot(0),
+         "caller-stream fit counts the margin");
+   Check(run.Run(1, {3, 4}), "caller-stream after fit");
+@@ -901,7 +912,7 @@
+   if (!m.ok)
+     return;
+   Policy policy;
+-  policy.cache_limit_bytes = 64 * m.Slot(0);
++  policy.cache_limit_bytes = 2 * m.Slot(0);
+   policy.log_tag = "expert_stream_test";
+   policy.ranking_source = "test ranking";
+   policy.ranking = {{0, 0, 2}, {0, 1, 1}};
+@@ -910,7 +921,8 @@
+   if (!store)
+     return;
+   const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + 2 * m.Slot(0)) && store->GetStats().cache_bytes > 0,
++  Check(store->Fit(Grant(stage, 2 * m.Slot(0))) &&
++              store->GetStats().cache_bytes > 0,
+         "teardown fit");
+   Check(store->Release(1) > 0 && store->GetStats().cache_bytes == 0,
+         "teardown release frees the cache");
+@@ -939,7 +951,7 @@
+   gufo::mem::FreeAddresses(range, gufo::mem::kPageBytes,
+                            gufo::mem::RemapBarrier::Stamp());
+   Policy policy;
+-  policy.cache_limit_bytes = 64 * m.Slot(0);
++  policy.cache_limit_bytes = 2 * m.Slot(0);
+   policy.log_tag = "expert_stream_test";
+   policy.ranking_source = "test ranking";
+   policy.ranking = {{0, 0, 2}, {0, 1, 1}};
+@@ -949,7 +961,8 @@
+   if (!store)
+     return;
+   const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + 2 * m.Slot(0)) && store->GetStats().cache_bytes > 0,
++  Check(store->Fit(Grant(stage, 2 * m.Slot(0))) &&
++              store->GetStats().cache_bytes > 0,
+         "new range fit");
+   Check(gufo::mem::RemapBarrier::Stats().settles > settles,
+         "a range reserved after pages were given back settles first");
+@@ -965,7 +978,7 @@
+   if (!m.ok)
+     return;
+   Policy policy;
+-  policy.cache_limit_bytes = 64 * m.Slot(0);
++  policy.cache_limit_bytes = 4 * m.Slot(0);
+   policy.log_tag = "expert_stream_test";
+   policy.ranking_source = "test ranking";
+   policy.ranking = {{0, 0, 2}, {0, 1, 1}};
+@@ -975,8 +988,8 @@
+     return;
+   Runner run{m, *store, routes};
+   const uint64_t stage = uint64_t{3000} * policy.prefetch_stage_rows;
+-  Check(store->Fit(stage + 4 * m.Slot(0)) && store->Release(1) > 0 &&
+-            store->Restore() > 0,
++  Check(store->Fit(Grant(stage, 4 * m.Slot(0))) &&
++            store->Release(1) > 0 && store->Restore() > 0,
+         "back-off release and restore");
+   using gufo::mem::RemapBarrier;
+   RemapBarrier::SetTranslationFlush(+[]() noexcept { return false; });
+@@ -1031,7 +1044,7 @@
+                              RemapBarrier::Stamp());
+   const auto before = RemapBarrier::Stats().unflushed;
+   const uint64_t stage = uint64_t{5000} * policy.prefetch_stage_rows;
+-  (void)store->Fit(stage + 4 * m.Slot(1));
++  (void)store->Fit(Grant(stage, 4 * m.Slot(1)));
+   Check(store->GetStats().cache_bytes == 0, "new class fit maps nothing");
+   Check(RemapBarrier::Stats().unflushed - before == 1,
+         "a class without its range waits for the back-off");
+diff -ruN a/tools/models/deepseek41flash/compare_logits.py b/tools/models/deepseek41flash/compare_logits.py
+--- a/tools/models/deepseek41flash/compare_logits.py	2026-12-24 09:01:38.288639737 -0600
++++ b/tools/models/deepseek41flash/compare_logits.py	2026-12-24 09:04:43.251490103 -0600
+@@ -54,6 +54,11 @@
+               f"{(argmax == ref_argmax).mean():8.4f}")
+ 
+ 
++def _sha256_bytes(data):
++    import hashlib
++    return hashlib.sha256(data).hexdigest()
++
++
+ def _sha256_file(path):
+     import hashlib
+     h = hashlib.sha256()
+@@ -64,23 +69,94 @@
+ 
+ 
+ def load_panel(panel_dir):
+-    """Load the frozen quality panel manifest and per-document token ids."""
++    """Load and fully validate the frozen quality panel manifest and ids."""
+     import json
+     import os
+     manifest_path = os.path.join(panel_dir, "manifest.json")
+-    manifest = json.load(open(manifest_path, encoding="utf-8"))
++    with open(manifest_path, encoding="utf-8") as f:
++        manifest = json.load(f)
++    if not isinstance(manifest, dict):
++        raise ValueError("panel manifest is not an object")
++    if manifest.get("schema") != "deepspire-exl3-quality-panel-v1":
++        raise ValueError(f"unexpected panel schema: {manifest.get('schema')!r}")
++    panel = manifest.get("panel")
++    entries = manifest.get("documents")
++    if not isinstance(panel, dict) or not isinstance(entries, list):
++        raise ValueError("panel manifest is missing panel/documents")
++    expected_docs = panel.get("documents")
++    tokens_per_doc = panel.get("tokens_per_document")
++    scored_per_doc = panel.get("scored_transitions_per_document")
++    scored_positions = panel.get("scored_positions")
++    domain_quota = panel.get("domains")
++    if (not isinstance(expected_docs, int) or expected_docs != len(entries)):
++        raise ValueError(
++            f"panel document count {len(entries)} != manifest {expected_docs}")
++    if (not isinstance(tokens_per_doc, int) or tokens_per_doc < 2 or
++            not isinstance(scored_per_doc, int) or
++            scored_per_doc != tokens_per_doc - 1 or
++            not isinstance(scored_positions, int) or
++            not isinstance(domain_quota, dict) or not domain_quota):
++        raise ValueError("invalid panel geometry in manifest")
++    seen_ids = set()
++    seen_domains = {}
++    total_positions = 0
+     docs = []
+-    for entry in manifest["documents"]:
++    panel_root = os.path.realpath(panel_dir)
++    for entry in entries:
++        if not isinstance(entry, dict):
++            raise ValueError("panel document entry is not an object")
++        for key in ("id", "domain", "ids_file", "token_count",
++                    "scored_transitions", "ids_sha256"):
++            if key not in entry:
++                raise ValueError(f"panel document missing {key}")
++        doc_id = entry["id"]
++        if not isinstance(doc_id, str) or not doc_id or doc_id in seen_ids:
++            raise ValueError(f"invalid or duplicate panel document id: {doc_id!r}")
++        seen_ids.add(doc_id)
++        domain = entry["domain"]
++        if not isinstance(domain, str) or not domain:
++            raise ValueError(f"invalid domain for {doc_id}")
++        seen_domains[domain] = seen_domains.get(domain, 0) + 1
++        if entry.get("token_count") != tokens_per_doc:
++            raise ValueError(f"{doc_id}: token_count mismatch")
++        if entry.get("scored_transitions") != scored_per_doc:
++            raise ValueError(f"{doc_id}: scored_transitions mismatch")
+         ids_path = os.path.join(panel_dir, entry["ids_file"])
+-        ids = np.array([int(x) for x in open(ids_path).read().split(",")])
+-        if ids.size < 2:
+-            raise ValueError(f"panel document {entry['id']} has too few tokens")
++        if os.path.commonpath([panel_root,
++                               os.path.realpath(ids_path)]) != panel_root:
++            raise ValueError(f"{doc_id}: ids_file escapes panel directory")
++        with open(ids_path, "rb") as f:
++            raw_ids = f.read()
++        actual_sha = _sha256_bytes(raw_ids)
++        if not isinstance(entry["ids_sha256"], str) or                 actual_sha != entry["ids_sha256"].lower():
++            raise ValueError(
++                f"{doc_id}: ids_sha256 mismatch (got {actual_sha}, "
++                f"manifest {entry.get('ids_sha256')!r})")
++        try:
++            fields = raw_ids.decode("utf-8").strip().split(",")
++            ids = np.array([int(x) for x in fields], dtype=np.int64)
++        except (UnicodeDecodeError, ValueError) as exc:
++            raise ValueError(f"{doc_id}: malformed ids file: {exc}") from exc
++        if ids.size != tokens_per_doc:
++            raise ValueError(
++                f"{doc_id}: has {ids.size} token ids, expected {tokens_per_doc}")
++        if ((ids < 0) | (ids >= VOCAB)).any():
++            raise ValueError(f"{doc_id}: token id out of vocabulary range")
++        total_positions += int(entry["scored_transitions"])
+         docs.append({
+-            "id": entry["id"],
+-            "domain": entry["domain"],
++            "id": doc_id,
++            "domain": domain,
+             "ids": ids,
+             "ids_path": ids_path,
++            "ids_sha256": entry["ids_sha256"],
+         })
++    if seen_domains != {str(k): int(v) for k, v in domain_quota.items()}:
++        raise ValueError(
++            f"panel domain counts {seen_domains} != manifest {domain_quota}")
++    if total_positions != scored_positions:
++        raise ValueError(
++            f"panel scored positions {total_positions} != manifest "
++            f"{scored_positions}")
+     return manifest, manifest_path, docs
+ 
+ 
+@@ -117,6 +193,8 @@
+             lp = log_softmax(chunk)
+             nll[s:e] = -lp[np.arange(e - s), ids[s + 1:e + 1]]
+             argmax[s:e] = lp.argmax(1)
++        if check_finite and n >= 2 and not np.isfinite(rows[n - 1]).all():
++            finite = False
+         nll_by_doc.append(nll)
+         argmax_by_doc.append(argmax)
+         per_doc.append({
+@@ -158,14 +236,44 @@
+     return nll_by_doc, argmax_by_doc, by_domain, summary
+ 
+ 
++def block_and_document_stats(doc_diffs):
++    """Document-preserving 100-token block SE plus document-level statistics."""
++    blocks = []
++    doc_means = []
++    for dd in doc_diffs:
++        dd = np.asarray(dd, dtype=np.float64)
++        if dd.size == 0:
++            continue
++        doc_means.append(float(dd.mean()))
++        for s in range(0, dd.size, 100):
++            blocks.append(float(dd[s:s + 100].mean()))
++    se = float(np.std(blocks, ddof=1) / np.sqrt(len(blocks))) if len(blocks) > 1 else None
++    doc_se = (float(np.std(doc_means, ddof=1) / np.sqrt(len(doc_means)))
++              if len(doc_means) > 1 else None)
++    boot_ci = None
++    if len(doc_means) > 1:
++        rng = np.random.default_rng(0)
++        means = np.asarray(doc_means, dtype=np.float64)
++        draws = rng.integers(0, means.size, size=(2000, means.size))
++        boot = means[draws].mean(axis=1)
++        boot_ci = [float(np.percentile(boot, 2.5)),
++                   float(np.percentile(boot, 97.5))]
++    return {"block_se_100": se, "document_se": doc_se,
++            "document_bootstrap_ci95": boot_ci,
++            "blocks": len(blocks), "documents": len(doc_means)}
++
++
+ def compare_panel_runs(ref_dir, run_dir, docs):
+     """Compare one run lane against a reference lane on the frozen panel."""
+     import os
+-    ref_nll, ref_argmax, _, ref_sum = score_panel_run(ref_dir, docs, check_finite=False)
+-    run_nll, run_argmax, _, run_sum = score_panel_run(run_dir, docs, check_finite=False)
+-    diff = np.concatenate([r - a for r, a in zip(run_nll, ref_nll)])
+-    blocks = diff[: len(diff) // 100 * 100].reshape(-1, 100).mean(1)
+-    se = float(blocks.std(ddof=1) / np.sqrt(len(blocks))) if len(blocks) else None
++    ref_nll, ref_argmax, _, ref_sum = score_panel_run(ref_dir, docs, check_finite=True)
++    run_nll, run_argmax, _, run_sum = score_panel_run(run_dir, docs, check_finite=True)
++    doc_diffs = [r - a for r, a in zip(run_nll, ref_nll)]
++    diff = np.concatenate(doc_diffs)
++    stats = block_and_document_stats(doc_diffs)
++    se = stats["block_se_100"]
++    doc_se = stats["document_se"]
++    boot_ci = stats["document_bootstrap_ci95"]
+     kl_ref_run = []
+     kl_run_ref = []
+     agree = 0
+@@ -198,6 +306,8 @@
+         "ppl": run_sum["ppl"],
+         "dNLL": float(diff.mean()),
+         "block_se_100": se,
++        "document_se": doc_se,
++        "document_bootstrap_ci95": boot_ci,
+         "kl_ref_run": {
+             "mean": float(kl_a.mean()),
+             "p99": float(np.percentile(kl_a, 99)),
+@@ -238,9 +348,12 @@
+     """Per-token width-code bins and per-projection histograms from a trace.
+ 
+     Projection slots are the three projections per routed expert slot
+-    (w1,w2,w3 = gate,down,up). A token is low-K when K in {1,1.5} is >=75% of
+-    its routed projection slots, high-K when K in {2,2.5} is >=25%, otherwise
+-    mixed. Returns the histogram/coverage and per-run per-bin NLL/top-1.
++    (w1,w2,w3 = gate,down,up). Bins are disjoint: low_k when K in {1,1.5} is
++    >=75% and K in {2,2.5} is <25% of routed projection slots; high_k when
++    high-K >=25% and low-K <75%; overlap when both thresholds hold at the
++    75%/25% boundary; mixed otherwise. Returns the histogram/coverage and
++    per-run per-bin NLL/top-1. Slices are conditioned on the supplied route
++    trace (shared across runs unless each lane has its own trace).
+     """
+     import os
+     codes = load_width_codes(sidecar_dir)
+@@ -250,11 +363,11 @@
+     total_slots = 0
+     valid_slots = 0
+     full_positions = 0
+-    ref_nll, ref_argmax, _, _ = score_panel_run(ref_dir, docs, check_finite=False)
++    ref_nll, ref_argmax, _, _ = score_panel_run(ref_dir, docs, check_finite=True)
+     run_scores = {}
+     run_bins = {}
+     for run_dir in run_dirs:
+-        nll, argmax, _, _ = score_panel_run(run_dir, docs, check_finite=False)
++        nll, argmax, _, _ = score_panel_run(run_dir, docs, check_finite=True)
+         name = os.path.basename(os.path.normpath(run_dir))
+         run_scores[name] = (nll, argmax)
+         run_bins[name] = {}
+@@ -293,11 +406,13 @@
+                                     high += 1
+                         else:
+                             hist[bucket][str(k)] = hist[bucket].get(str(k), 0) + 1
+-            if total == 0:
+-                label = "mixed"
+-            elif low / total >= 0.75:
++            low_hit = total > 0 and low / total >= 0.75
++            high_hit = total > 0 and high / total >= 0.25
++            if low_hit and high_hit:
++                label = "overlap"
++            elif low_hit:
+                 label = "low_k"
+-            elif high / total >= 0.25:
++            elif high_hit:
+                 label = "high_k"
+             else:
+                 label = "mixed"
+@@ -313,6 +428,8 @@
+     out = {
+         "positions": len(bins),
+         "bin_counts": counts,
++        "route_trace": os.path.basename(os.path.normpath(route_dir)),
++        "route_conditioning": "shared_route_trace_for_all_runs",
+         "width_histogram": hist,
+         "projection_coverage": {
+             "routed_expert_slots": total_slots,

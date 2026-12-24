@@ -24,10 +24,13 @@ import json
 import os
 import platform
 import re
+import shlex
+import socket
 import statistics
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -67,51 +70,120 @@ PERSONAL_PATTERNS = (
 )
 
 
+def _host_patterns() -> tuple:
+    names = {platform.node(), "framework" + "-node-1"}
+    patterns = []
+    for name in sorted(n for n in names if n and n != "<host>"):
+        patterns.append(
+            re.compile(r"(?<![A-Za-z0-9_.-])" + re.escape(name) +
+                       r"(?![A-Za-z0-9_.-])")
+        )
+    return tuple(patterns)
+
+
+_HOST_PATTERNS = _host_patterns()
+
+RELEVANT_ENV_PREFIXES = ("DS41_", "EXL3_")
+RELEVANT_ENV_KEYS = frozenset({
+    "PREFILL_BATCH", "MODEL_ROOT", "MODEL_HOME", "DSPARK_MODEL",
+    "MMPROJ_MODEL", "FIRST_SHARD", "EXPERT_CACHE_BYTES",
+    "CACHE_RAM_BYTES", "CACHE_DISK_BYTES", "CONTEXT", "SESSIONS",
+    "MEMORY_PROFILE", "DSPARK_ENABLED", "VISION_ENABLED", "ROCM_PREFIX",
+    "ROCM_PATH",
+})
+
+
 def _sha256_file(path: str) -> str:
     if not os.path.exists(path):
         return ""
     h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
+    try:
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1 << 20), b""):
+                h.update(block)
+    except OSError:
+        return ""
     return h.hexdigest()
 
 
-def _sidecar_id_from_cmdline(cmdline: str) -> tuple[str, str]:
-    """Return (sidecar path, sidecar id) from the running server command."""
-    path = ""
-    tokens = cmdline.split()
-    for i, token in enumerate(tokens):
-        if token == "--exl3-expert-sidecar" and i + 1 < len(tokens):
-            path = tokens[i + 1]
-        elif token.startswith("--exl3-expert-sidecar="):
-            path = token.split("=", 1)[1]
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sanitize_value(value):
+    if isinstance(value, str):
+        return sanitize(value)
+    if isinstance(value, list):
+        return [_sanitize_value(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _sanitize_value(v) for k, v in value.items()}
+    return value
+
+
+def _extract_option(argv: list[str], name: str) -> str:
+    """Read --name value and --name=value from an argv list."""
+    for i, token in enumerate(argv):
+        if token == name and i + 1 < len(argv):
+            return argv[i + 1]
+        if token.startswith(name + "="):
+            return token.split("=", 1)[1]
+    return ""
+
+
+def _sidecar_path_from_argv(argv: list[str]) -> str:
+    return _extract_option(argv, "--exl3-expert-sidecar")
+
+
+def _sidecar_id_from_path(path: str) -> str:
     if not path:
-        path = os.environ.get("DS41_EXL3_SIDECAR", "")
-    if not path:
-        path = os.environ.get("EXL3_EXPERT_SIDECAR", "")
-    if not path:
-        return "", ""
+        return ""
     sidecar_id = ""
     try:
         current = os.path.join(path, "CURRENT")
         if os.path.isfile(current):
-            for line in open(current, encoding="utf-8"):
-                if line.startswith("sidecar_id="):
-                    sidecar_id = line.split("=", 1)[1].strip()
-                    break
+            with open(current, encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("sidecar_id="):
+                        sidecar_id = line.split("=", 1)[1].strip()
+                        break
         if not sidecar_id:
-            doc = json.load(open(os.path.join(path, "manifest.json"), encoding="utf-8"))
+            with open(os.path.join(path, "manifest.json"), encoding="utf-8") as f:
+                doc = json.load(f)
             sidecar_id = str(doc.get("sidecar_id", ""))
     except (OSError, ValueError):
         sidecar_id = ""
-    return path, sidecar_id
+    return sidecar_id
+
+
+def _sidecar_id_from_cmdline(cmdline, environ: dict | None = None) -> tuple[str, str]:
+    """Return (sidecar path, sidecar id) from the selected server only.
+
+    `cmdline` is either a string parsed with shlex.split or an argv list.
+    `environ` must be the selected server's environment; no fallback to the
+    campaign process environment is permitted.
+    """
+    if isinstance(cmdline, str):
+        try:
+            argv = shlex.split(cmdline)
+        except ValueError:
+            argv = []
+    else:
+        argv = list(cmdline)
+    path = _sidecar_path_from_argv(argv)
+    if not path and environ:
+        path = (environ.get("DS41_EXL3_SIDECAR") or
+                environ.get("EXL3_EXPERT_SIDECAR") or "")
+    if not path:
+        return "", ""
+    return path, _sidecar_id_from_path(path)
 
 
 def sanitize(value: str) -> str:
     """Strip this machine's identity from anything that goes into a record."""
     for pattern, replacement in PERSONAL_PATTERNS:
         value = pattern.sub(replacement, value)
+    for pattern in _HOST_PATTERNS:
+        value = pattern.sub("<host>", value)
     return value
 
 
@@ -124,61 +196,313 @@ def sh(*cmd: str) -> str:
         return ""
 
 
-def provenance(tag: str) -> dict:
-    manifest = os.path.join(ROOT, "config", "model-manifest.json")
-    digest = ""
-    if os.path.exists(manifest):
-        digest = hashlib.sha256(open(manifest, "rb").read()).hexdigest()
-    binary = os.path.join(ROOT, "bin", "gufo")
-    binary_sha = ""
-    if os.path.exists(binary):
-        h = hashlib.sha256()
-        with open(binary, "rb") as f:
-            for block in iter(lambda: f.read(1 << 20), b""):
-                h.update(block)
-        binary_sha = h.hexdigest()
-    cmdline = ""
-    for pid in sh("pgrep", "-f", "gufo serve llm").splitlines():
-        path = f"/proc/{pid}/cmdline"
-        if os.path.exists(path):
-            cmdline = open(path, "rb").read().replace(b"\0", b" ").decode().strip()
-            break
-    sidecar_path, sidecar_id = _sidecar_id_from_cmdline(cmdline)
-    relevant_env = {
-        key: sanitize(value)
-        for key, value in sorted(os.environ.items())
-        if key.startswith("DS41_") or key in ("PREFILL_BATCH", "EXL3_EXPERT_SIDECAR")
-    }
+def _parse_base_url(base_url: str) -> tuple[str, int]:
+    text = base_url or URL
+    if "://" not in text:
+        text = "http://" + text
+    parts = urllib.parse.urlsplit(text)
+    host = (parts.hostname or "127.0.0.1").lower()
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    return host, port
+
+
+def _hosts_match(requested: str, server_host: str) -> bool:
+    want = requested.lower().strip("[]")
+    have = (server_host or "127.0.0.1").lower().strip("[]")
+    if want == have:
+        return True
+    loopback = {"127.0.0.1", "localhost", "::1"}
+    wildcard = {"0.0.0.0", "::", "*", ""}
+    if want in loopback and have in (loopback | wildcard):
+        return True
+    return have in wildcard
+
+
+def _read_proc_cmdline(pid: int, proc_root: str = "/proc") -> tuple[list[str], bytes]:
+    path = os.path.join(proc_root, str(pid), "cmdline")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return [], b""
+    argv = [part.decode("utf-8", errors="replace")
+            for part in raw.split(b"\0") if part]
+    return argv, raw
+
+
+def _read_proc_environ(pid: int, proc_root: str = "/proc") -> tuple[dict[str, str], bytes]:
+    path = os.path.join(proc_root, str(pid), "environ")
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+    except OSError:
+        return {}, b""
+    env = {}
+    for entry in raw.split(b"\0"):
+        if not entry or b"=" not in entry:
+            continue
+        key, value = entry.split(b"=", 1)
+        env[key.decode("utf-8", errors="replace")] = value.decode(
+            "utf-8", errors="replace")
+    return env, raw
+
+
+def _proc_exe_and_hash(pid: int, proc_root: str = "/proc") -> tuple[str, str]:
+    link = os.path.join(proc_root, str(pid), "exe")
+    try:
+        exe_path = os.readlink(link)
+    except OSError:
+        exe_path = ""
+    target = exe_path
+    if target.endswith(" (deleted)"):
+        target = target[:-len(" (deleted)")]
+    digest = _sha256_file(target) if target else ""
+    if not digest:
+        try:
+            h = hashlib.sha256()
+            with open(link, "rb") as f:
+                for block in iter(lambda: f.read(1 << 20), b""):
+                    h.update(block)
+            digest = h.hexdigest()
+        except OSError:
+            digest = ""
+    return exe_path, digest
+
+
+def _is_gufo_server_argv(argv: list[str]) -> bool:
+    if not argv:
+        return False
+    base = os.path.basename(argv[0]).lower()
+    if "gufo" not in base:
+        return False
+    rest = argv[1:]
+    return "serve" in rest and "llm" in rest
+
+
+def _server_matches_url(argv: list[str], host: str, port: int) -> bool:
+    if not _is_gufo_server_argv(argv):
+        return False
+    port_text = _extract_option(argv, "--port")
+    try:
+        if int(port_text) != port:
+            return False
+    except (TypeError, ValueError):
+        return False
+    return _hosts_match(host, _extract_option(argv, "--host") or "127.0.0.1")
+
+
+def find_server_pid(base_url: str, proc_root: str = "/proc") -> int | None:
+    """Find the running Gufo server whose --host/--port serve base_url."""
+    host, port = _parse_base_url(base_url)
+    try:
+        entries = os.listdir(proc_root)
+    except OSError:
+        return None
+    matches = []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        argv, _ = _read_proc_cmdline(int(name), proc_root)
+        if _server_matches_url(argv, host, port):
+            matches.append(int(name))
+    return min(matches) if matches else None
+
+
+def _relevant_environment(env: dict[str, str]) -> dict[str, str]:
     return {
-        "tag": tag,
-        "timestamp": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "git_commit": sh("git", "rev-parse", "HEAD"),
-        "git_describe": sh("git", "describe", "--tags", "--always", "--dirty"),
-        "engine_version": sh(os.path.join(ROOT, "bin", "gufo"), "--version").splitlines()[:1],
-        "engine_binary_sha256": binary_sha,
-        "model_manifest_sha256": digest,
-        "patches_sha256sums_sha256": _sha256_file(os.path.join(ROOT, "patches", "SHA256SUMS")),
-        "patched_tree_manifest_sha256": _sha256_file(os.path.join(ROOT, "patches", "patched-tree.sha256")),
-        "build_info_sha256": _sha256_file(os.path.join(ROOT, "build", "BUILD-INFO")),
-        "sidecar_id": sidecar_id,
-        "exl3_sidecar_configured": bool(sidecar_path),
-        "environment": relevant_env,
-        "server_cmdline": sanitize(cmdline),
-        "hostname": sanitize(platform.node()),
-        "sanitized": "absolute user paths and hostname rewritten",
-        "kernel": platform.release(),
-        "distribution": " ".join(platform.linux_distribution()) if hasattr(platform, "linux_distribution") else "",
-        "machine": platform.machine(),
-        "cpu": next(
-            (
-                line.split(":", 1)[1].strip()
-                for line in open("/proc/cpuinfo").read().splitlines()
-                if line.startswith("model name")
-            ),
-            "",
-        ),
-        "hip_version": sh("/opt/rocm/bin/hipconfig", "--version"),
+        key: sanitize(value)
+        for key, value in sorted(env.items())
+        if key.startswith(RELEVANT_ENV_PREFIXES) or key in RELEVANT_ENV_KEYS
     }
+
+
+def _cpu_model_name() -> str:
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("model name"):
+                    return line.split(":", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _preflight_snapshot(preflight_path: str) -> dict | None:
+    if not preflight_path or not os.path.isfile(preflight_path):
+        return None
+    digest = _sha256_file(preflight_path)
+    try:
+        with open(preflight_path, encoding="utf-8") as f:
+            snapshot = json.load(f)
+    except (OSError, ValueError):
+        return {"path": sanitize(preflight_path), "sha256": digest,
+                "snapshot": None, "parse_error": True}
+    return {"path": sanitize(preflight_path), "sha256": digest,
+            "snapshot": _sanitize_value(snapshot)}
+
+
+def build_run_manifest(tag: str, base_url: str | None = None,
+                       proc_root: str = "/proc",
+                       preflight_path: str | None = None,
+                       root: str = ROOT) -> dict:
+    """Collect provenance bound to the server selected by base_url."""
+    timestamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    base = base_url or URL
+    if preflight_path is None:
+        preflight_path = os.path.join(root, "run", "preflight.json")
+    manifest_path = os.path.join(root, "config", "model-manifest.json")
+    local_binary = os.path.join(root, "bin", "gufo")
+    artifacts = {
+        "engine_binary_local_sha256": _sha256_file(local_binary),
+        "model_manifest_sha256": _sha256_file(manifest_path),
+        "patches_sha256sums_sha256": _sha256_file(
+            os.path.join(root, "patches", "SHA256SUMS")),
+        "patched_tree_manifest_sha256": _sha256_file(
+            os.path.join(root, "patches", "patched-tree.sha256")),
+        "build_info_sha256": _sha256_file(
+            os.path.join(root, "build", "BUILD-INFO")),
+    }
+    errors = []
+    warnings = []
+    pid = find_server_pid(base, proc_root)
+    server = {
+        "pid": pid,
+        "argv": [],
+        "cmdline": "",
+        "cmdline_nul_sha256": None,
+        "environment": {},
+        "environ_nul_sha256": None,
+        "executable_path": None,
+        "executable_sha256": None,
+    }
+    model_path = None
+    sidecar_path = None
+    sidecar_id = None
+    sidecar_configured = False
+    if pid is None:
+        errors.append(
+            f"server process not found for requested base URL {sanitize(base)}")
+    else:
+        argv, raw_cmdline = _read_proc_cmdline(pid, proc_root)
+        env, raw_environ = _read_proc_environ(pid, proc_root)
+        exe_path, exe_sha = _proc_exe_and_hash(pid, proc_root)
+        server.update({
+            "argv": [sanitize(arg) for arg in argv],
+            "cmdline": shlex.join([sanitize(arg) for arg in argv]),
+            "cmdline_nul_sha256": _sha256_bytes(raw_cmdline),
+            "environment": _relevant_environment(env),
+            "environ_nul_sha256": _sha256_bytes(raw_environ),
+            "executable_path": sanitize(exe_path) if exe_path else None,
+            "executable_sha256": exe_sha or None,
+        })
+        if not raw_cmdline:
+            errors.append(f"server pid {pid} command line is unreadable")
+        if not exe_sha:
+            errors.append(f"server pid {pid} executable hash is unavailable")
+        model_path = _extract_option(argv, "--model") or None
+        sidecar_path = _sidecar_path_from_argv(argv)
+        if not sidecar_path:
+            sidecar_path = (env.get("DS41_EXL3_SIDECAR") or
+                            env.get("EXL3_EXPERT_SIDECAR") or "")
+        sidecar_configured = bool(sidecar_path)
+        if sidecar_path:
+            sidecar_id = _sidecar_id_from_path(sidecar_path) or None
+            if not sidecar_id:
+                errors.append(
+                    "EXL3 sidecar configured but sidecar_id could not be read")
+    sidecar = {
+        "configured": sidecar_configured,
+        "path": sanitize(sidecar_path) if sidecar_path else None,
+        "sidecar_id": sidecar_id,
+        "current_sha256": None,
+        "manifest_json_sha256": None,
+    }
+    if sidecar_path:
+        sidecar["current_sha256"] = _sha256_file(
+            os.path.join(sidecar_path, "CURRENT")) or None
+        sidecar["manifest_json_sha256"] = _sha256_file(
+            os.path.join(sidecar_path, "manifest.json")) or None
+    preflight = _preflight_snapshot(preflight_path)
+    if preflight is None:
+        warnings.append("preflight snapshot unavailable")
+    elif preflight.get("parse_error"):
+        warnings.append("preflight snapshot has invalid JSON")
+    manifest = {
+        "schema": "deepriver-benchmark-run-manifest-v1",
+        "generated_at": timestamp,
+        "tag": tag,
+        "target_base_url": sanitize(base),
+        "provenance_complete": not errors,
+        "provenance_errors": errors,
+        "provenance_warnings": warnings,
+        "git": {
+            "commit": sh("git", "rev-parse", "HEAD"),
+            "describe": sh("git", "describe", "--tags", "--always", "--dirty"),
+        },
+        "artifacts": artifacts,
+        "server": server,
+        "model": {"path": sanitize(model_path) if model_path else None},
+        "sidecar": sidecar,
+        "preflight": preflight,
+        "host": {
+            "hostname": "<host>",
+            "kernel": platform.release(),
+            "distribution": " ".join(platform.linux_distribution())
+            if hasattr(platform, "linux_distribution") else "",
+            "machine": platform.machine(),
+            "cpu": _cpu_model_name(),
+            "hip_version": sh("/opt/rocm/bin/hipconfig", "--version"),
+        },
+    }
+    return manifest
+
+
+def legacy_provenance(manifest: dict, root: str = ROOT) -> dict:
+    """The flat provenance block kept compatible with older records."""
+    server = manifest["server"]
+    sidecar = manifest["sidecar"]
+    artifacts = manifest["artifacts"]
+    local_binary = os.path.join(root, "bin", "gufo")
+    engine_version = sh(local_binary, "--version").splitlines()[:1]
+    return {
+        "tag": manifest["tag"],
+        "timestamp": manifest["generated_at"],
+        "git_commit": manifest["git"]["commit"],
+        "git_describe": manifest["git"]["describe"],
+        "engine_version": engine_version,
+        "engine_binary_sha256": (
+            server.get("executable_sha256") or
+            artifacts.get("engine_binary_local_sha256", "")),
+        "engine_binary_source": (
+            "server_process" if server.get("executable_sha256")
+            else "local_bin"),
+        "model_manifest_sha256": artifacts["model_manifest_sha256"],
+        "patches_sha256sums_sha256": artifacts["patches_sha256sums_sha256"],
+        "patched_tree_manifest_sha256": artifacts["patched_tree_manifest_sha256"],
+        "build_info_sha256": artifacts["build_info_sha256"],
+        "sidecar_id": sidecar["sidecar_id"],
+        "exl3_sidecar_configured": sidecar["configured"],
+        "environment": server["environment"],
+        "server_cmdline": server["cmdline"],
+        "server_pid": server["pid"],
+        "server_executable_sha256": server["executable_sha256"],
+        "provenance_complete": manifest["provenance_complete"],
+        "provenance_errors": manifest["provenance_errors"],
+        "hostname": "<host>",
+        "sanitized": "absolute user paths and hostname rewritten",
+        "kernel": manifest["host"]["kernel"],
+        "distribution": manifest["host"]["distribution"],
+        "machine": manifest["host"]["machine"],
+        "cpu": manifest["host"]["cpu"],
+        "hip_version": manifest["host"]["hip_version"],
+    }
+
+
+def provenance(tag: str, base_url: str | None = None,
+               proc_root: str = "/proc",
+               preflight_path: str | None = None) -> dict:
+    manifest = build_run_manifest(tag, base_url, proc_root, preflight_path)
+    return legacy_provenance(manifest)
 
 
 def request(payload: dict) -> dict:
@@ -430,21 +754,26 @@ def main() -> int:
 
     stamp = time.strftime("%Y%m%d-%H%M%S")
     os.makedirs(args.out, exist_ok=True)
+    measurement = {
+        "phase": args.phase,
+        "decode_tokens": args.decode_tokens,
+        "repeats": args.repeats,
+        "warmup": args.warmup,
+        "prefill_repeats": args.prefill_repeats,
+        "prefill_warmup": args.prefill_warmup,
+        "prefill_samples_per_size": args.prefill_repeats,
+        "agent_turns": args.agent_turns,
+        "sampling": {"temperature": 0.0, "top_p": 1.0},
+        "thinking": "disabled",
+        "cache_busting": "unique UUID prefix per prefill request",
+        "base_url": sanitize(base),
+    }
+    run_manifest = build_run_manifest(args.tag, base)
+    run_manifest["measurement"] = measurement
     payload = {
-        "provenance": provenance(args.tag),
-        "measurement": {
-            "phase": args.phase,
-            "decode_tokens": args.decode_tokens,
-            "repeats": args.repeats,
-            "warmup": args.warmup,
-            "prefill_repeats": args.prefill_repeats,
-            "prefill_warmup": args.prefill_warmup,
-            "prefill_samples_per_size": args.prefill_repeats,
-            "agent_turns": args.agent_turns,
-            "sampling": {"temperature": 0.0, "top_p": 1.0},
-            "thinking": "disabled",
-            "cache_busting": "unique UUID prefix per prefill request",
-        },
+        "provenance": legacy_provenance(run_manifest),
+        "run_manifest": run_manifest,
+        "measurement": measurement,
         "records": records,
     }
     # Summaries are computed from the records, never hand-entered.

@@ -35,28 +35,38 @@ and must stay in sync with it.
 
 ```
 router_bytes   = 40 * 5120 * 384 * 2                    # BF16 router copy
-kv_per_token   = sum(comp_row_bytes / ratio(layer) for layer in [2,8,14,20])
-               + sum(index_row_bytes / ratio(layer) for layer in [2,8,14,20,24,28,32,36])
-               = 144*3 + 288 + 34*3 + 68*5 = 1,162 B
+kv_per_token   = sum((comp_row_bytes + index_row_bytes) / ratio(layer)
+                     for layer in [2,8,14,20])
+               = (288 + 68)/2*3 + (288 + 68)*1 = 890 B
+                 # both KV and index rows are allocated only in the
+                 # KV-source branch (layers 2,8,14,20)
 kv_bytes       = (context * kv_per_token + context * 8 + 1 MiB) * sessions
 scratch_bytes  = 1 GiB + prefill_batch * 0.6 MiB + 256 MiB
 wide_scratch   = 9.5 GiB * clamp((16384 - prefill_batch) / (16384 - 2048), 0, 1.25)
                  # 0 when prefill_batch >= 16384; ~9.4-9.6 GiB measured at 16K rows
-dspark_bytes   = dspark_tensor_bytes + 0.5 GiB
+dspark_bytes   = dspark_upload_bytes (F16->F32 widened except Markov W1/W2;
+                 rank-256 W2 quantized) + 0.5 GiB
 vision_bytes   = mmproj_tensor_bytes + 0.5 GiB
 adapter_bytes  = sum(factor_bytes for .lora_a/.lora_b tensors)
                  + 8 MiB                   # full file size (conservative: no value-range assumption)
-engram_staging = 0.06 GiB                # pinned double buffers
+stage_bytes    = demand_stage_bytes + prefetch_stage_bytes
+                 # store.cpp: max piece/record stride * stage rows
+                 # (DS41_DEMAND_STAGE_ROWS 8..512, DS41_PREFETCH_STAGE_ROWS 8..512)
+engram_pinned  = 2 buffer sets * 2 Engram layers * cap_rows * 144 B
+                 + embedding/one-hot pinned rows
+                 + prediction/wave pinned tables   # geometry-based, not fixed
 engram_rows    = 0.25 GiB                # EngramRowCache: 256 MiB host row cache
 host_overhead  = 1.0 GiB                 # process, tokenizer, queues, page tables
 
 device_fixed   = resident_dense + router_bytes + kv_bytes + scratch_bytes
                + wide_scratch + dspark_bytes + vision_bytes + adapter_bytes
-host_fixed     = device_fixed + engram_staging + engram_rows
+               + stage_bytes + exl3_scratch + exl3_wide_margin + exl3_headroom
+host_fixed     = device_fixed + engram_pinned + engram_rows
                + ram_prompt_cache + host_overhead
 
 host_room      = MemAvailable - host_fixed - headroom
 gtt_room       = gtt_total - foreign_gtt - device_fixed - gtt_reserve
+                 # exl3_headroom is included in device_fixed for GTT too
 
 cache          = max(0, min(host_room, gtt_room))
 cache          = min(cache, profile_cap)          # if the profile has a cap
@@ -65,7 +75,13 @@ cache          = min(cache, profile_cap)          # if the profile has a cap
 Where `ratio(layer)` is `0` below layer 2, `2` below layer 20, and `1` from
 layer 20 up; the compressed KV row is 288 B and the index-K row is 68 B. The
 extra `context * 8` term covers per-token position bookkeeping and the 1 MiB
-covers the fixed state block.
+covers the fixed state block. `PREFILL_BATCH` must be a multiple of 16 in
+16..4096. `EXPERT_CACHE_BYTES` must be positive when set (empty means
+automatic; explicit `0` is rejected because the engine treats 0 as automatic).
+`CACHE_RAM_BYTES` empty means the runtime automatic RAM cache (budgeted from
+the full-context backing formula), `off`/`none`/`0` disables it, and a positive
+decimal value is an explicit cap. `DS41_*` tuning values use one strict 64-bit
+parser in planner and runtime (overflow rejected, not clamped).
 
 Constants not derived from a model file:
 
@@ -73,8 +89,9 @@ Constants not derived from a model file:
 | --- | ---: | --- |
 | `GTT_RESERVE_GIB` | 2.0 | keep GPU allocations away from the hard limit |
 | `HOST_OVERHEAD_GIB` | 1.0 | process, tokenizer, queues, page tables |
-| `ENGRAM_STAGING_GIB` | 0.06 | pinned double buffers for 2048-token batches |
 | `ENGRAM_ROW_CACHE_GIB` | 0.25 | upstream `EngramRowCache` 256 MiB host row cache |
+| `DEMAND_STAGE_ROWS` | 64 | expert-store demand stage rows (env 8..512) |
+| `PREFETCH_STAGE_ROWS` | 96 | expert-store prefetch stage rows (env 8..512) |
 | `WIDE_PREFILL_SCRATCH_GIB` | 9.5 | worst-case mapped extra rows of a 16K-row wide prompt (9358–9574 MiB measured at 32K–1M context) |
 | `VISION_SCRATCH_GIB` | 0.5 | encoder activations up to 1024 image tokens |
 | `DSPARK_EXTRA_GIB` | 0.5 | draft head + per-batch verification scratch |
@@ -126,7 +143,7 @@ exl3_scratch    = slots*5120*2*2                    # F16 xh_a + xh_b bytes
                 + slots*16 + slots*4               # S7 grouped tasks + order
 exl3_headroom   = 1 GiB                             # serving headroom
 exl3_wide_margin= 0.5 GiB                           # only when wide prefill > 0
-device_fixed   += exl3_scratch + exl3_wide_margin
+device_fixed   += exl3_scratch + exl3_wide_margin + exl3_headroom
 host_fixed     += exl3_headroom
 ```
 

@@ -27,7 +27,9 @@ a workflow or a number; **low** = cosmetic or bounded.
 | DR-15 | Decode throughput varies with cache warmth and draft acceptance | high | open, measured |
 | DR-16 | Prefill of a long new prompt is SSD-bound at about 15 MiB of expert reads per token | high | open, measured |
 | DR-17 | The launcher must provide the ROCm library path, or session creation fails | high | **fixed** in 0.3.2 |
-| DR-18 | Opt-in EXL3 lane is routed-experts only with a narrow quality win and ~14–16% slower prefill | medium | opt-in, measured; sidecar unset lane unchanged |
+| DR-18 | Opt-in EXL3 lane is routed-experts only with a narrow/preliminary quality win and ~14–16% slower prefill | medium | opt-in, measured; sidecar unset lane unchanged |
+| DR-19 | GPU/EXL3 integration tests are local asset-gated, not in hosted CI | medium | local validation required; opt-in `gpu-exl3` job |
+| DR-20 | Historical commit blobs contain pre-review hostname/private model paths; strict history scan fails | medium | open; current tree clean, history needs filtering before a public push |
 
 ---
 
@@ -476,16 +478,67 @@ minimal environment: the scratch allocation now happens and the model loads.
 shared expert, router, head, embedded IQ4_NL Engram and DSpark remain the GGUF
 files (no EXL3 dense/MTP, no `.bias` packs, no TP2, no tails files, no routing
 trace, no sub-expert overlap). Held-out 32-document / 8,192-transition panel
-quality beats IQ2_XXS narrowly in mean NLL/PPL (0.76145 / 2.141 vs 0.77617 /
-2.173; −0.01472 ± 0.01413 block SE), carried by higher-K slots: wiki-domain
-(+0.0845 NLL) and low-K-heavy tokens (+0.07979) regress. Warm DSpark decode
-matches IQ2_XXS (55.53/30.98/48.35 vs 54.61/30.99/50.41 tok/s); prefill is
-~14–16% slower (cold 16K 1,295 vs 1,540 tok/s, still >2.6× the 500 tok/s gate).
+quality beats IQ2_XXS narrowly on the point estimate (0.76145 / 2.141 vs
+0.77617 / 2.173; −0.01472 ± 0.01266 document-preserving block SE; document SE
+0.01661, paired document bootstrap 95% CI [−0.04357, +0.01878]), but this is
+preliminary: only ~1.16 SE and the 95% intervals include zero. Corrected
+scoring keeps blocks inside documents, includes the final partial block and
+checks all logits rows; wiki-domain (+0.0845 NLL), low-K-heavy (+0.07303) and
+overlap-boundary (+0.28810) tokens regress. K-slice bins are
+FP32-route-conditioned; the 37 boundary positions where both 75%/25%
+thresholds hold are an explicit disjoint `overlap` bin. Warm DSpark decode matches IQ2_XXS within noise (55.53/30.98/48.35
+vs 54.61/30.99/50.41 tok/s), but the speed lanes used uncontrolled
+tuned-maximum cache budgets that differed (EXL3 86.81 GiB vs IQ2 91.20 GiB
+DSpark-on, 4.39 GiB difference), so the comparison is confounded; a paired
+identical-budget rerun is needed. Prefill is ~14–16% slower (cold 16K 1,295 vs
+1,540 tok/s, still >2.6× the 500 tok/s gate). S9 provenance is incomplete:
+raw records omit launcher-only `DS41_DS_EXPERT_TOPP` / `DS41_DS_EXPERT_MIN_K`,
+were not bound to the selected server env/executable, and the tracked quality
+JSON lacks per-lane commit/binary/model/sidecar/env/probe provenance; the
+current campaign harness fixes server binding and emits a `run_manifest`, and
+future quality runs must do the same.
 
-**Consequence.** Treat `flash-exl3` as an explicit quality option on the same
-backbone, not a default replacement; keep the sidecar unset for the unchanged
-default lane. The planner accounts for the 98.72 GiB record set, 2.585 GiB
-split-wide chunk scratch, 1 GiB serving headroom and 512 MiB wide margin, and
-the sidecar is not hashed per record on the hot load path (use
-`tools/verify_exl3_sidecar.py` offline). Details:
+**Consequence.** Treat `flash-exl3` as an explicit experimental-quality option
+on the same backbone, not a default replacement; keep the sidecar unset for
+the unchanged default lane. The planner accounts for the 98.72 GiB record set,
+2.585 GiB split-wide chunk scratch, 1 GiB serving headroom and 512 MiB wide
+margin, and the sidecar is not hashed per record on the hot load path (use
+`tools/verify_exl3_sidecar.py` offline). Before promoting to default, rerun a
+matched-cache paired benchmark and expand the quality panel with
+document-level confidence intervals, per-lane routes, and a same-panel
+higher-precision reference if available. Details:
 `docs/EXL3-PORT.md` §15–16 and `reports/0029-exl3-session9-evaluation.md`.
+
+## DR-19 — GPU/EXL3 integration tests are local asset-gated, not in hosted CI
+
+**Property.** Hosted CI runs the CPU/static suites (Python tools, EXL3 host
+oracle, sidecar builder/verifier, loader discovery, synthetic CPU C++ tests and
+the publication gate). The ROCm/gfx1151 GPU tests (`deepseek41flash.exl3_moe`,
+`exl3_store`, `expert_store`, `expert_stream_test`) and asset-gated CPU tests
+(`exl3_format`, `text_lora`) need a gfx1151/ROCm runner and/or the local Mia /
+GGUF assets, so they are validated locally. `.github/workflows/checks.yml`
+includes an opt-in `gpu-exl3` job that runs only on manual dispatch on a
+self-hosted gfx1151 runner when the repository variable `DR_GPU_CI=true` is
+set; it is disabled on hosted CI so CPU CI stays green without assets.
+
+**Consequence.** A passing hosted CI run proves the CPU/static contracts only.
+Release validation must still run the asset-gated CPU tests and full GPU CTest
+suite on the target host, and record that evidence (see `docs/VALIDATION.md`
+§22). Engine-level GPU integration coverage for chunk boundaries, split-wide
+layout, LoRA, callbacks, dropped routes, last-layer dropped rows, shared
+experts and imatrix capture remains a local validation requirement.
+
+## DR-20 — Historical commits contain the old hostname and private model paths
+
+**Property.** The strengthened `scripts/check-publication.sh` scans the current
+tracked tree for hostnames and private model paths (and fixes the history-scan
+pipeline status bug and missing private model-root patterns). The current
+tracked tree is clean after sanitizing provenance hostname fields to `<host>`,
+but earlier commits still contain the old lab hostname and private model-root
+paths in historical benchmark/docs blobs. Running
+`scripts/check-publication.sh --history` now reports those pre-existing blobs
+and exits nonzero.
+
+**Consequence.** Do not publish a mirror built from the unfiltered history
+without rewriting/filtering those historical objects (`git filter-repo` or a
+fresh sanitized history); the current tree alone passes the publication gate.

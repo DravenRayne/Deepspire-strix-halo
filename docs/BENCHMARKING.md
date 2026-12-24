@@ -420,15 +420,50 @@ One JSON file per campaign run:
     "git_commit": "<40 hex>",
     "git_describe": "<tag>-<n>-g<sha>[-dirty]",
     "engine_version": ["gufo version 0.43.0-deepriver (b4ffa66…)"],
-    "engine_binary_sha256": "<64 hex>",
+    "engine_binary_sha256": "<64 hex of the selected server executable>",
+    "engine_binary_source": "server_process|local_bin",
     "model_manifest_sha256": "<64 hex of config/model-manifest.json>",
-    "server_cmdline": "<the running server's /proc/<pid>/cmdline>",
-    "hostname": "<platform.node()>",
+    "patches_sha256sums_sha256": "<64 hex>",
+    "patched_tree_manifest_sha256": "<64 hex>",
+    "build_info_sha256": "<64 hex>",
+    "sidecar_id": "<sidecar id | null>",
+    "exl3_sidecar_configured": true,
+    "environment": {"DS41_...": "...", "EXL3_...": "..."},
+    "server_cmdline": "<selected server argv, sanitized>",
+    "server_pid": 1234,
+    "server_executable_sha256": "<64 hex | null>",
+    "provenance_complete": true,
+    "provenance_errors": [],
+    "hostname": "<host>",
     "kernel": "<uname -r>",
     "distribution": "<platform string>",
     "machine": "<uname -m>",
     "cpu": "<model name from /proc/cpuinfo>",
     "hip_version": "<hipconfig --version>"
+  },
+  "run_manifest": {
+    "schema": "deepriver-benchmark-run-manifest-v1",
+    "provenance_complete": true,
+    "provenance_errors": [],
+    "server": {
+      "pid": 1234,
+      "argv": ["<sanitized argv>"],
+      "cmdline": "<sanitized argv joined with shlex>",
+      "cmdline_nul_sha256": "<sha256 of /proc/<pid>/cmdline bytes>",
+      "environment": {"DS41_...": "..."},
+      "environ_nul_sha256": "<sha256 of /proc/<pid>/environ bytes>",
+      "executable_path": "<server /proc/<pid>/exe target>",
+      "executable_sha256": "<64 hex>"
+    },
+    "model": {"path": "<sanitized --model path | null>"},
+    "sidecar": {"configured": true, "path": "<path>",
+                "sidecar_id": "<id>", "current_sha256": "<64 hex>",
+                "manifest_json_sha256": "<64 hex>"},
+    "artifacts": {"engine_binary_local_sha256": "...", "model_manifest_sha256": "...",
+                  "patches_sha256sums_sha256": "...",
+                  "patched_tree_manifest_sha256": "...", "build_info_sha256": "..."},
+    "preflight": {"path": "run/preflight.json", "sha256": "...", "snapshot": {}},
+    "git": {"commit": "<40 hex>", "describe": "<tag>"}
   },
   "measurement": {
     "phase": "all|prefill|decode|agent|cache",
@@ -445,9 +480,20 @@ One JSON file per campaign run:
 }
 ```
 
-`server_cmdline` and `hostname` are recorded for provenance and must be
-sanitized before publishing. This documentation uses `/opt/deepriver` and
-`<host>` for that reason.
+`campaign.py` binds provenance to the server that answered `--base-url`:
+it selects the `gufo serve llm` process whose `--host`/`--port` match the URL,
+reads its NUL-separated `/proc/<pid>/cmdline` and `/proc/<pid>/environ`, and
+hashes its executable. Sidecar paths and IDs come only from that server's
+command line/environment (never the campaign process environment); if the
+server cannot be bound, or a configured sidecar has no readable ID,
+`sidecar_id` is `null`, `provenance_complete` is `false`, and
+`provenance_errors` says why. The relevant `DS41_*`/`EXL3_*` and model/config
+environment variables are recorded under `environment`/`run_manifest`; no
+arbitrary secrets are copied.
+
+`server_cmdline`, `hostname` and paths are sanitized (`<host>`, `/home/<user>`,
+`/opt/models`) before writing. This documentation uses `/opt/deepriver` and
+`<host>` for that reason. Still inspect records before publishing.
 
 ### 5.1 Record types
 
@@ -510,8 +556,10 @@ provenance. Do not edit rows; add a new campaign instead.
 2. Choose a tag that states the configuration, not the result: `v0.2-dspark-on`
    is useful, `v0.2-fast` is not.
 3. Let the script write the file. Do not hand-edit numbers into it.
-4. Sanitize before publishing: the `server_cmdline` and `hostname` fields
-   contain machine-specific strings.
+4. Inspect before publishing: `campaign.py` rewrites known private paths and
+   the hostname to `/opt/models`, `/home/<user>` and `<host>`, and emits a
+   `run_manifest`; verify `provenance_complete` is true and no machine or user
+   path remains.
 5. Append a row to your reporting table with the source file name next to it.
 6. If you add a new workload or phase, add it to `campaign.py` and to section
    5.1 here in the same change.

@@ -209,6 +209,14 @@ def align_abs(pos: int, align: int) -> int:
     return pos + ((-pos) % align)
 
 
+def fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def validate_geometry(layers: int, experts: int, hidden: int, inter: int) -> None:
     if layers <= 0 or experts <= 0:
         raise ValueError(f"layers and experts must be positive: {layers}, {experts}")
@@ -500,6 +508,9 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
     placed: list[Path] = []
     old_generation: Path | None = None
     current_tmp: Path | None = None
+    current_path = out_dir / CURRENT_FILE
+    previous_current_bytes: bytes | None = None
+    committed = False
     try:
         manifest_tmp = write_bytes_temp(
             ".manifest.json.",
@@ -514,30 +525,40 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
             tmp_paths.discard(tmp)
             with open(gen_tmp / name, "rb") as handle:
                 os.fsync(handle.fileno())
-        gen_fd = os.open(gen_tmp, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(gen_fd)
-        finally:
-            os.close(gen_fd)
+        fsync_directory(gen_tmp)
         os.rename(gen_tmp, gen_dir)
         tmp_paths.discard(gen_tmp)
-        gfd = os.open(generations_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(gfd)
-        finally:
-            os.close(gfd)
+        fsync_directory(generations_dir)
 
-        # Remember the active generation (for cleanup after the switch) and
-        # keep legacy top-level hardlinks in sync for older readers. Runtime
-        # and verifier readers resolve CURRENT and use the immutable generation.
-        current_path = out_dir / CURRENT_FILE
+        # Capture the exact previous CURRENT bytes before the atomic pointer
+        # commit so a later failure can roll the pointer back. Also remember
+        # the active generation for cleanup only after a successful switch.
         if current_path.exists():
-            for line in current_path.read_text(encoding="utf-8").splitlines():
+            previous_current_bytes = current_path.read_bytes()
+            for line in previous_current_bytes.decode("utf-8").splitlines():
                 if line.startswith("generation="):
                     old_name = line.split("=", 1)[1]
                     if is_generation_name(old_name):
                         old_generation = generations_dir / old_name
                     break
+        pointer = (
+            f"# DeepRiver EXL3 sidecar generation v1\n"
+            f"format={GENERATION_FORMAT}\n"
+            f"generation={generation_name}\n"
+            f"sidecar_id={sidecar_id}\n"
+            f"bin_sha256={bin_sha256}\n"
+            f"bin_bytes={bin_bytes}\n"
+        ).encode("utf-8")
+        current_tmp = write_bytes_temp(".CURRENT.", pointer)
+        fsync_directory(out_dir)
+        os.replace(current_tmp, current_path)
+        committed = True
+        tmp_paths.discard(current_tmp)
+        current_tmp = None
+        fsync_directory(out_dir)
+
+        # Publish the pointer before updating legacy top-level hardlinks so
+        # generation-aware readers never see a half-updated flat file set.
         for gen_file, target in (
             (gen_dir / "experts.bin", bin_path),
             (gen_dir / "manifest.tsv", tsv_path),
@@ -558,43 +579,85 @@ def build(root: Path, out_dir: Path, layers: int, experts: int, hidden: int, int
             os.replace(link_tmp, target)
             tmp_paths.discard(link_tmp)
             placed.append(target)
-        pointer = (
-            f"# DeepRiver EXL3 sidecar generation v1\n"
-            f"format={GENERATION_FORMAT}\n"
-            f"generation={generation_name}\n"
-            f"sidecar_id={sidecar_id}\n"
-            f"bin_sha256={bin_sha256}\n"
-            f"bin_bytes={bin_bytes}\n"
-        ).encode("utf-8")
-        current_tmp = write_bytes_temp(".CURRENT.", pointer)
-        dir_fd = os.open(out_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-        os.replace(current_tmp, current_path)
-        tmp_paths.discard(current_tmp)
-        current_tmp = None
-        dir_fd = os.open(out_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-        try:
-            os.fsync(dir_fd)
-        finally:
-            os.close(dir_fd)
-    except BaseException:
-        # CURRENT has not switched yet (or its replace failed): restore the
-        # old top-level links and remove the unpublished generation.
-        for target in reversed(placed):
-            try:
-                target.unlink()
-            except OSError:
-                pass
-        for target, bak in backups.items():
-            try:
-                os.replace(bak, target)
-            except OSError:
-                pass
-        cleanup_temps()
+    except BaseException as exc:
         import shutil
+
+        def restore_legacy_links() -> None:
+            for target in reversed(placed):
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+            for target, bak in backups.items():
+                try:
+                    os.replace(bak, target)
+                except OSError:
+                    pass
+
+        if not committed:
+            # CURRENT has not switched: restore any legacy links and remove
+            # the unpublished generation.
+            restore_legacy_links()
+            cleanup_temps()
+            shutil.rmtree(gen_dir, ignore_errors=True)
+            if gen_tmp.exists():
+                shutil.rmtree(gen_tmp, ignore_errors=True)
+            raise
+
+        # CURRENT was committed. Roll it back atomically to the previous
+        # pointer (or remove it on first publication) before removing the new
+        # generation so CURRENT never names a deleted directory.
+        restore_error: BaseException | None = None
+        try:
+            if previous_current_bytes is None:
+                try:
+                    current_path.unlink()
+                except FileNotFoundError:
+                    pass
+                fsync_directory(out_dir)
+            else:
+                restore_tmp = write_bytes_temp(
+                    ".CURRENT.restore.", previous_current_bytes)
+                os.replace(restore_tmp, current_path)
+                tmp_paths.discard(restore_tmp)
+                fsync_directory(out_dir)
+        except BaseException as restore_exc:
+            restore_error = restore_exc
+
+        if restore_error is not None:
+            # Pointer rollback failed: CURRENT still names the new generation,
+            # so preserve it and its top-level links. If first-publication
+            # rollback removed CURRENT before a later step failed, put the new
+            # pointer back so CURRENT remains valid. Keep placed links; for a
+            # target moved aside but not replaced, restore its backup. Clean
+            # only temporary files.
+            if previous_current_bytes is None and not current_path.exists():
+                try:
+                    preserve_tmp = write_bytes_temp(".CURRENT.", pointer)
+                    os.replace(preserve_tmp, current_path)
+                    tmp_paths.discard(preserve_tmp)
+                    fsync_directory(out_dir)
+                except BaseException:
+                    pass
+            for target, bak in list(backups.items()):
+                if target.exists():
+                    try:
+                        bak.unlink()
+                    except OSError:
+                        pass
+                else:
+                    try:
+                        os.replace(bak, target)
+                    except OSError:
+                        pass
+            cleanup_temps()
+            if hasattr(exc, "add_note"):
+                exc.add_note(
+                    f"failed to restore previous {CURRENT_FILE}: {restore_error}"
+                )
+            raise
+        restore_legacy_links()
+        cleanup_temps()
         shutil.rmtree(gen_dir, ignore_errors=True)
         if gen_tmp.exists():
             shutil.rmtree(gen_tmp, ignore_errors=True)

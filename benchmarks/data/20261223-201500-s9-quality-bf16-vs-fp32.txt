@@ -21,8 +21,8 @@ exl3-bf16-repeat per-domain:
   reasoning   2048 NLL 0.73734 PPL 2.090
   wiki        2048 NLL 1.26552 PPL 3.545
 
-exl3-bf16 vs exl3-fp32: dNLL -0.00308 SE 0.00391 KL(ref||run) 3.089e-02 KL(run||ref) 3.053e-02 top1 0.9640 identical=False finite=True
+exl3-bf16 vs exl3-fp32: dNLL -0.00308 SE 0.00344 KL(ref||run) 3.089e-02 KL(run||ref) 3.053e-02 top1 0.9640 identical=False finite=True
 
-exl3-bf16-repeat vs exl3-fp32: dNLL -0.00308 SE 0.00391 KL(ref||run) 3.089e-02 KL(run||ref) 3.053e-02 top1 0.9640 identical=False finite=True
+exl3-bf16-repeat vs exl3-fp32: dNLL -0.00308 SE 0.00344 KL(ref||run) 3.089e-02 KL(run||ref) 3.053e-02 top1 0.9640 identical=False finite=True
 
 panel report: $HOME/Work/s9-quality/quality-report-bf16-vs-fp32.json

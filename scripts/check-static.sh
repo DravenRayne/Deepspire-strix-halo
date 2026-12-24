@@ -8,12 +8,21 @@ echo "== tools tests"
 python3 tests/test_tools.py
 
 echo
+echo "== benchmark provenance and report consistency tests"
+python3 tests/test_benchmarks.py
+python3 tests/test_reports.py
+
+echo
 echo "== EXL3 format oracle tests"
 python3 tests/test_exl3_ref.py
 
 echo
 echo "== EXL3 sidecar builder/verifier tests"
 python3 tests/test_exl3_sidecar.py
+
+echo
+echo "== quality tool tests"
+python3 tests/test_quality_tools.py
 
 echo
 echo "== loader discovery tests"

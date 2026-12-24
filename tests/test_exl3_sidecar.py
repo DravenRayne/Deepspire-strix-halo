@@ -16,6 +16,7 @@ import io
 import json
 import os
 import shutil
+import stat
 import struct
 import sys
 import tempfile
@@ -194,6 +195,11 @@ def test_builder_and_verifier_roundtrip():
             manifest_json["bin_bytes"] == (out / "experts.bin").stat().st_size,
             "manifest.json bin_bytes",
         )
+        bin_sha = hashlib.sha256((out / "experts.bin").read_bytes()).hexdigest()
+        check(manifest_json["bin_sha256"] == bin_sha,
+              "manifest.json whole-file bin_sha256")
+        check(f"bin_sha256={bin_sha}" in (out / "CURRENT").read_text(),
+              "CURRENT carries bin_sha256")
         columns = next(line for line in lines if line.startswith("layer\t")).split("\t")
         check(len(columns) == 26 and columns[-1] == "sha256", "26 manifest columns")
         first_row = next(
@@ -374,6 +380,34 @@ def _build_small(ckpt: Path, out: Path, **kwargs) -> None:
                   inter=kwargs.get("inter", INTER))
 
 
+def _make_flat_legacy(out: Path) -> None:
+    current = out / builder.CURRENT_FILE
+    if current.exists():
+        current.unlink()
+    generations = out / builder.GENERATIONS_DIR
+    if generations.exists():
+        shutil.rmtree(generations)
+
+
+def _fail_out_dir_fsync(out_dir: Path, fail_at: int):
+    """Return (flaky_fsync, calls) failing the Nth directory fsync of out_dir."""
+    original_fsync = os.fsync
+    out_stat = os.stat(out_dir)
+    calls = {"n": 0}
+
+    def flaky_fsync(fd):
+        st = os.fstat(fd)
+        if (stat.S_ISDIR(st.st_mode)
+                and st.st_dev == out_stat.st_dev
+                and st.st_ino == out_stat.st_ino):
+            calls["n"] += 1
+            if calls["n"] == fail_at:
+                raise OSError(f"injected out_dir fsync failure {fail_at}")
+        return original_fsync(fd)
+
+    return flaky_fsync, calls
+
+
 def test_builder_rejects_unsupported_width_and_bad_geometry():
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
@@ -549,6 +583,198 @@ def test_builder_atomic_publication_fault_injection():
                       f"fault at replace {fail_at} leaves complete new sidecar")
             check(not list(out.glob(".*.tmp")),
                   f"fault at replace {fail_at} leaves no temp/backup files")
+
+
+def test_builder_post_current_fsync_failure_rolls_back():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        old_ckpt = tmp_path / "old-ckpt"
+        new_ckpt = tmp_path / "new-ckpt"
+        _write_ckpt(old_ckpt, experts=1, ks=((15, 25, 15),))
+        _write_ckpt(new_ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        out = tmp_path / "sidecar"
+        _build_small(old_ckpt, out)
+        old_current = (out / "CURRENT").read_bytes()
+        old_gen = verifier.resolve_sidecar(out)["dir"]
+        flaky, calls = _fail_out_dir_fsync(out, 2)
+        with mock.patch.object(builder.os, "fsync", flaky):
+            check_raises(
+                lambda: _build_small(new_ckpt, out, experts=2),
+                OSError,
+                "injected out_dir fsync failure 2",
+                "post-CURRENT fsync failure propagates",
+            )
+        check(calls["n"] >= 2, "post-CURRENT directory fsync was injected")
+        check((out / "CURRENT").read_bytes() == old_current,
+              "post-CURRENT fsync failure restores previous CURRENT")
+        check(old_gen.is_dir(), "old generation preserved after rollback")
+        gen_dirs = sorted(p for p in (out / "generations").iterdir()
+                          if p.is_dir())
+        check(gen_dirs == [old_gen], "new generation removed after rollback")
+        check(not list(out.glob(".*.tmp")),
+              "no temp files after post-CURRENT fsync rollback")
+        info = verifier.verify_sidecar(out, workers=1)
+        check(info["records"] == 1,
+              "old sidecar verifies after post-CURRENT fsync rollback")
+
+
+def test_builder_first_publication_failure_cases():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        old_ckpt = tmp_path / "old-ckpt"
+        new_ckpt = tmp_path / "new-ckpt"
+        _write_ckpt(old_ckpt, experts=1, ks=((15, 25, 15),))
+        _write_ckpt(new_ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        original_replace = builder.os.replace
+        top_names = ("experts.bin", "manifest.tsv", "manifest.json")
+
+        # (a) CURRENT replace failure before commit.
+        out = tmp_path / "sidecar-replace"
+        current_path = out / "CURRENT"
+
+        def fail_current_replace(src, dst):
+            if Path(dst) == current_path:
+                raise OSError("injected CURRENT replace failure")
+            return original_replace(src, dst)
+
+        with mock.patch.object(builder.os, "replace", fail_current_replace):
+            check_raises(
+                lambda: _build_small(old_ckpt, out),
+                OSError,
+                "injected CURRENT replace failure",
+                "first-publication CURRENT replace failure propagates",
+            )
+        check(not (out / "CURRENT").exists(),
+              "pre-commit CURRENT failure leaves no CURRENT")
+        generations = out / "generations"
+        check(not generations.exists() or not list(generations.iterdir()),
+              "pre-commit CURRENT failure removes generation")
+        for name in top_names:
+            check(not (out / name).exists(),
+                  f"pre-commit CURRENT failure leaves no {name}")
+        check(not list(out.glob(".*.tmp")),
+              "pre-commit CURRENT failure cleans temp files")
+
+        # (b) post-CURRENT directory fsync failure on first publication.
+        out = tmp_path / "sidecar-fsync"
+        out.mkdir()
+        flaky, calls = _fail_out_dir_fsync(out, 2)
+        with mock.patch.object(builder.os, "fsync", flaky):
+            check_raises(
+                lambda: _build_small(old_ckpt, out),
+                OSError,
+                "injected out_dir fsync failure 2",
+                "first-publication post-CURRENT fsync failure propagates",
+            )
+        check(calls["n"] >= 2, "first-publication directory fsync injected")
+        check(not (out / "CURRENT").exists(),
+              "post-CURRENT fsync failure removes first-publication CURRENT")
+        generations = out / "generations"
+        check(not generations.exists() or not list(generations.iterdir()),
+              "post-CURRENT fsync failure removes first generation")
+        for name in top_names:
+            check(not (out / name).exists(),
+                  f"post-CURRENT fsync failure leaves no {name}")
+        check(not list(out.glob(".*.tmp")),
+              "post-CURRENT fsync failure cleans temp files")
+
+        # (c) failure while updating legacy links after first pointer commit.
+        out = tmp_path / "sidecar-link"
+        out.mkdir()
+        manifest_target = out / "manifest.json"
+
+        def fail_link_replace(src, dst):
+            if Path(dst) == manifest_target:
+                raise OSError("injected legacy manifest link failure")
+            return original_replace(src, dst)
+
+        with mock.patch.object(builder.os, "replace", fail_link_replace):
+            check_raises(
+                lambda: _build_small(old_ckpt, out),
+                OSError,
+                "injected legacy manifest link failure",
+                "first-publication legacy link failure propagates",
+            )
+        check(not (out / "CURRENT").exists(),
+              "legacy link failure rolls back first-publication CURRENT")
+        generations = out / "generations"
+        check(not generations.exists() or not list(generations.iterdir()),
+              "legacy link failure removes first generation")
+        for name in top_names:
+            check(not (out / name).exists(),
+                  f"legacy link failure rolls back {name}")
+        check(not list(out.glob(".*.tmp")),
+              "legacy link failure cleans temp files")
+
+        # (d) failed first publication over an existing flat legacy sidecar
+        # preserves the old complete flat file set.
+        out = tmp_path / "flat-old"
+        _build_small(old_ckpt, out)
+        _make_flat_legacy(out)
+        old_files = {name: (out / name).read_bytes() for name in top_names}
+        flaky, calls = _fail_out_dir_fsync(out, 2)
+        with mock.patch.object(builder.os, "fsync", flaky):
+            check_raises(
+                lambda: _build_small(new_ckpt, out, experts=2),
+                OSError,
+                "injected out_dir fsync failure 2",
+                "first publication over flat sidecar fails after CURRENT",
+            )
+        check(not (out / "CURRENT").exists(),
+              "flat -> generation rollback leaves no CURRENT")
+        for name, data in old_files.items():
+            check((out / name).read_bytes() == data,
+                  f"flat -> generation rollback preserves old {name}")
+        generations = out / "generations"
+        check(not generations.exists() or not list(generations.iterdir()),
+              "flat -> generation rollback removes new generation")
+        info = verifier.verify_sidecar(out, workers=1)
+        check(info["records"] == 1,
+              "old flat sidecar verifies after first-publication rollback")
+
+
+def test_builder_pointer_restore_failure_preserves_new_generation():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        old_ckpt = tmp_path / "old-ckpt"
+        new_ckpt = tmp_path / "new-ckpt"
+        _write_ckpt(old_ckpt, experts=1, ks=((15, 25, 15),))
+        _write_ckpt(new_ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        out = tmp_path / "sidecar"
+        _build_small(old_ckpt, out)
+        old_current = (out / "CURRENT").read_bytes()
+        old_gen = verifier.resolve_sidecar(out)["dir"]
+        original_replace = builder.os.replace
+        current_path = out / "CURRENT"
+
+        def fail_restore_replace(src, dst):
+            if (Path(dst) == current_path
+                    and Path(src).name.startswith(".CURRENT.restore.")):
+                raise OSError("injected pointer restore failure")
+            return original_replace(src, dst)
+
+        flaky, calls = _fail_out_dir_fsync(out, 2)
+        with mock.patch.object(builder.os, "fsync", flaky), \
+                mock.patch.object(builder.os, "replace", fail_restore_replace):
+            check_raises(
+                lambda: _build_small(new_ckpt, out, experts=2),
+                OSError,
+                "injected out_dir fsync failure 2",
+                "pointer restore failure re-raises original failure",
+            )
+        check(calls["n"] >= 2, "pointer restore failure scenario injected")
+        check((out / "CURRENT").read_bytes() != old_current,
+              "CURRENT remains new when pointer restore fails")
+        check(old_gen.is_dir(),
+              "old generation not cleaned up on failed publication")
+        resolved = verifier.resolve_sidecar(out)
+        check(resolved["dir"].is_dir(),
+              "new generation directory preserved when pointer restore fails")
+        check(not list(out.glob(".*.tmp")),
+              "pointer restore failure cleans temp files")
+        info = verifier.verify_sidecar(out, workers=1)
+        check(info["records"] == 2,
+              "new generation verifies when pointer restore fails")
 
 
 def test_verifier_source_io_errors_fail_closed():
@@ -819,6 +1045,281 @@ def test_generation_publication_and_mutation_recheck():
             with open(active_bin, "r+b") as f:
                 f.truncate(resolved["current"]["bin_bytes"])
 
+def test_verifier_json_digest_enforcement():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ckpt = tmp_path / "ckpt"
+        out = tmp_path / "sidecar"
+        _write_ckpt(ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        _build_small(ckpt, out, experts=2)
+        active = active_dir(out)
+        json_path = active / "manifest.json"
+        original_json = json_path.read_bytes()
+        current_text = (out / "CURRENT").read_text()
+        doc = json.loads(original_json)
+        bin_digest = hashlib.sha256(
+            (out / "experts.bin").read_bytes()).hexdigest()
+        check(doc["bin_sha256"] == bin_digest,
+              "manifest.json whole-file digest matches experts.bin")
+        check(f"bin_sha256={bin_digest}" in current_text,
+              "CURRENT carries whole-file digest")
+
+        stale = dict(doc)
+        stale["bin_sha256"] = "0" * 64
+        json_path.write_text(json.dumps(stale))
+        for manifest_only in (False, True):
+            check_raises(
+                lambda mo=manifest_only: verifier.verify_sidecar(
+                    out, manifest_only=mo, workers=1),
+                verifier.VerifyError,
+                "bin_sha256",
+                f"stale JSON digest fails verify (manifest_only={manifest_only})",
+            )
+
+        missing = dict(doc)
+        missing.pop("bin_sha256")
+        json_path.write_text(json.dumps(missing))
+        for manifest_only in (False, True):
+            check_raises(
+                lambda mo=manifest_only: verifier.verify_sidecar(
+                    out, manifest_only=mo, workers=1),
+                verifier.VerifyError,
+                "bin_sha256",
+                f"missing JSON digest fails verify (manifest_only={manifest_only})",
+            )
+
+        malformed = dict(doc)
+        malformed["bin_sha256"] = "z" * 64
+        json_path.write_text(json.dumps(malformed))
+        check_raises(
+            lambda: verifier.verify_sidecar(out, workers=1),
+            verifier.VerifyError,
+            "bin_sha256",
+            "malformed JSON digest fails verify",
+        )
+        json_path.write_bytes(original_json)
+        info = verifier.verify_sidecar(out, workers=1)
+        check(info["records"] == 2,
+              "generation verifies after digest restoration")
+
+        bin_path = active / "experts.bin"
+        original_bin = bin_path.read_bytes()
+        flipped = bytearray(original_bin)
+        flipped[len(flipped) // 2] ^= 0x01
+        check(len(flipped) == len(original_bin), "bit flip preserves bin size")
+        bin_path.write_bytes(bytes(flipped))
+        check_raises(
+            lambda: verifier.verify_sidecar(out, workers=1),
+            verifier.VerifyError,
+            "digest",
+            "same-size bin bit-flip fails full verification",
+        )
+        bin_path.write_bytes(original_bin)
+        info = verifier.verify_sidecar(out, workers=1)
+        check(info["records"] == 2,
+              "generation verifies after bin restoration")
+
+
+def test_flat_legacy_digest_enforcement():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ckpt = tmp_path / "ckpt"
+        out = tmp_path / "sidecar"
+        _write_ckpt(ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        _build_small(ckpt, out, experts=2)
+        _make_flat_legacy(out)
+        check(not (out / "CURRENT").exists(), "flat fixture has no CURRENT")
+        check(not (out / "generations").exists(),
+              "flat fixture has no generations directory")
+        info = verifier.verify_sidecar(out, workers=1)
+        check(info["records"] == 2, "flat legacy sidecar verifies fully")
+        verifier.verify_sidecar(out, manifest_only=True, workers=1)
+
+        json_path = out / "manifest.json"
+        original_json = json_path.read_bytes()
+        doc = json.loads(original_json)
+        stale = dict(doc)
+        stale["bin_sha256"] = "0" * 64
+        json_path.write_text(json.dumps(stale))
+        check_raises(
+            lambda: verifier.verify_sidecar(out, workers=1),
+            verifier.VerifyError,
+            "digest does not match manifest.json bin_sha256",
+            "flat full verify compares manifest.json bin_sha256",
+        )
+        # manifest_only documents that it does not hash experts.bin; in a flat
+        # layout there is no CURRENT pointer to cross-check the stored digest.
+        info = verifier.verify_sidecar(out, manifest_only=True, workers=1)
+        check(info["records"] == 2,
+              "flat manifest-only verify does not hash bin digest")
+        missing = dict(doc)
+        missing.pop("bin_sha256")
+        json_path.write_text(json.dumps(missing))
+        for manifest_only in (False, True):
+            check_raises(
+                lambda mo=manifest_only: verifier.verify_sidecar(
+                    out, manifest_only=mo, workers=1),
+                verifier.VerifyError,
+                "bin_sha256",
+                f"flat missing JSON digest fails (manifest_only={manifest_only})",
+            )
+        json_path.write_bytes(original_json)
+
+        bin_path = out / "experts.bin"
+        original_bin = bin_path.read_bytes()
+        flipped = bytearray(original_bin)
+        flipped[-1] ^= 0x80
+        check(len(flipped) == len(original_bin),
+              "flat bit flip preserves bin size")
+        bin_path.write_bytes(bytes(flipped))
+        check_raises(
+            lambda: verifier.verify_sidecar(out, workers=1),
+            verifier.VerifyError,
+            "digest",
+            "flat same-size bin bit-flip fails full verification",
+        )
+        bin_path.write_bytes(original_bin)
+        info = verifier.verify_sidecar(out, workers=1)
+        check(info["records"] == 2, "flat sidecar verifies after bin restore")
+
+
+def test_verifier_manifest_mutation_during_verification():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        ckpt = tmp_path / "ckpt"
+        out = tmp_path / "sidecar"
+        _write_ckpt(ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        _build_small(ckpt, out, experts=2)
+        active = active_dir(out)
+        json_path = active / "manifest.json"
+        tsv_path = active / "manifest.tsv"
+        current_path = out / "CURRENT"
+        original_json = json_path.read_bytes()
+        original_tsv = tsv_path.read_bytes()
+        original_current = current_path.read_bytes()
+        original_hash = verifier.hash_records
+
+        def mutating_hash(fd, records, workers):
+            original_hash(fd, records, workers)
+            data = bytearray(json_path.read_bytes())
+            data[-1] = ord("]") if data[-1] != ord("]") else ord("}")
+            json_path.write_bytes(bytes(data))
+
+        verifier.hash_records = mutating_hash
+        try:
+            check_raises(
+                lambda: verifier.verify_sidecar(out, workers=1),
+                verifier.VerifyError,
+                "manifest.json changed during verification",
+                "manifest.json mutation during full verification fails",
+            )
+        finally:
+            verifier.hash_records = original_hash
+            json_path.write_bytes(original_json)
+
+        original_validate = verifier.validate_record_spans
+        for label, path, original in (
+            ("manifest.json", json_path, original_json),
+            ("manifest.tsv", tsv_path, original_tsv),
+        ):
+            def mutating_validate(records, bin_size, path=path,
+                                  original=original):
+                original_validate(records, bin_size)
+                data = bytearray(original)
+                data[0] = ord("!") if data[0] != ord("!") else ord("#")
+                path.write_bytes(bytes(data))
+
+            verifier.validate_record_spans = mutating_validate
+            try:
+                check_raises(
+                    lambda: verifier.verify_sidecar(
+                        out, manifest_only=True, workers=1),
+                    verifier.VerifyError,
+                    f"{label} changed during verification",
+                    f"{label} mutation during manifest-only verify fails",
+                )
+            finally:
+                verifier.validate_record_spans = original_validate
+                path.write_bytes(original)
+
+        def mutating_current(fd, records, workers):
+            original_hash(fd, records, workers)
+            data = bytearray(current_path.read_bytes())
+            data[0] = ord("!") if data[0] != ord("!") else ord("#")
+            current_path.write_bytes(bytes(data))
+
+        verifier.hash_records = mutating_current
+        try:
+            check_raises(
+                lambda: verifier.verify_sidecar(out, workers=1),
+                verifier.VerifyError,
+                "CURRENT",
+                "CURRENT mutation during verification fails closed",
+            )
+        finally:
+            verifier.hash_records = original_hash
+            current_path.write_bytes(original_current)
+        info = verifier.verify_sidecar(out, workers=1)
+        check(info["records"] == 2,
+              "sidecar verifies after mutation restores")
+
+
+def test_flat_concurrent_first_publication_retries():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_path = Path(tmp)
+        old_ckpt = tmp_path / "old-ckpt"
+        new_ckpt = tmp_path / "new-ckpt"
+        _write_ckpt(old_ckpt, experts=1, ks=((15, 25, 15),))
+        _write_ckpt(new_ckpt, experts=2, ks=((15, 25, 15), (1, 2, 1)))
+        out = tmp_path / "sidecar"
+        _build_small(old_ckpt, out)
+        _make_flat_legacy(out)
+        baseline = verifier.verify_sidecar(out, workers=1)
+        check(baseline["records"] == 1, "flat baseline verifies")
+
+        original_hash = verifier.hash_records
+        fired = {"done": False}
+
+        def publishing_hash(fd, records, workers):
+            original_hash(fd, records, workers)
+            if not fired["done"]:
+                fired["done"] = True
+                _build_small(new_ckpt, out, experts=2)
+
+        verifier.hash_records = publishing_hash
+        try:
+            info = verifier.verify_sidecar(out, workers=1)
+        finally:
+            verifier.hash_records = original_hash
+        check(fired["done"], "flat full reader triggered concurrent publication")
+        check((out / "CURRENT").is_file(),
+              "flat first publication creates CURRENT")
+        check(info["records"] == 2,
+              "flat full reader retried to new generation")
+
+        out2 = tmp_path / "sidecar-manifest-only"
+        _build_small(old_ckpt, out2)
+        _make_flat_legacy(out2)
+        original_validate = verifier.validate_record_spans
+        fired2 = {"done": False}
+
+        def publishing_validate(records, bin_size):
+            original_validate(records, bin_size)
+            if not fired2["done"]:
+                fired2["done"] = True
+                _build_small(new_ckpt, out2, experts=2)
+
+        verifier.validate_record_spans = publishing_validate
+        try:
+            info2 = verifier.verify_sidecar(out2, manifest_only=True, workers=1)
+        finally:
+            verifier.validate_record_spans = original_validate
+        check(fired2["done"],
+              "flat manifest-only reader triggered concurrent publication")
+        check(info2["records"] == 2,
+              "flat manifest-only reader retried to new generation")
+
+
 MIA_EXPECTED = {
     "w1": (15, 5120, 2304, 0x5EBD53835EF2B67F),
     "w2": (25, 2304, 5120, 0xF9637041398EEB1D),
@@ -961,10 +1462,17 @@ def main() -> int:
         test_verifier_rejects_bad_geometry_and_manifest_only_overlap,
         test_verifier_rejects_manifest_symlinks_and_strict_json,
         test_builder_atomic_publication_fault_injection,
+        test_builder_post_current_fsync_failure_rolls_back,
+        test_builder_first_publication_failure_cases,
+        test_builder_pointer_restore_failure_preserves_new_generation,
         test_verifier_source_io_errors_fail_closed,
         test_memory_budget_uses_sidecar_manifest_and_exl3_scratch,
         test_generation_publication_and_mutation_recheck,
         test_concurrent_reader_during_rebuild,
+        test_verifier_json_digest_enforcement,
+        test_flat_legacy_digest_enforcement,
+        test_verifier_manifest_mutation_during_verification,
+        test_flat_concurrent_first_publication_retries,
         test_real_mia_layer0_record_parity,
     ]
     for test in tests:

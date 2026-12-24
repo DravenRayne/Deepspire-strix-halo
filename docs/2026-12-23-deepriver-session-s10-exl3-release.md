@@ -13,7 +13,7 @@ finalization, clean build/tests/gates, launcher smoke and v0.7.0 release.
 | Default lane | **unchanged**: `flash` / IQ2_XXS GGUF lane with sidecar unset; `EXL3_EXPERT_SIDECAR` empty in tracked config; no engine kernel changes in S10 |
 | Patch series | 24 patches (15 previous + 9 EXL3 patches); `patches/SHA256SUMS` and `patches/patched-tree.sha256` verify against pinned Gufo v0.43.0 (`b4ffa663…`) |
 | Clean build | `scripts/prepare-source.sh` applied 24 patches with no rejects; `BUILD_TESTS=1 JOBS=8 scripts/build.sh` pass; `bin/gufo` SHA-256 `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885`; `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)` |
-| Tests | 24 ctest targets: clean build ctest 100% (22 run+passed; `exl3_format` and `text_lora` skipped without local asset env), and both skipped targets re-run with local assets and passed; `tests/test_tools.py`, `tests/test_exl3_ref.py` (with Mia layer-0), `tests/test_exl3_sidecar.py` (8 consecutive passes), `scripts/test-loader.sh` pass; real-model `deepseek41flash_text_lora_test` pass |
+| Tests | 22 ctest targets passed in clean build + 2 asset-gated skipped (ctest 0 failures out of 24; `exl3_format` and `text_lora` skipped without local asset env, both re-run with local assets and passed); `tests/test_tools.py`, `tests/test_exl3_ref.py` (with Mia layer-0), `tests/test_exl3_sidecar.py` (8 consecutive passes), `scripts/test-loader.sh` pass; real-model `deepseek41flash_text_lora_test` pass |
 | Static/publication gates | `scripts/check-static.sh` OK; `scripts/check-publication.sh --history` OK |
 | Launcher | `--list-profiles` shows `flash-exl3` with EXL3 availability; `--dry-run --profile flash-exl3` resolves the EXL3 sidecar and 98.72 GiB record budget; live full-sidecar smoke reached ready and returned coherent greedy output; default lane dry-run/smoke unchanged |
 | Docs | README, PROJECT_STATUS, CHANGELOG, STRIX-HALO, OPERATIONS, MEMORY-BUDGET, ARCHITECTURE, KNOWN_ISSUES and EXL3-PORT §16 updated; session report tracked here |
@@ -69,20 +69,28 @@ regressions; prefill ~14–16% slower than IQ2_XXS.
 ## 4. Frozen S9 results carried into v0.7.0
 
 From `reports/0029-exl3-session9-evaluation.md` (clean commit `049fa68`,
-same binary/config both lanes):
+same binary; speed lanes used different cache budgets and S9 provenance has
+known limitations — see that report):
 
 - Held-out panel (32 docs / 8,192 transitions): IQ2_XXS NLL/PPL 0.77617 /
-  2.173; EXL3 FP32 **0.76145 / 2.141** (dNLL −0.01472 ± 0.01413 block SE,
-  1.04 SE; KL both directions, top-1 87.23%); EXL3 BF16 0.75836 / 2.135
-  (dNLL −0.01781 ± 0.01491; finite, deterministic repeat).
+  2.173; EXL3 FP32 **0.76145 / 2.141** (re-scored with corrected
+  document-preserving blocks: dNLL −0.01472 ± 0.01266 block SE, 1.16 SE;
+  document SE 0.01661, paired bootstrap 95% CI includes zero; preliminary;
+  KL both directions, top-1 87.23%); EXL3 BF16 0.75836 / 2.135 (dNLL −0.01781
+  ± 0.01339; finite, deterministic repeat). Tracked quality JSON lacks per-lane
+  commit/binary/model/sidecar/env/probe provenance.
 - Decode DSpark on (median code/prose/reasoning): EXL3 **55.53 / 30.98 /
   48.35** tok/s vs IQ2 54.61 / 30.99 / 50.41; BF16 arm 51.67 / 27.62 / 48.41;
-  DSpark off 22.78 / 22.79 / 22.60 vs 24.72 / 24.72 / 24.72.
+  DSpark off 22.78 / 22.79 / 22.60 vs 24.72 / 24.72 / 24.72. Cache budgets
+  were uncontrolled tuned maxima and differed (EXL3 86.81 GiB vs IQ2 91.20
+  GiB DSpark-on, 4.39 GiB difference).
 - Fresh prefill cold 4K/16K/32K: EXL3 907.3 / **1,295.3** / 1,360.6 tok/s
-  (warm 1,083.2 / 1,352.8 / 1,382.2); IQ2 1,036.5 / 1,539.5 / 1,557.6;
-  wide acquires mapped=1, released_bytes=0.
+  (warm 1,083.2 / 1,352.8 / 1,382.2); IQ2 1,036.5 / 1,539.5 / 1,557.6 (warm
+  1,397.8 / 1,570.7 / 1,605.5); wide acquires mapped=1, released_bytes=0.
 - Load/seed: EXL3 load 20.50 s, 11,414/13,082 experts (75.48 GiB) in 14.29 s,
-  86.67 GiB cache, 99.9% route hits, 0.52 MiB/token, 15.21 ms host wait/token.
+  86.81 GiB allocated cache, 99.9% route hits, 0.52 MiB/token, 15.21 ms host
+  wait/token. Raw S9 records omit launcher-only `DS41_DS_EXPERT_TOPP` /
+  `DS41_DS_EXPERT_MIN_K`.
 - Correctness: greedy "The capital of France is" → `Paris` (repeat identical);
   rows 17–63 coherent; feature suite 10/10 both lanes; EXL3 + LoRA coherent;
   sidecar-unset GGUF lane unchanged.
@@ -96,9 +104,10 @@ same binary/config both lanes):
   pass; `bin/gufo` SHA-256 `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885`,
   `bin/gufo --version`:
   `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
-- CTest: `100% tests passed out of 24` in the clean build (22 passed;
-  `deepseek41flash.exl3_format` and `deepseek41flash.text_lora` skipped
-  because the local asset env vars were unset). Re-run with local assets:
+- CTest: 22 passed + 2 asset-gated skipped in the clean build (ctest reports
+  0 failures out of 24; `deepseek41flash.exl3_format` and
+  `deepseek41flash.text_lora` skipped because the local asset env vars were
+  unset). Re-run with local assets:
   `DS41_EXL3_MIA_ROOT=<mia-pack> ctest -R '^deepseek41flash\.exl3_format$'`
   passed (real layer-0 host hashes `w1 5ebd53835ef2b67f`,
   `w2 f9637041398eeb1d`, `w3 13497446f115f0d3`) and standalone

@@ -1,7 +1,7 @@
 # Build
 
-DeepRiver builds upstream Gufo (pinned) patched by the 24-patch series
-(`patches/0001`–`0005` base DeepRiver patches plus 19 local fork patches,
+DeepRiver builds upstream Gufo (pinned) patched by the 25-patch series
+(`patches/0001`–`0005` base DeepRiver patches plus 20 local fork patches,
 including the opt-in EXL3 routed-expert lane), for `gfx1151` by default, with
 only the `deepseek41flash` model extension enabled. The build is isolated in
 `build/`; nothing is installed system-wide.
@@ -104,8 +104,8 @@ avoids the audio/image/video extension dependencies. The core still needs ICU
 and libwebp.
 
 The build finishes with `bin/gufo --version`, an `ldd` check for unresolved
-libraries, and `build/BUILD-INFO` recording the host, ROCm path, HIP arch, jobs
-and upstream commit.
+libraries, and `build/BUILD-INFO` recording the host, ROCm path, HIP arch, jobs,
+upstream commit, `binary_sha256` and `binary_version`.
 
 ### 2.1 Build result (reference machine)
 

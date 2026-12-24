@@ -2,7 +2,8 @@
 
 Every file here is a raw record produced by `benchmarks/campaign.py` or
 `benchmarks/verify_features.py` on the development machine. Nothing is edited
-by hand. Each JSON carries a `provenance` block (git commit, engine version,
+by hand except provenance cleanup (`hostname` rewritten to `<host>` where
+machine identity needed removing; measurements are never edited). Each JSON carries a `provenance` block (git commit, engine version,
 engine binary SHA-256, model manifest digest, the exact server command line,
 kernel, CPU, HIP version) and a `measurement` block (phase, warm-up count,
 repeats, sampling, thinking mode).
@@ -55,7 +56,9 @@ probe script using the same prompts and greedy protocol.
 ### Session 9 EXL3 frozen evaluation records (2026-12-23)
 
 Measured on clean commit `049fa68f6fcff420319aa01396861bd661c45acd`
-(`v0.6.2-14-g049fa68`) with the same binary/config for both lanes:
+(`v0.6.2-14-g049fa68`) with the same binary for both lanes (speed lanes used
+different expert-cache budgets; see the S9 report and the limitations note
+below):
 `20261223-195459-s9-exl3-cold-first-prefill.json`,
 `...-195737-s9-exl3-prefill.json`,
 `...-195859-s9-exl3-decode-dspark.json`,
@@ -80,7 +83,14 @@ frozen quality panel is in `benchmarks/quality/panel/`; condensed reports:
 | `reports/0029-exl3-session9-evaluation.md` | full S9 report and keep/shelve decision (`KEEP` for S10 opt-in profile) |
 
 Raw logits (~12.6 GiB) are retained locally outside this tracked tree (lab
-workspace, not in the repository). The lane shipped as opt-in **v0.7.0**
+workspace, not in the repository). S9 provenance/measurement limitations
+(documented in the report, not repaired by editing raw records): the raw
+records omit launcher-only `DS41_DS_EXPERT_TOPP` / `DS41_DS_EXPERT_MIN_K`, were
+not bound to the selected server environment/executable, and the speed lanes
+used differing `--expert-cache-bytes` (EXL3 86.81 GiB vs IQ2_XXS 91.20 GiB
+DSpark-on). The tracked quality JSONs also lack per-lane commit/binary/model/
+sidecar/env/probe provenance. New campaigns emit `run_manifest` and capture
+server-only provenance. The lane shipped as opt-in **v0.7.0**
 (`flash-exl3` / `--exl3-expert-sidecar` / `EXL3_EXPERT_SIDECAR`); see
 `docs/EXL3-PORT.md` §16 and
 `docs/2026-12-23-deepriver-session-s10-exl3-release.md`.

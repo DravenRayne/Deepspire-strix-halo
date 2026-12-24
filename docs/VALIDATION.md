@@ -711,7 +711,33 @@ S10 release report: `docs/2026-12-23-deepriver-session-s10-exl3-release.md`.
 | --- | --- |
 | EXL3 CPU tests | **pass**: format oracle (all 65,536 codebook states, lane/state extraction, repack, WHT128/scales, FP32/BF16 and split-K policy, real Mia layer-0 host matvec hashes), manifest validator (synthetic + layer-0), sidecar builder/verifier round-trip and corruption/bias/marker checks |
 | EXL3 GPU tests | **pass** (S4–S8): `exl3_store` variable-record store/alignment/prefetch/seed/release, `exl3_moe` synthetic width/mixed-K/fused SwiGLU/verify/grouped WMMA parity and real Mia layer-0 experts; kernel metadata 0 spills |
-| S9 speed/quality | **pass / KEEP** (clean `049fa68`): cold 16K prefill 1,295.3 tok/s (gate ≥500), DSpark decode 55.53/30.98/48.35 tok/s code/prose/reasoning, panel NLL/PPL 0.76145/2.141 vs IQ2_XXS 0.77617/2.173; greedy `Paris`; rows 17–63, features 10/10, LoRA coherent |
-| S10 clean build | **pass**: 24 patches apply with no rejects; `BUILD_TESTS=1 JOBS=8 scripts/build.sh`; 24 ctest targets (22 passed clean; `exl3_format` and `text_lora` pass with local asset env); `bin/gufo` SHA-256 `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885` |
+| S9 speed/quality | **pass / KEEP as experimental opt-in** (clean `049fa68`): cold 16K prefill 1,295.3 tok/s (gate ≥500), DSpark decode 55.53/30.98/48.35 tok/s code/prose/reasoning, panel NLL/PPL 0.76145/2.141 vs IQ2_XXS 0.77617/2.173 (preliminary: 1.16 document-preserving block SE; document bootstrap 95% CI includes zero); greedy `Paris`; rows 17–63, features 10/10, LoRA coherent. Limitations: speed lanes used different cache budgets (86.81 vs 91.20 GiB DSpark-on), raw records omit launcher-only `DS41_DS_*` vars and were not server-bound, quality JSON lacks per-lane provenance; see `reports/0029-exl3-session9-evaluation.md` |
+| S10 clean build | **pass**: 24 patches apply with no rejects; `BUILD_TESTS=1 JOBS=8 scripts/build.sh`; ctest clean run 22 passed + 2 asset-gated skipped (`exl3_format` and `text_lora`, both pass with local asset env); `bin/gufo` SHA-256 `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885` |
 | S10 launcher | **pass**: `--list-profiles` EXL3 column/availability, `--print-config` routed lane, `flash-exl3` fail-closed without sidecar; dry-run and live full-sidecar smoke via profile; default lane dry-run unchanged |
-| Gates | **pass**: `scripts/check-static.sh`; `scripts/check-publication.sh --history`; publication tree/patches/SHA manifests complete |
+| Gates | **pass**: `scripts/check-static.sh`; `scripts/check-publication.sh` (current tree); publication tree/patches/SHA manifests complete; strengthened `--history` scan flags pre-existing historical blobs (see `docs/KNOWN_ISSUES.md` DR-20) |
+
+GPU/EXL3 integration coverage note: hosted CI runs the CPU/static suites plus
+synthetic CPU C++ tests; the ROCm/gfx1151 GPU targets and asset-gated CPU
+targets are validated locally. `.github/workflows/checks.yml` provides an
+opt-in `gpu-exl3` job (manual dispatch, self-hosted gfx1151 runner, repository
+variable `DR_GPU_CI=true`); see `docs/KNOWN_ISSUES.md` DR-19.
+
+
+---
+
+## 23. v0.7.1 bugfix release validation (2026-12-24)
+
+The v0.7.0 review findings were addressed across the launcher/planner, sidecar
+tooling, engine/kernel patch, expert store, quality harness, benchmark
+provenance and publication gate. Clean-tree validation:
+
+| Check | Result |
+| --- | --- |
+| Clean source/build | **pass**: `scripts/prepare-source.sh` 25 patches no rejects; `BUILD_TESTS=1 JOBS=8 scripts/build.sh`; `bin/gufo` SHA-256 `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`; `build/BUILD-INFO` includes binary hash/version |
+| CTest | **pass**: clean build 22 passed + 2 asset-gated skipped (`exl3_format`, `text_lora`); re-run with local assets passed `exl3_format`, `exl3_manifest`, `exl3_store`, `exl3_moe`, `expert_store`, `expert_stream_test`; `text_lora` standalone with real first shard → `DeepSeek V4.1 Flash text LoRA: ok` |
+| Python/tool tests | **pass**: `tests/test_tools.py`, `tests/test_exl3_ref.py`, `tests/test_exl3_sidecar.py` (with Mia layer-0 assets), `tests/test_benchmarks.py`, `tests/test_reports.py`, `tests/test_quality_tools.py`, `scripts/test-loader.sh` |
+| Static/publication | **pass**: `scripts/check-static.sh`; `scripts/check-publication.sh` current-tree gate (25 patches/manifests/syntax/JSON/no hostnames or private paths/artefacts). `--history` correctly flags pre-existing historical blobs (`docs/KNOWN_ISSUES.md` DR-20) |
+| Launcher dry-runs | **pass**: default GGUF lane; named `flash` profile with both `EXL3_EXPERT_SIDECAR` and `DS41_EXL3_SIDECAR` suppressed to GGUF; `flash-exl3` sidecar dry-run resolves 2.59 GiB chunk scratch and 86.15 GiB cache (87.3% of 98.72 GiB records) |
+| S9 re-score | **pass**: corrected `compare_logits.py` re-scored tracked S9 artifacts; EXL3 FP32 dNLL −0.01472 block SE 0.01266 (1.16 SE), document SE 0.01661, bootstrap 95% CI [-0.04357, +0.01878]; BF16 dNLL −0.00308 block SE 0.00344; K bins 1,140 low-K / 7,015 high-K / 37 overlap; report caveats updated |
+
+Release record: `docs/2026-12-24-deepriver-v0.7.1-review-fixes-release.md`.

@@ -100,6 +100,8 @@ if command -v ldd >/dev/null; then
     echo "$missing" >&2
   fi
 fi
+BINARY_SHA256="$(sha256sum "$BIN" | awk '{print $1}')"
+BINARY_VERSION="$("$BIN" --version 2>/dev/null | sed -n '1p' || true)"
 cat >"$PROJECT_DIR/build/BUILD-INFO" <<EOF
 built_at=$(date -Iseconds)
 host=$(uname -srm)
@@ -108,5 +110,7 @@ hip_arch=$HIP_ARCH
 jobs=$JOBS
 tests=$BUILD_TESTS
 upstream_commit=$(sed -n 's/^commit=//p' "$PROJECT_DIR/vendor/UPSTREAM")
+binary_sha256=$BINARY_SHA256
+binary_version=$BINARY_VERSION
 EOF
 echo "recorded $PROJECT_DIR/build/BUILD-INFO"

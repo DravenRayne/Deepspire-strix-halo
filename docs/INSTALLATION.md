@@ -238,8 +238,8 @@ binary      bin/gufo, 455,238,424 bytes, 293 targets
 arch        102 gfx1151 code-object strings
 ```
 
-`build/BUILD-INFO` records the host, ROCm path, HIP arch, jobs and upstream
-commit. Check the binary before going further:
+`build/BUILD-INFO` records the host, ROCm path, HIP arch, jobs, upstream
+commit, binary sha256 and binary version. Check the binary before going further:
 
 ```sh
 bin/gufo --version

@@ -100,10 +100,11 @@ scripts/build.sh
 
 `scripts/check-publication.sh` verifies the patch series, SHA-256 manifests, syntax and
 JSON validity. `deepseek41flash_mmq_typed_test` covers the added Q3_K decode, grouped,
-MMoE and FP16 routed-prefill kernels. The current fork series is 24 patches
-(`0001`–`0005` base DeepRiver plus nineteen local patches: the Strix Halo
-optimization/launcher fixes and the opt-in EXL3 lane patches including the
-v0.6.2 review-fixes, grouped prefill, tuning and Session 9 quality patches);
+MMoE and FP16 routed-prefill kernels. The current fork series is 25 patches
+(`0001`–`0005` base DeepRiver plus twenty local patches: the Strix Halo
+optimization/launcher fixes, the opt-in EXL3 lane patches including the
+v0.6.2 review-fixes, grouped prefill, tuning and Session 9 quality patches,
+and the v0.7.1 review-fixes patch);
 see `patches/SHA256SUMS`, `patches/patched-tree.sha256` and
 [`docs/EXL3-PORT.md`](docs/EXL3-PORT.md).
 

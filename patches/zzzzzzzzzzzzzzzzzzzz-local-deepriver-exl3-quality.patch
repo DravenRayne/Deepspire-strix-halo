@@ -12,7 +12,7 @@ diff -ruN a/src/models/deepseek41flash/tools/probe/load_probe.cpp b/src/models/d
 @@ -734,11 +735,195 @@
    return 0;
  }
- 
+
 +/* --tokenize-raw FILE: tokenize one source document verbatim (newlines are
 + * literal bytes, there is no escape parsing and no chat wrapper). */
 +int TokenizeRaw(ds41_engine* engine, const char* path) {
@@ -252,12 +252,12 @@ diff -ruN a/tools/models/deepseek41flash/compare_logits.py b/tools/models/deepse
  """
 +import os
  import sys
- 
+
  import numpy as np
 @@ -53,7 +54,369 @@
                f"{(argmax == ref_argmax).mean():8.4f}")
- 
- 
+
+
 +def _sha256_file(path):
 +    import hashlib
 +    h = hashlib.sha256()

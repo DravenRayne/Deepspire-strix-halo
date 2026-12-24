@@ -26,17 +26,17 @@ Mia 1.55 bpw routed-expert sidecar) on the same dense/Engram/DSpark weights.
   labelled in [Non-default profiles](#8-non-default-profiles) and are not
   covered by the frozen benchmark table in this release.
 
-Current fork state (2026-12-23):
+Current fork state (2026-12-24):
 
 | Item | Value |
 | --- | --- |
-| Release | **v0.7.0** — opt-in EXL3 routed-expert lane (Mia 1.55 bpw sidecar; decode/verify/grouped prefill kernels, frozen S9 panel and launcher profile), 24-patch series; prior [v0.6.2](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2) · [v0.6.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
+| Release | **v0.7.1** — bugfix and hardening update for v0.7.0 (25-patch series): launcher/planner checks, sidecar integrity/publication fixes, EXL3 kernel/runtime bounds and correctness fixes, store grant/async/release fixes, quality-harness validation and corrected S9 figures, server-bound campaign provenance; prior [v0.7.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0) · [v0.6.2](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.2) · [v0.6.1](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.1) · [v0.6.0](https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.6.0) |
 | Upstream engine | Gufo v0.43.0 (`b4ffa663343bc76d565d554a91a4985e8fe005e7`) |
-| Fork patch series | **24 patches** (`0001`–`0005` base DeepRiver + 19 fork/local patches including EXL3 format/manifest/store/kernels/prefill/tuning/quality), applied by `scripts/prepare-source.sh` |
-| Release binary (Session 10 clean build) | `bin/gufo` SHA-256 `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885` |
+| Fork patch series | **25 patches** (`0001`–`0005` base DeepRiver + 20 fork/local patches including EXL3 format/manifest/store/kernels/prefill/tuning/quality and the v0.7.1 review fixes), applied by `scripts/prepare-source.sh` |
+| Release binary (v0.7.1 clean build) | `bin/gufo` SHA-256 `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83` |
 | Checkpoint | `AtomicChat/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF`, revision `253fc5128d161f8824a2f3a52f7335dfdf71685f` (pinned historical revision, not `main`) |
 | Active model configuration | Default: IQ2_XXS backbone + embedded IQ4_NL Engram (103.00 GiB), MRE IQ2_XXS padded DSpark (3.98 GiB resident), BF16 vision (927 MiB lazy upload). Opt-in `flash-exl3`: same GGUF dense/Engram/DSpark/vision with Mia 1.55 bpw EXL3 routed-expert sidecar (98.72 GiB sidecar) |
-| Validation | clean-tree `scripts/prepare-source.sh` (24 patches) + `BUILD_TESTS=1 scripts/build.sh`; 24 ctest targets (22 clean + 2 asset-gated reruns with local assets passed) + real-model LoRA runtime test; `scripts/check-static.sh`; `scripts/check-publication.sh --history`; default-lane frozen suite + opt-in S9 EXL3 speed/quality protocol + S10 launcher dry-run/smoke — all pass |
+| Validation | clean-tree `scripts/prepare-source.sh` (25 patches) + `BUILD_TESTS=1 scripts/build.sh`; ctest clean run 22 passed + 2 asset-gated skipped (`exl3_format`, `text_lora`; both passed with local assets) + real-model LoRA runtime test; `scripts/check-static.sh` OK; `scripts/check-publication.sh` current-tree OK (`--history` flags pre-existing historical blobs — DR-20); default/EXL3 dry-run checks pass; S9 artifacts re-scored with corrected quality harness (unmatched cache budgets and provenance limits remain documented) |
 | Frozen benchmarks | 2026-12-22 greedy protocol below; the eight Session 14 frozen raw records are tracked in `benchmarks/data/` and indexed in `benchmarks/data/index.csv` |
 
 Fork-specific patch history is in [`STRIX-HALO.md`](STRIX-HALO.md); general
@@ -122,7 +122,7 @@ export ROCM_PATH="$ROCM_PREFIX"
 export PATH="$ROCM_PREFIX/bin:$PATH"
 export LD_LIBRARY_PATH="$ROCM_PREFIX/lib:$ROCM_PREFIX/lib/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-scripts/prepare-source.sh                    # vendor/gufo + 24 patches -> build/src
+scripts/prepare-source.sh                    # vendor/gufo + 25 patches -> build/src
 BUILD_TESTS=1 JOBS=8 scripts/build.sh        # builds bin/gufo and CPU tests
 scripts/check-static.sh
 scripts/check-publication.sh
@@ -192,7 +192,7 @@ Server address `127.0.0.1:13305`, model id `ds-v4.1-flash-1214`, context
 
 ## 4. Architecture summary
 
-1. **Engine:** pinned upstream Gufo v0.43.0 plus the 24-patch fork series in
+1. **Engine:** pinned upstream Gufo v0.43.0 plus the 25-patch fork series in
    `patches/`; the inference kernels, architecture and drafter are upstream
    work, with local patches for streaming/cache/wide-prefill/prefill/speculation
    policy, tooling and the opt-in EXL3 routed-expert lane (Crucible v0.53.0
@@ -235,8 +235,9 @@ Server address `127.0.0.1:13305`, model id `ds-v4.1-flash-1214`, context
    BF16 epilogue toggle are wired behind `--exl3-expert-sidecar` /
    `EXL3_EXPERT_SIDECAR` / `--profile flash-exl3`; no TP2, tails or trace.
    Held-out 32-doc / 8,192-transition panel: NLL 0.76145 / PPL 2.141 vs
-   IQ2_XXS 0.77617 / 2.173; warm DSpark decode 55.53 / 30.98 / 48.35 tok/s
-   code/prose/reasoning; cold 16K fresh prefill 1,295 tok/s. See
+   IQ2_XXS 0.77617 / 2.173 (preliminary: 1.16 document-preserving block SE; document bootstrap 95% CI includes zero);
+   warm DSpark decode 55.53 / 30.98 / 48.35 tok/s code/prose/reasoning (cache
+   budgets differed between lanes); cold 16K fresh prefill 1,295 tok/s. See
    [`docs/EXL3-PORT.md`](docs/EXL3-PORT.md) §15–16 and
    [`reports/0029-exl3-session9-evaluation.md`](reports/0029-exl3-session9-evaluation.md).
 
@@ -449,12 +450,13 @@ resolved to an ~86–88 GiB expert cache. See `docs/MEMORY-BUDGET.md` §2.2.
 
 Known limits: routed experts only (no EXL3 dense/MTP/head; no `.bias`
 support), no TP2/tails/routing trace, no sub-expert overlap, quality win is
-narrow (~1 block SE with wiki-domain and low-K-token regressions), and EXL3
-prefill is ~14–16% slower than IQ2_XXS (still >2.6× the 500 tok/s gate). Frozen
-S9 results: held-out NLL/PPL 0.76145 / 2.141 vs IQ2_XXS 0.77617 / 2.173; warm
-DSpark decode 55.53 / 30.98 / 48.35 tok/s code/prose/reasoning; cold 16K fresh
-prefill 1,295 tok/s; greedy "The capital of France is" → `Paris`; default lane
-with sidecar unset unchanged. Full details in
+narrow and preliminary (1.16 block SE; document bootstrap 95% CI includes zero; wiki-domain and
+low-K-token regressions), and EXL3 prefill is ~14–16% slower than IQ2_XXS
+(still >2.6× the 500 tok/s gate). Frozen S9 results: held-out NLL/PPL 0.76145
+/ 2.141 vs IQ2_XXS 0.77617 / 2.173; warm DSpark decode 55.53 / 30.98 / 48.35
+tok/s code/prose/reasoning (speed lanes had different cache budgets, see
+report); cold 16K fresh prefill 1,295 tok/s; greedy "The capital of France
+is" → `Paris`; default lane with sidecar unset unchanged. Full details in
 [`docs/EXL3-PORT.md`](docs/EXL3-PORT.md) §15–16 and
 [`reports/0029-exl3-session9-evaluation.md`](reports/0029-exl3-session9-evaluation.md).
 
@@ -463,7 +465,7 @@ with sidecar unset unchanged. Full details in
 ## 9. Patches in this fork
 
 `scripts/prepare-source.sh` copies `vendor/gufo` (pinned v0.43.0) to
-`build/src` and applies every `patches/*.patch` in order (24 total):
+`build/src` and applies every `patches/*.patch` in order (25 total):
 
 | Patch | Purpose |
 | --- | --- |
@@ -510,22 +512,25 @@ only through the launcher/profile or sidecar flag/env described in §8.1; see
   `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885`,
   `bin/gufo --version` →
   `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
-- CTest: 24 targets (22 passed in the clean run; `deepseek41flash.exl3_format`
-  and `deepseek41flash.text_lora` skip without local asset env, and both were
-  re-run with local assets and passed — real Mia layer-0 host hashes
-  `5ebd53835ef2b67f` / `f9637041398eeb1d` / `13497446f115f0d3`).
+- CTest: 22 targets passed in the clean run; `deepseek41flash.exl3_format`
+  and `deepseek41flash.text_lora` skipped without local asset env, and both
+  were re-run with local assets and passed — real Mia layer-0 host hashes
+  `5ebd53835ef2b67f` / `f9637041398eeb1d` / `13497446f115f0d3`.
 - Python/tools: `tests/test_tools.py`, `tests/test_exl3_ref.py`,
   `tests/test_exl3_sidecar.py`, `scripts/test-loader.sh` pass;
   `deepseek41flash_text_lora_test` with the real first shard →
   `DeepSeek V4.1 Flash text LoRA: ok`.
-- Gates: `scripts/check-static.sh` OK; `scripts/check-publication.sh --history`
-  OK (24 patches, manifests, syntax/JSON, no personal paths/artefacts).
-- S9 frozen EXL3 evaluation (run on clean `049fa68`, same binary/config):
-  held-out 32-doc / 8,192-transition panel NLL/PPL 0.76145/2.141 vs IQ2_XXS
-  0.77617/2.173; warm DSpark decode 55.53/30.98/48.35 tok/s; cold 16K prefill
-  1,295.3 tok/s; greedy `Paris`; rows 17–63, features 10/10, LoRA coherent.
-  Record: `reports/0029-exl3-session9-evaluation.md` and
-  `docs/EXL3-PORT.md` §15.
+- Gates: `scripts/check-static.sh` OK; `scripts/check-publication.sh` OK
+  (24 patches, manifests, syntax/JSON, no personal paths/artefacts; the
+  strengthened `--history` scan still flags pre-existing historical blobs —
+  see `docs/KNOWN_ISSUES.md` DR-20).
+- S9 frozen EXL3 evaluation (run on clean `049fa68`, same binary; speed lanes
+  used different cache budgets — see report): held-out 32-doc /
+  8,192-transition panel NLL/PPL 0.76145/2.141 vs IQ2_XXS 0.77617/2.173
+  (preliminary; 95% CI includes zero); warm DSpark decode 55.53/30.98/48.35
+  tok/s; cold 16K prefill 1,295.3 tok/s; greedy `Paris`; rows 17–63, features
+  10/10, LoRA coherent. Record: `reports/0029-exl3-session9-evaluation.md`
+  and `docs/EXL3-PORT.md` §15.
 - Default lane with sidecar unset: dry-run reports
   `routed experts GGUF (streamed IQ2_XXS)`; frozen default-lane numbers in §5
   remain the release headline (Session 14/15 records).
@@ -544,11 +549,51 @@ only through the launcher/profile or sidecar flag/env described in §8.1; see
 
 ---
 
+## 10.1 Validation run (v0.7.1 bugfix release, clean tree)
+
+- `scripts/prepare-source.sh`: 25 patches applied with no rejects to pinned
+  `vendor/gufo` (`b4ffa663…`); `patches/SHA256SUMS` and
+  `patches/patched-tree.sha256` verified.
+- `BUILD_TESTS=1 JOBS=8 scripts/build.sh`: pass from fresh `build/src` and
+  `build/out`; `bin/gufo` SHA-256
+  `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`,
+  version `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`;
+  `build/BUILD-INFO` now records `binary_sha256` and `binary_version`.
+- CTest: clean run 22 passed + 2 asset-gated skipped; re-run with local assets
+  passed `exl3_format`, `exl3_manifest`, `exl3_store`, `exl3_moe`,
+  `expert_store` and `expert_stream_test`; `text_lora` passed standalone with
+  `GUFO_DS41_MODEL=<first shard>`.
+- Python/tools: `tests/test_tools.py`, `tests/test_exl3_ref.py`,
+  `tests/test_exl3_sidecar.py`, `tests/test_benchmarks.py`,
+  `tests/test_reports.py`, `tests/test_quality_tools.py` pass (real Mia layer-0
+  assets included); `scripts/test-loader.sh` passes; `scripts/check-static.sh`
+  OK.
+- Publication: `scripts/check-publication.sh` current-tree gate OK (25 patches,
+  manifests, syntax/JSON, no personal paths/artefacts). `--history` now
+  correctly flags pre-existing older blobs containing the lab hostname and
+  private model roots; see `docs/KNOWN_ISSUES.md` DR-20 (history filter required
+  before publishing a mirror).
+- Launcher: default dry-run reports GGUF lane; `--profile flash` with both
+  `EXL3_EXPERT_SIDECAR` and `DS41_EXL3_SIDECAR` set reports GGUF (suppressed);
+  `--profile flash-exl3 --exl3-expert-sidecar <full sidecar>` dry-run reports
+  EXL3 sidecar, 2.59 GiB chunk scratch and 86.15 GiB cache (87.3% of 98.72
+  GiB records). Real-model `text_lora` load passed.
+- S9 quality artifacts re-scored with the corrected validator (panel ID hashes,
+  all-row finiteness, document-preserving blocks + tail, explicit overlap
+  bin): EXL3 FP32 dNLL −0.01472, block SE 0.01266 (1.16 SE), document SE
+  0.01661 / bootstrap 95% CI [−0.04357, +0.01878]; BF16 dNLL −0.00308 block SE
+  0.00344; low-K 1,140 / high-K 7,015 / overlap 37. See
+  `reports/0029-exl3-session9-evaluation.md`.
+- Release record:
+  `docs/2026-12-24-deepriver-v0.7.1-review-fixes-release.md`.
+
+---
+
 ## 11. Repository layout
 
 ```
 config/             server configs, model profiles and pinned model manifest
-patches/            base DeepRiver + local fork patch series (24 patches)
+patches/            base DeepRiver + local fork patch series (25 patches)
 scripts/            prepare-source, build, validation and helper scripts
 tools/              preflight, memory budget, compatibility and analysis tools
 bench/              HTTP benchmark harness

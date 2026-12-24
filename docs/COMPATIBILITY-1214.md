@@ -291,7 +291,7 @@ carries its runtime status; the evidence is in
    multi-turn reliability campaign exist.
 6. **Build.** CMake configured for gfx1151 but the binary had not been compiled
    in that session. **Status:** resolved. The binary builds, installs and runs;
-   `build/BUILD-INFO` records version, ROCm path and commit.
+   `build/BUILD-INFO` records version, binary sha256, ROCm path and commit.
 
 None of these risks is hidden behind a placeholder: the affected features are
 documented with their limits, and the two unvalidated claims (1M retrieval and

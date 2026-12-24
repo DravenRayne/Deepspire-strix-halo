@@ -1,9 +1,8 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d; Session 7 M3a; Session 8 M3b; Session 9 M4a; Session 10 M4b)
-Status: S1–S10 complete (S1–S8 review fixes committed; S9 frozen evaluation
-and quality panel passed with **KEEP**; S10 opt-in launcher profile,
-documentation, 24-patch series finalization and v0.7.0 release) —
+Date: 2026-12-23 (Sessions 1–10; v0.7.1 review fixes 2026-12-24)
+Status: S1–S10 complete plus v0.7.1 review-fixes bugfix release (25-patch
+series) —
 host oracle, sidecar builder/verifier, manifest
 loader, variable-record Gufo store, EXL3 option/load plumbing, device
 helpers/decode kernels, wired `exl3_moe()` path, the S6 multi-row
@@ -12,8 +11,9 @@ benchmarks, the S7 grouped WMMA prefill kernels/pipeline with cold/warm
 4K/16K prefill measurements, the S8 chunk-row/route-height/wide-prefill
 tuning, the S9 clean-commit end-to-end speed protocol and frozen
 held-out teacher-forced quality panel against IQ2_XXS (§15), and the S10
-opt-in launcher profile/config/flag and release finalization (§16). The
-default GGUF lane is unchanged; the EXL3 lane is opt-in.
+opt-in launcher profile/config/flag and release finalization (§16), and the
+v0.7.1 review-fixes hardening release (§17). The default GGUF lane is
+unchanged; the EXL3 lane is opt-in.
 
 ## 1. Scope and provenance
 
@@ -359,9 +359,10 @@ per-stage once S4/S5 measurements land.
   slots, fast R1 split GEMV).
 - Validation on this host (full Mia sidecar + GGUF IQ2_XXS dense, scratch
   and shipped gfx1151 binary rebuilt):
-  - `BUILD_TESTS=1 scripts/build.sh`; all 24 ctest targets pass
-    (`deepseek41flash.exl3_moe` including the new in-place/BF16 checks and
-    real layer-0 experts).
+  - `BUILD_TESTS=1 scripts/build.sh`; ctest clean run: 22 passed, 2
+    asset-gated skipped (`exl3_format`, `text_lora`; both pass with local
+    assets), including `deepseek41flash.exl3_moe` with the new in-place/BF16
+    checks and real layer-0 experts.
   - Smoke decode prompt "The capital of France is" greedily produced
     ` Paris. The population of Paris is about 2 million. Paris is the capital of`
     (coherent; differs from the IQ2_XXS lane as expected for different routed
@@ -455,9 +456,10 @@ per-stage once S4/S5 measurements land.
   store tests and the warm server run (seeded 11,359 of 12,999 ranked experts
   / 75.25 GiB in 22.85 s with DSpark, 13.31 s without).
 - Validation on this host (full Mia sidecar + GGUF IQ2_XXS dense, rebuilt
-  shipped gfx1151 binary): `BUILD_TESTS=1 scripts/build.sh`, 24/24 ctest
-  targets pass (`exl3_moe`, `exl3_store`, `exl3_format`, `exl3_manifest`,
-  `expert_store`, `expert_stream_test`).
+  shipped gfx1151 binary): `BUILD_TESTS=1 scripts/build.sh`, ctest clean run
+  22 passed + 2 asset-gated skipped (both pass with local assets; `exl3_moe`,
+  `exl3_store`, `exl3_format`, `exl3_manifest`, `expert_store`,
+  `expert_stream_test`).
 - Warm decode benchmark (server, 128 tokens, greedy, context 1M, 86.36 GiB
   expert cache, 100% route hits, built-in V4.1 ranking seed):
   - DSpark on (6 measured + 2 warmup): code **55.34** tok/s (51.10 cold),
@@ -611,8 +613,9 @@ per-stage once S4/S5 measurements land.
   errors: 4.5e-4 max-abs ratio / 4.13e-4 relative L2 (documented 1e-3).
 - Validation on this host (full Mia sidecar + GGUF IQ2_XXS dense, rebuilt
   shipped gfx1151 binary):
-  - `BUILD_TESTS=1 scripts/build.sh`; 24/24 ctest targets pass
-    (`deepseek41flash.exl3_moe` included, 1.7 s; `expert_stream_test` pass).
+  - `BUILD_TESTS=1 scripts/build.sh`; ctest clean run: 22 passed, 2
+    asset-gated skipped (`exl3_format`, `text_lora`; pass with local assets),
+    including `deepseek41flash.exl3_moe` (1.7 s) and `expert_stream_test`.
   - 17-token prompt (`The capital of France is Paris...`) batch eval:
     grouped vs exact fallback per-slot layer-0 parity is within tolerance;
     end-to-end 17-row logits differ (ppl 12.906 vs 12.115, argmax 15/16)
@@ -705,9 +708,10 @@ until S9 reruns the frozen protocol. The 16384-row arm predates the committed
 
 ### 13.3 Validation (full sidecar + GGUF dense, rebuilt gfx1151 binary)
 
-- `BUILD_TESTS=1 scripts/build.sh`: 24/24 ctest targets pass
-  (`deepseek41flash.exl3_moe`, `exl3_store`, `exl3_format`, `exl3_manifest`,
-  `expert_store`, `expert_stream_test`); `scripts/check-static.sh` and
+- `BUILD_TESTS=1 scripts/build.sh`: ctest clean run 22 passed + 2
+  asset-gated skipped (both pass with local assets; `deepseek41flash.exl3_moe`,
+  `exl3_store`, `exl3_format`, `exl3_manifest`, `expert_store`,
+  `expert_stream_test`); `scripts/check-static.sh` and
   `scripts/check-publication.sh` pass.
 - Load/seed: sidecar 15,360 records / 98.72 GiB validated; seed cached 11,151
   of 13,065 ranked experts from 73.35 GiB in 13.45 s (map 2.56 s, read
@@ -844,7 +848,8 @@ baseline (51.62 / 31.60 / 44.23 tok/s). Raw JSONs are indexed in
 Measured on the clean commit `049fa68f6fcff420319aa01396861bd661c45acd`
 (`v0.6.2-14-g049fa68`), binary SHA-256
 `67212b484d94d7fa08ec86d873c84ed85afdde1e5b9f92e3c685e17a1bc41938`, after a
-clean rebuild (24/24 ctest). The frozen quality panel (32 documents x 257
+clean rebuild (ctest: 22 passed, 2 asset-gated skipped; both pass with local
+assets). The frozen quality panel (32 documents x 257
 token IDs = 8,192 scored transitions) and its manifest are tracked under
 `benchmarks/quality/panel/` (manifest SHA-256
 `5a2ee21783c6cbe52c9c8328d57febe3fb89c8916fc033d4620476c8ddc7c6a7`,
@@ -857,57 +862,77 @@ and raw campaign records `benchmarks/data/20261223-19*`/`20*` (`s9-*`),
 indexed in `benchmarks/data/index.csv`. Raw logits (~12.6 GiB) and logs are
 retained locally at `$HOME/Work/s9-quality/`.
 
-Speed results (same binary/config; `DS41_EXPERT_HOTNESS=0` built-in ranking
-for both lanes so no mutable sidecar; exact `DS41_*` env in every record):
+Speed results (same binary/commit; `DS41_EXPERT_HOTNESS=0` built-in ranking
+for both lanes so no mutable sidecar; raw `DS41_*` env in every record, but the
+raw S9 records omit the launcher-only `DS41_DS_EXPERT_TOPP=0.60` /
+`DS41_DS_EXPERT_MIN_K=2` and were not bound to the selected server
+environment/executable — see report §1. Speed lanes also used uncontrolled
+tuned-maximum cache budgets that differed: EXL3 86.81 GiB vs IQ2_XXS 91.20 GiB
+DSpark-on, EXL3 91.35 GiB vs IQ2 95.78 GiB DSpark-off):
 
 - Decode DSpark on (median code/prose/reasoning): EXL3 **55.53 / 30.98 /
   48.35** tok/s vs IQ2_XXS 54.61 / 30.99 / 50.41; BF16 arm 51.67 / 27.62 /
   48.41. EXL3 clears the kill line (20 code / 12 prose) and matches Session 14
   baseline (51.62 / 31.60 / 44.23) within noise. DSpark off: EXL3 22.78 /
   22.79 / 22.60 vs IQ2 24.72 / 24.72 / 24.72.
-- Fresh prefill (unique UUID, cached=0): EXL3 cold-first 4K/16K/32K
-  **907.3 / 1,295.3 / 1,360.6** tok/s, warm **1,083.2 / 1,352.8 / 1,382.2**
-  tok/s; IQ2_XXS cold 1,036.5 / 1,539.5 / 1,557.6, warm 1,397.8 / 1,567.0 /
-  1,605.5; EXL3 BF16 16K 1,280.6. 16K clears the 500 tok/s gate by ~2.6x;
-  EXL3 prefill is ~14-16% slower than IQ2; all wide acquires mapped=1 with
-  released_bytes=0.
+- Fresh prefill (unique UUID, cached=0; medians, warm n=3, cold n=1): EXL3
+  cold-first 4K/16K/32K **907.3 / 1,295.3 / 1,360.6** tok/s, warm **1,083.2 /
+  1,352.8 / 1,382.2** tok/s (warm min–max in report §2.2); IQ2_XXS cold
+  1,036.5 / 1,539.5 / 1,557.6, warm 1,397.8 / 1,570.7 / 1,605.5; EXL3 BF16
+  16K 1,280.6. 16K clears the 500 tok/s gate by ~2.6x; EXL3 prefill is ~14-16%
+  slower than IQ2 (confounded by the different cache budgets); all wide
+  acquires mapped=1 with released_bytes=0.
 - Load/seed/hits: EXL3 seed 11,414/13,082 experts (75.48 GiB, 14.29 s), load
-  20.50 s, 86.67 GiB cache, route hits median 99.9%, 0.52 MiB/token, host
-  wait 15.21 ms/token; IQ2 seed 11,369/11,393 (90.97 GiB, 17.16 s), load
-  20.96 s, 99.9% hits, 0.34 MiB/token, 13.93 ms/token. Cache repeat-4k
-  4,126/4,129 warm cached; 4-turn agent 26.13 tok/s (IQ2 26.15).
+  20.50 s, 86.81 GiB allocated cache, route hits median 99.9%, 0.52 MiB/token,
+  host wait 15.21 ms/token; IQ2 seed 11,369/11,393 (90.97 GiB, 17.16 s), load
+  20.96 s, 91.20 GiB allocated, 99.9% hits, 0.34 MiB/token, 13.93 ms/token.
+  Cache repeat-4k 4,126/4,129 warm cached; 4-turn agent 26.13 tok/s (712
+  prompt / 325 generated; IQ2 26.15, 764/366).
 - Correctness: greedy "The capital of France is" -> **Paris** repeated
   bit-identical; rows 17-63 prompts coherent; verified 10/10 features
   (vision included) on both lanes; EXL3 + LoRA (`flash-uncensored`) coherent;
   sidecar-unset GGUF lane unchanged.
 
 Quality (frozen panel; all three lanes finite, fresh probe process per lane,
-90 GiB expert cache; details in the report):
+same explicit 90 GiB expert cache; details and provenance caveats in the
+report — the tracked quality JSON lacks per-lane commit/binary/model/sidecar/
+env/probe provenance):
 
 - Mean NLL/PPL: IQ2_XXS 0.77617 / 2.173; EXL3 FP32 **0.76145 / 2.141**
-  (dNLL **-0.01472** vs IQ2, 100-token block SE 0.01413 -> 1.04 SE better;
+  (dNLL **-0.01472** vs IQ2, document-preserving 100-token block SE 0.01266 ->
+  1.16 SE; document SE 0.01661, paired document bootstrap 95% CI
+  [-0.04357, +0.01878] includes zero, **preliminary**;
   KL(IQ2||run) 0.3294/4.08/12.53 mean/p99/max, KL(run||IQ2)
   0.3186/3.98/15.98, top-1 87.23%); EXL3 BF16 0.75836 / 2.135 (dNLL -0.01781,
-  SE 0.01491). Per-domain EXL3 FP32 vs IQ2: code -0.0589, prose -0.0150,
-  reasoning -0.0695, wiki **+0.0845** NLL.
+  block SE 0.01339). Per-domain EXL3 FP32 vs IQ2: code -0.0589, prose -0.0150,
+  reasoning -0.0695, wiki **+0.0845** NLL. Corrected scoring keeps blocks
+  within documents and includes the final partial block; the earlier
+  flattened-block value (0.01413, dropping 92 transitions) is superseded.
 - BF16 A/B vs EXL3 FP32: finite and deterministic (repeat fresh pass
-  bit-identical logits, combined hash `a320af5b...`); dNLL -0.00308 (SE
-  0.00391), KL means 0.0309/0.0305, top-1 96.40% (documented, no predeclared
-  winner). No local high-precision reference exists; Mia README panel numbers
-  are not directly comparable.
-- K/projection slices from EXL3 FP32 route trace (1,966,080 routed slots, all
-  8,192 positions complete across 40 layers, coverage 1.0): width histogram
-  gate+up `{K1:312724, K15:2595384, K2:775762, K25:248290}`, down
-  `{K1:89836, K15:785146, K2:492409, K25:598689}`; token bins low-K 1,177
-  (14.4%) / high-K 7,015 (85.6%) / mixed 0 (thresholds complementary). Low-K
-  EXL3 dNLL vs IQ2 **+0.07979** (top-1 85.22%), high-K **-0.03058** (87.57%),
-  so the mean win is carried by higher-K slots while low-K-heavy tokens
-  regress slightly.
+  bit-identical logits, combined hash `a320af5b...`); dNLL -0.00308 (block SE
+  0.00344; document SE 0.00464), KL means 0.0309/0.0305, top-1 96.40%
+  (documented, no predeclared winner). No local high-precision reference
+  exists; Mia README panel numbers are not directly comparable.
+- K/projection slices from the EXL3 FP32 route trace only (1,966,080 routed
+  slots, all 8,192 positions complete across 40 layers, coverage 1.0; BF16
+  rows are FP32-route-conditioned): width histogram gate+up
+  `{K1:312724, K15:2595384, K2:775762, K25:248290}`, down
+  `{K1:89836, K15:785146, K2:492409, K25:598689}`; explicit disjoint bins
+  low-K 1,140 (13.9%) / high-K 7,015 (85.6%) / overlap 37 (0.5%) / mixed 0.
+  The thresholds are not complementary at the 75%/25% boundary: the 37
+  positions satisfying both form an explicit `overlap` bin. Low-K EXL3 dNLL
+  vs IQ2 **+0.07303** (top-1 85.61%), high-K **-0.03058** (87.57%), overlap
+  **+0.28810** (72.97%), so the mean win is carried by higher-K slots while
+  low-K-heavy and overlap-boundary tokens regress.
 
-**Decision: KEEP** for S10 as an opt-in launcher profile without changing the
-default GGUF lane. Caveats: quality win is narrow (~1 block SE), wiki-domain
-and low-K-bin NLL regressions exist, and prefill remains ~14-16% slower than
-IQ2_XXS.
+**Decision: KEEP** for S10 as an experimental opt-in launcher profile without
+changing the default GGUF lane. Caveats: quality win is narrow/preliminary
+(~1.16 block SE; document bootstrap 95% CI includes zero), wiki-domain and low-K-bin NLL regressions
+exist, speed lanes used unmatched cache budgets, S9 provenance is incomplete,
+and prefill remains ~14-16% slower than IQ2_XXS. Before promoting EXL3 to a
+default lane, expand the panel with document-level confidence intervals,
+paired identical-cache speed runs, per-lane route traces, and a same-panel
+higher-precision reference if available.
 
 ## 16. Opt-in launcher profile, finalization and release (S10 / M4b)
 
@@ -980,10 +1005,12 @@ EXL3; dense/shared/router/head/Engram/DSpark stay on the existing GGUF files.
 - Limitations for the opt-in lane: no EXL3 dense/attention/shared-expert/
   head/MTP yet (GGUF dense and GGUF DSpark stay in use); no `.bias` support
   (secondary packs fail closed until added); no TP2, tails, routing trace or
-  sub-expert overlap; quality win is narrow (~1 block SE), with wiki-domain
-  and low-K-heavy-token NLL regressions on the S9 panel; EXL3 prefill is
-  ~14-16% slower than IQ2_XXS (cold 16K 1,295 tok/s still clears the 500
-  tok/s gate by ~2.6x). The default lane with the sidecar unset is untouched.
+  sub-expert overlap; quality win is narrow and preliminary (1.16 block SE;
+  document bootstrap 95% CI includes zero), with wiki-domain and low-K-heavy-token NLL regressions
+  on the S9 panel; speed lanes used unmatched cache budgets (86.81 vs 91.20
+  GiB DSpark-on); EXL3 prefill is ~14-16% slower than IQ2_XXS (cold 16K 1,295
+  tok/s still clears the 500 tok/s gate by ~2.6x). The default lane with the
+  sidecar unset is untouched.
 
 ### 16.4 Finalization, release and validation (S10)
 
@@ -1019,6 +1046,11 @@ EXL3; dense/shared/router/head/Engram/DSpark stay on the existing GGUF files.
   experts (75.92 GiB) in 18.54 s, `load_completed` 24.93 s; two greedy
   cache-disabled requests returned identical `Paris`
   (`sha256 5dd272b4…`); `./stop.sh` exited 0.
+- GPU/EXL3 integration coverage is local asset-gated, not in hosted CI: hosted
+  CI runs CPU/static suites plus synthetic CPU C++ tests; ROCm/gfx1151 GPU
+  targets and `exl3_format`/`text_lora` need local assets. `.github/workflows/
+  checks.yml` has an opt-in manual `gpu-exl3` job for a self-hosted gfx1151
+  runner (`DR_GPU_CI=true`); see `docs/KNOWN_ISSUES.md` DR-19.
 - Release: tag/release **v0.7.0** with notes at
   <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0>;
   session record
@@ -1026,3 +1058,60 @@ EXL3; dense/shared/router/head/Engram/DSpark stay on the existing GGUF files.
   PROJECT_STATUS, CHANGELOG, STRIX-HALO, OPERATIONS, MEMORY-BUDGET,
   ARCHITECTURE, KNOWN_ISSUES (DR-18), BUILD and VALIDATION §22 updated.
   The default GGUF lane is unchanged.
+
+
+## 17. v0.7.1 review-fixes release (2026-12-24)
+
+The v0.7.0 final review findings were validated and addressed in the 25th
+patch `patches/zzzzzzzzzzzzzzzzzzzzz-local-deepriver-v0.7.1-review-fixes.patch`
+plus tooling/docs/tests updates:
+
+- **Launcher/planner:** named non-EXL3 profiles suppress both sidecar
+  variables and preflight an explicit `--disable-exl3`; duplicate
+  `EXTRA_ARGS` are rejected pre-preflight; decimal normalization and strict
+  64-bit env parsing; `PREFILL_BATCH` is a multiple of 16 in 16..4096;
+  explicit `EXPERT_CACHE_BYTES=0` is rejected; `CACHE_RAM_BYTES` distinguishes
+  automatic/off/explicit; demand/prefetch stages, geometry-based Engram pinned
+  staging, DSpark F16->F32 widening, KV/index rows and EXL3 GTT headroom are
+  accounted in the planner.
+- **Sidecar integrity:** builder rolls back `CURRENT` if a post-commit fsync
+  fails (preserving the new generation if rollback fails) and publishes the
+  pointer before legacy links; verifier requires/compares `manifest.json`
+  `bin_sha256` with full and flat layouts, rechecks manifest/JSON/CURRENT
+  mutation and retries concurrent/legacy publication; runtime re-reads
+  `manifest.tsv` and supports explicit whole-bin verification with
+  `DS41_EXL3_VERIFY_BIN=1` (default remains the trusted immutable-generation
+  policy; offline verifier always hashes records and bin).
+- **EXL3 runtime/kernels:** rebatched `eval_rows` uses `argmax_offset`,
+  places slice logits at their global shared row offset, and sets resident
+  metadata once after the outer loop; decoder snapshots validate `comp_layer`;
+  chunk tails use grouped WMMA for every chunk when grouped; padded GEMM
+  offsets/raw buffers are capped to signed 32-bit resource limits; tile-column
+  bounds are validated for generic exact/grouped paths; expert IDs >=384 are
+  dropped/zeroed consistently; width masks are independent up/down; split-wide
+  routed-plan budget is accounted; verify supports cap-8 buckets; pack APIs
+  require `drop_out`; output scaling is ordered `(v*kHadNorm)*svh`; UsesGrouped
+  matches runtime (`>16` rows); `NeedsThirdWord` covers wider half-integer
+  widths while device routed dispatch remains restricted to {1,15,2,25};
+  public BLAS/GEMM/transform bounds are checked.
+- **Expert store:** physical allocations (read margins, managed alignment,
+  device page rounding) are charged against the Fit grant; failed async
+  uploads synchronize before destination reuse; `Release(0)` holds the cache;
+  OOM-safe handle ownership; victim eligibility excludes smaller classes.
+- **Quality harness:** `compare_logits.py` validates panel schema/counts and
+  every per-document `ids_sha256`, checks all logits rows including the
+  unscored final row for finiteness, uses disjoint low-K/high-K/overlap bins,
+  computes document-preserving blocks (including final partial blocks), and
+  adds document SE/bootstrap CI; S9 tracked JSON/text/report were re-scored
+  and corrected (dNLL -0.01472, block SE 0.01266, document SE 0.01661,
+  bootstrap 95% CI [-0.04357, +0.01878]; K bins 1,140/7,015/37).
+- **Provenance/publication:** campaign records select the server by base URL,
+  parse cmdline with `shlex`, capture NUL cmdline/env/exe hash and emit a
+  machine-readable `run_manifest`; hostnames and private paths are sanitized;
+  publication gate scans private model roots, hostnames and history output
+  files, and fails on missing checksum manifests; `BUILD-INFO` records
+  binary hash/version; opt-in self-hosted `gpu-exl3` CI job added.
+- **Known limits:** historical blobs still contain pre-review hostname/private
+  paths (`docs/KNOWN_ISSUES.md` DR-20); S9 speed lanes still used unmatched
+  cache budgets and a paired rerun is recommended; GPU/EXL3 integration tests
+  remain local/opt-in.

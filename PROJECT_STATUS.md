@@ -4,16 +4,16 @@ Always-current summary for the Deepspire Strix Halo fork. Measurements are from
 the single supported 128 GB `gfx1151` target unless stated; unmeasured items
 say so. Nothing here is a promise.
 
-## Current fork state (2026-12-23)
+## Current fork state (2026-12-24)
 
 - **Repository:** <https://github.com/DravenRayne/Deepspire-strix-halo> (fork of
   <https://github.com/BlackRiver-AI/DeepRiver-Flash-Server>).
-- **Release:** **v0.7.0** — opt-in EXL3 routed-expert lane on the standard
-  Flash target (Mia 1.55 bpw sidecar, EXL3 decode/verify/grouped WMMA prefill
-  kernels, frozen S9 quality/speed evaluation, `flash-exl3` launcher profile,
-  docs), 2026-12-23:
-  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.0>
-  (prior: bugfix `v0.6.2`; first release `v0.6.0`).
+- **Release:** **v0.7.1** — bugfix and hardening update for the opt-in EXL3
+  lane v0.7.0 (review fixes across launcher/planner, sidecar integrity,
+  EXL3 kernels/runtime, expert store, quality harness, benchmark provenance
+  and publication gate), 2026-12-24:
+  <https://github.com/DravenRayne/Deepspire-strix-halo/releases/tag/v0.7.1>
+  (prior: feature `v0.7.0`; bugfix `v0.6.2`; first release `v0.6.0`).
 - **Supported target (default profile + opt-in quality profile, one hardware target):**
   DeepSeek V4.1 Flash 1214 with the pinned AtomicChat IQ2_XXS backbone +
   embedded IQ4_NL Engram (revision `253fc5128d161f8824a2f3a52f7335dfdf71685f`),
@@ -27,23 +27,22 @@ say so. Nothing here is a promise.
 - **Engine:** upstream Gufo v0.43.0
   (`b4ffa663343bc76d565d554a91a4985e8fe005e7`), `bin/gufo` reports
   `gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`.
-- **Fork patch series:** **24 patches** applied by `scripts/prepare-source.sh`
-  — `0001`–`0005` base DeepRiver patches plus 19 local patches (perf/telemetry,
+- **Fork patch series:** **25 patches** applied by `scripts/prepare-source.sh`
+  — `0001`–`0005` base DeepRiver patches plus 20 local patches (perf/telemetry,
   optional lossy pruning controls, Q3_K kernels, selected upstream v0.44 fixes,
   Strix Halo device pages, persisted routing hotness, bounded wide prefill,
-  aliased wide scratch, greedy prompt-lookup shadow views, review fixes, and
-  nine EXL3 patches: format, manifest, variable-record store, decode/verify
-  kernels, MoE wiring, grouped WMMA prefill, tuning, S1–S8 review fixes and the
-  S9 quality harness). See `STRIX-HALO.md`, `docs/EXL3-PORT.md` and
-  `patches/SHA256SUMS`.
-- **Release binary (Session 10 clean tree):** SHA-256
-  `a21afc3b7094f478daac3c8c5a7b323711ad0fcdbf9fdd8c418fff3f4cd04885`. Fresh clean `prepare-source.sh` (24 patches) +
-  `BUILD_TESTS=1 JOBS=8 scripts/build.sh`; 24 ctest targets (22 passed clean;
-  `exl3_format` and `text_lora` pass when asset env set) + real-model LoRA
-  runtime test pass; `scripts/check-static.sh` and
-  `scripts/check-publication.sh` pass; launcher `flash-exl3` dry-run and live
-  full-sidecar smoke pass; default lane with sidecar unset unchanged. Session
-  record: `docs/2026-12-23-deepriver-session-s10-exl3-release.md`.
+  aliased wide scratch, greedy prompt-lookup shadow views, review fixes, nine
+  EXL3 patches, and the v0.7.1 review-fixes patch). See `STRIX-HALO.md`,
+  `docs/EXL3-PORT.md` and `patches/SHA256SUMS`.
+- **Release binary (v0.7.1 clean tree):** SHA-256
+  `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`. Fresh clean `prepare-source.sh` (25 patches) +
+  `BUILD_TESTS=1 JOBS=8 scripts/build.sh`; ctest clean run 22 passed + 2
+  asset-gated skipped (`exl3_format` and `text_lora`, both pass with local
+  assets) + real-model LoRA runtime test pass; `scripts/check-static.sh` OK;
+  `scripts/check-publication.sh` current-tree OK (`--history` flags historical
+  pre-v0.7.1 blobs, DR-20); launcher default/GGUF-suppression/`flash-exl3`
+  dry-runs pass. Release record:
+  `docs/2026-12-24-deepriver-v0.7.1-review-fixes-release.md`.
 - **Session 13 outcome:** expert-GEMV profile produced; all bounded
   occupancy/register/tiling/hoist/U-sweep/IQ1 activation-sum variants failed
   the ≥2% paired-decode gate; **no engine change kept** (14 patches unchanged).
@@ -57,11 +56,15 @@ say so. Nothing here is a promise.
   release notes and clean-checkout verification complete. Session report:
   `docs/2026-12-22-deepriver-session15-release.md`.
 - **Session 9 EXL3 outcome (branch `exl3-port`):** frozen speed protocol and
-  held-out quality panel passed on clean commit
-  `049fa68f6fcff420319aa01396861bd661c45acd`; **KEEP** for the opt-in S10
-  launcher profile (default GGUF lane unchanged). EXL3 decode 55.53/30.98/
-  48.35 tok/s code/prose/reasoning, cold 16K prefill 1,295 tok/s, panel NLL
-  0.76145 vs IQ2_XXS 0.77617 (PPL 2.141 vs 2.173). Report:
+  held-out quality panel measured on clean commit
+  `049fa68f6fcff420319aa01396861bd661c45acd`; **KEEP** as an experimental
+  opt-in S10 launcher profile (default GGUF lane unchanged). EXL3 decode
+  55.53/30.98/48.35 tok/s code/prose/reasoning, cold 16K prefill 1,295 tok/s,
+  panel NLL 0.76145 vs IQ2_XXS 0.77617 (PPL 2.141 vs 2.173; preliminary, 1.16
+  document-preserving block SE; document bootstrap 95% CI includes zero). Caveats: speed lanes used different cache
+  budgets (EXL3 86.81 GiB vs IQ2 91.20 GiB), S9 raw provenance is incomplete
+  (launcher-only `DS41_DS_*` vars and server env not recorded), and quality
+  JSON lacks per-lane provenance. Report:
   `reports/0029-exl3-session9-evaluation.md`.
 - **Session 10 EXL3 outcome:** opt-in launcher profile `flash-exl3`,
   `--exl3-expert-sidecar`/`EXL3_EXPERT_SIDECAR` selection, preflight/budget/
@@ -69,6 +72,17 @@ say so. Nothing here is a promise.
   MEMORY-BUDGET docs, 24-patch series finalized and v0.7.0 tagged/published;
   default GGUF lane unchanged. Session record:
   `docs/2026-12-23-deepriver-session-s10-exl3-release.md`.
+- **v0.7.1 review-fixes outcome (2026-12-24):** validated and fixed the v0.7.0
+  review findings: launcher/native/profile EXL3 suppression + preflight
+  `--disable-exl3`, strict parsers and prefill/cache/stage/GTT accounting,
+  sidecar publication rollback and JSON/binary digest enforcement, EXL3
+  rebatched logits/argmax, snapshot `comp_layer` validation, kernel bounds and
+  chunk-tail parity, physical-grant store accounting/async upload/release-0,
+  quality-panel validation and corrected S9 re-score, server-bound campaign
+  provenance, publication-gate hardening and docs cleanup. 25-patch series,
+  clean build/tests pass; DR-20 notes historical blobs still need filtering
+  before a public push; record:
+  `docs/2026-12-24-deepriver-v0.7.1-review-fixes-release.md`.
 
 ## Frozen greedy benchmarks (2026-12-22)
 
@@ -145,7 +159,7 @@ tok/s).
 
 ## Architecture in five lines
 
-1. Upstream Gufo v0.43.0 at a pinned commit plus the 24-patch fork series; the
+1. Upstream Gufo v0.43.0 at a pinned commit plus the 25-patch fork series; the
    engine kernels and model architecture are upstream work, with local policy,
    tooling and opt-in EXL3 routed-expert patches in `patches/`.
 2. DeepSeek V4.1 Flash 1214: 40 layers, 384 routed experts per layer (all
@@ -165,7 +179,7 @@ tok/s).
 ## Optimization campaign outcome (Sessions 1–13)
 
 All sessions against the local `inference-optimization` library are closed.
-Kept in the fork (part of the current 24-patch series):
+Kept in the fork (part of the current 25-patch series):
 
 - persisted routing hotness seed (`zzzzzz-local-deepriver-hotness.patch`);
 - bounded wide prefill (`zzzzzzz-...`, cap 9216);
@@ -224,7 +238,7 @@ experimental quantized candidate and is not supported here.
 
 ## Repository infrastructure
 
-- Clean build: `scripts/prepare-source.sh` applies all 24 patches to
+- Clean build: `scripts/prepare-source.sh` applies all 25 patches to
   `vendor/gufo` (pinned v0.43.0) and writes `build/src/.deepriver-source.json`;
   `BUILD_TESTS=1 scripts/build.sh` builds and installs `bin/gufo` plus tests.
 - Gates: `scripts/check-static.sh`, `scripts/check-publication.sh` (patch

@@ -11,9 +11,12 @@ Checks:
   * manifest.tsv v3 metadata, exact columns, geometry, all layer/expert rows,
     alignment, section bounds/sizes/overlap, record alignment/no overlap,
     duplicate/missing experts, per-record SHA-256 hex.
-  * manifest.json consistency with manifest.tsv and sidecar_id =
-    SHA-256(manifest.tsv bytes).
-  * experts.bin size and every record's SHA-256 (unless --manifest-only).
+  * manifest.json consistency with manifest.tsv, sidecar_id =
+    SHA-256(manifest.tsv bytes), and a valid whole-file bin_sha256 (bound to
+    CURRENT bin_sha256 for generation layouts).
+  * experts.bin size, every record's SHA-256, and the whole-file SHA-256
+    against both manifest.json and CURRENT (unless --manifest-only, which
+    skips hashing experts.bin and therefore cannot check its digest).
   * with --root: source pack checkpoint fingerprint (re-hashes all direct
     non-Engram safetensors shards) and fail-closed `.bias` marker scan.
 """
@@ -96,9 +99,12 @@ def open_regular_nofollow(path: Path, label: str):
     return fd, st.st_size
 
 
-def read_regular_nofollow(path: Path, label: str, max_bytes: int | None = None) -> bytes:
+def read_regular_nofollow_with_stat(
+    path: Path, label: str, max_bytes: int | None = None
+) -> tuple[bytes, os.stat_result]:
     fd, size = open_regular_nofollow(path, label)
     try:
+        st = os.fstat(fd)
         if max_bytes is not None and size > max_bytes:
             raise VerifyError(f"{label} is too large: {path} ({size} bytes)")
         chunks = []
@@ -109,11 +115,16 @@ def read_regular_nofollow(path: Path, label: str, max_bytes: int | None = None) 
                 raise VerifyError(f"short read of {label} {path}")
             chunks.append(data)
             remaining -= len(data)
-        return b"".join(chunks)
+        return b"".join(chunks), st
     except OSError as exc:
         raise VerifyError(f"cannot read {label} {path}: {exc}") from exc
     finally:
         os.close(fd)
+
+
+def read_regular_nofollow(path: Path, label: str, max_bytes: int | None = None) -> bytes:
+    data, _st = read_regular_nofollow_with_stat(path, label, max_bytes)
+    return data
 
 
 def parse_generation_pointer(data: bytes) -> dict:
@@ -159,11 +170,11 @@ def resolve_sidecar(sidecar: Path) -> dict:
         st = os.lstat(current_path)
     except FileNotFoundError:
         return {"base": base, "dir": base, "current": None,
-                "current_bytes": None}
+                "current_bytes": None, "current_stat": None}
     if not stat.S_ISREG(st.st_mode):
         raise VerifyError(f"{CURRENT_FILE} is not a regular file: {current_path}")
-    current_bytes = read_regular_nofollow(current_path, CURRENT_FILE,
-                                          max_bytes=4096)
+    current_bytes, current_stat = read_regular_nofollow_with_stat(
+        current_path, CURRENT_FILE, max_bytes=4096)
     pointer = parse_generation_pointer(current_bytes)
     gen_dir = base / GENERATIONS_DIR / pointer["generation"]
     for path, label in ((base / GENERATIONS_DIR, GENERATIONS_DIR),
@@ -175,7 +186,7 @@ def resolve_sidecar(sidecar: Path) -> dict:
         if not stat.S_ISDIR(gst.st_mode):
             raise VerifyError(f"{label} is not a directory: {path}")
     return {"base": base, "dir": gen_dir, "current": pointer,
-            "current_bytes": current_bytes}
+            "current_bytes": current_bytes, "current_stat": current_stat}
 
 
 def require_sidecar_file(path: Path, label: str, retryable: bool) -> None:
@@ -466,12 +477,23 @@ def parse_manifest_tsv(data: bytes, expected: dict | None = None):
 
 
 def check_manifest_json(
-    path: Path, manifest_bytes: bytes, meta: dict, records: dict, bin_size: int
-) -> str:
-    """Validate manifest.json against manifest.tsv; returns computed sidecar_id."""
+    path: Path,
+    manifest_bytes: bytes,
+    meta: dict,
+    records: dict,
+    bin_size: int,
+    expected_bin_sha256: str | None = None,
+) -> tuple[str, str, bytes, os.stat_result]:
+    """Validate manifest.json against manifest.tsv and manifest geometry.
+
+    Requires a well-formed whole-file ``bin_sha256`` and, when supplied,
+    binds it to the expected value (CURRENT's bin_sha256 for generation
+    layouts). Returns (computed sidecar_id, bin_sha256, raw bytes, stat).
+    """
     computed_id = hashlib.sha256(manifest_bytes).hexdigest()
     try:
-        raw = read_regular_nofollow(path, "manifest.json", max_bytes=512 << 20)
+        raw, raw_stat = read_regular_nofollow_with_stat(
+            path, "manifest.json", max_bytes=512 << 20)
         doc = json.loads(raw.decode("utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         if isinstance(exc, VerifyError):
@@ -521,6 +543,13 @@ def check_manifest_json(
             f"manifest.json: sidecar_id={sidecar_id!r}, "
             f"expected SHA-256(manifest.tsv)={computed_id!r}"
         )
+    bin_sha256 = doc.get("bin_sha256")
+    if type(bin_sha256) is not str or not HEX64.match(bin_sha256):
+        raise VerifyError("manifest.json: missing or invalid bin_sha256")
+    if expected_bin_sha256 is not None and bin_sha256 != expected_bin_sha256:
+        raise VerifyError(
+            "manifest.json bin_sha256 does not match CURRENT bin_sha256"
+        )
     experts = doc.get("experts")
     if not isinstance(experts, list) or len(experts) != len(records):
         raise VerifyError("manifest.json: experts array count mismatch")
@@ -568,7 +597,7 @@ def check_manifest_json(
                     raise VerifyError(
                         f"manifest.json: {p}.{field} mismatch for expert {key}"
                     )
-    return computed_id
+    return computed_id, bin_sha256, raw, raw_stat
 
 
 def validate_record_spans(records: dict, bin_size: int) -> None:
@@ -656,28 +685,79 @@ def _verify_sidecar_resolved(
     manifest_path = side_dir / "manifest.tsv"
     json_path = side_dir / "manifest.json"
     bin_path = side_dir / "experts.bin"
+    identity_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
+    content_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
 
-    def current_generation_changed() -> bool:
+    def current_pointer_changed() -> bool:
         # A concurrent rebuild publishes the new CURRENT and then unlinks the
         # old immutable generation.  Unlinking the open old file updates its
         # ctime/link count, so a changed identity is a retryable generation
-        # change when CURRENT moved on, but tampering when it did not.
-        if not retryable or resolved["current_bytes"] is None:
-            return False
+        # change when CURRENT moved on, but tampering when it did not.  For a
+        # flat/legacy layout (no CURRENT at resolve time), CURRENT appearing
+        # signals concurrent first publication and is also retryable.
+        if resolved["current_bytes"] is None:
+            try:
+                os.lstat(sidecar / CURRENT_FILE)
+            except FileNotFoundError:
+                return False
+            except OSError:
+                return True
+            return True
         try:
-            current_bytes = read_regular_nofollow(
+            current_bytes, current_stat = read_regular_nofollow_with_stat(
                 sidecar / CURRENT_FILE, CURRENT_FILE, max_bytes=4096)
         except Exception:  # noqa: BLE001
             return True
-        return current_bytes != resolved["current_bytes"]
+        if current_bytes != resolved["current_bytes"]:
+            return True
+        initial_stat = resolved.get("current_stat")
+        if initial_stat is not None and any(
+            getattr(current_stat, k) != getattr(initial_stat, k)
+            for k in identity_keys
+        ):
+            return True
+        return False
+
+    def recheck_unchanged(
+        path: Path,
+        label: str,
+        initial_bytes: bytes,
+        initial_stat: os.stat_result,
+    ) -> None:
+        try:
+            data, st = read_regular_nofollow_with_stat(path, label)
+        except VerifyError as exc:
+            if current_pointer_changed() or retryable:
+                raise VerifyRetry(
+                    f"{label} disappeared during verification") from exc
+            raise VerifyError(
+                f"{label} changed during verification: {exc}") from exc
+        if data != initial_bytes:
+            if current_pointer_changed():
+                raise VerifyRetry("sidecar generation changed during verification")
+            raise VerifyError(f"{label} changed during verification")
+        if any(getattr(st, k) != getattr(initial_stat, k)
+               for k in identity_keys):
+            if current_pointer_changed():
+                raise VerifyRetry("sidecar generation changed during verification")
+            if retryable and all(
+                getattr(st, k) == getattr(initial_stat, k)
+                for k in content_keys
+            ):
+                raise VerifyRetry(
+                    f"{label} metadata changed during concurrent publication")
+            raise VerifyError(f"{label} changed during verification")
+
     if retryable:
         require_sidecar_file(manifest_path, "manifest.tsv", True)
         require_sidecar_file(json_path, "manifest.json", True)
         require_sidecar_file(bin_path, "experts.bin", True)
     try:
-        manifest_bytes = read_regular_nofollow(manifest_path, "manifest.tsv",
-                                                max_bytes=64 << 20)
+        manifest_bytes, manifest_stat = read_regular_nofollow_with_stat(
+            manifest_path, "manifest.tsv", max_bytes=64 << 20)
     except VerifyError as exc:
+        if current_pointer_changed():
+            raise VerifyRetry(str(exc)) from exc
         if retryable and "No such file" in str(exc):
             raise VerifyRetry(str(exc)) from exc
         raise
@@ -698,15 +778,22 @@ def _verify_sidecar_resolved(
     try:
         bin_fd, bin_size = open_regular_nofollow(bin_path, "experts.bin")
     except VerifyError as exc:
+        if current_pointer_changed():
+            raise VerifyRetry(str(exc)) from exc
         if retryable and "No such file" in str(exc):
             raise VerifyRetry(str(exc)) from exc
         raise
     try:
         initial_stat = os.fstat(bin_fd)
         try:
-            computed = check_manifest_json(json_path, manifest_bytes, meta,
-                                           records, bin_size)
+            computed, manifest_bin_sha, json_bytes, json_stat = check_manifest_json(
+                json_path, manifest_bytes, meta, records, bin_size,
+                expected_bin_sha256=(
+                    pointer["bin_sha256"] if pointer is not None else None),
+            )
         except VerifyError as exc:
+            if current_pointer_changed():
+                raise VerifyRetry(str(exc)) from exc
             if retryable and "No such file" in str(exc):
                 raise VerifyRetry(str(exc)) from exc
             raise
@@ -735,16 +822,18 @@ def _verify_sidecar_resolved(
                 builder.reject_expert_bias(index["weight_map"].keys())
             except Exception as exc:  # noqa: BLE001
                 raise VerifyError(f"source bias scan failed: {exc}") from exc
-        full_bin_sha = None
         if not manifest_only:
             t0 = time.time()
             hash_records(bin_fd, records, workers)
-            if pointer is not None:
-                full_bin_sha = hash_whole_file(bin_fd, bin_size)
-                if full_bin_sha != pointer["bin_sha256"]:
-                    raise VerifyError(
-                        "experts.bin digest does not match CURRENT bin_sha256"
-                    )
+            full_bin_sha = hash_whole_file(bin_fd, bin_size)
+            if full_bin_sha != manifest_bin_sha:
+                raise VerifyError(
+                    "experts.bin digest does not match manifest.json bin_sha256"
+                )
+            if pointer is not None and full_bin_sha != pointer["bin_sha256"]:
+                raise VerifyError(
+                    "experts.bin digest does not match CURRENT bin_sha256"
+                )
             dt = time.time() - t0
             print(
                 f"verified {len(records)} records, {bin_size} bytes in {dt:.1f}s "
@@ -752,16 +841,14 @@ def _verify_sidecar_resolved(
                 file=sys.stderr,
             )
         final_stat = os.fstat(bin_fd)
-        identity_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns", "st_ctime_ns")
         if any(getattr(initial_stat, k) != getattr(final_stat, k)
                for k in identity_keys):
-            if current_generation_changed():
+            if current_pointer_changed():
                 raise VerifyRetry("sidecar generation changed during verification")
             # A concurrent rebuild can rename/unlink legacy top-level hardlinks
             # before CURRENT switches, changing only ctime/nlink on the
             # immutable generation inode. If the content identity (inode,
             # size, mtime) is unchanged, retry; real tampering changes it.
-            content_keys = ("st_dev", "st_ino", "st_size", "st_mtime_ns")
             if retryable and all(
                 getattr(initial_stat, k) == getattr(final_stat, k)
                 for k in content_keys
@@ -773,20 +860,21 @@ def _verify_sidecar_resolved(
         try:
             path_stat = os.lstat(bin_path)
         except FileNotFoundError as exc:
-            if retryable:
+            if retryable or current_pointer_changed():
                 raise VerifyRetry("experts.bin disappeared during verification") from exc
             raise VerifyError("experts.bin disappeared during verification") from exc
         if (path_stat.st_dev != final_stat.st_dev
                 or path_stat.st_ino != final_stat.st_ino
                 or path_stat.st_size != final_stat.st_size):
-            if current_generation_changed():
+            if current_pointer_changed():
                 raise VerifyRetry("sidecar generation changed during verification")
             raise VerifyError("experts.bin path changed during verification")
-        if resolved["current_bytes"] is not None:
-            current_bytes = read_regular_nofollow(
-                sidecar / CURRENT_FILE, CURRENT_FILE, max_bytes=4096)
-            if current_bytes != resolved["current_bytes"]:
-                raise VerifyRetry("sidecar generation changed during verification")
+        recheck_unchanged(manifest_path, "manifest.tsv",
+                          manifest_bytes, manifest_stat)
+        recheck_unchanged(json_path, "manifest.json",
+                          json_bytes, json_stat)
+        if current_pointer_changed():
+            raise VerifyRetry("sidecar generation changed during verification")
     finally:
         os.close(bin_fd)
     sizes = sorted({r["length"] for r in records.values()})
@@ -803,7 +891,7 @@ def _verify_sidecar_resolved(
         "min_record_bytes": sizes[0],
         "max_record_bytes": sizes[-1],
         "generation": pointer["generation"] if pointer is not None else None,
-        "bin_sha256": pointer["bin_sha256"] if pointer is not None else None,
+        "bin_sha256": manifest_bin_sha,
         "records_by_k": {
             p: {
                 str(k): sum(

@@ -20,15 +20,21 @@ home_prefix="/$(printf 'home')/"
 users_prefix="/$(printf 'Users')/"
 srv_prefix="/$(printf 'srv')/models"
 mnt_prefix="/$(printf 'mnt')/models"
+host_name="$(hostname 2>/dev/null || true)"
+legacy_host="$(printf '%s-%s-%s' 'framework' 'node' '1')"
+host_pattern="${legacy_host}"
+if [[ -n "$host_name" && "$host_name" != "$legacy_host" ]]; then
+  host_pattern="${host_pattern}|$(printf '%s' "$host_name" | sed 's/[.[\*^$()+?{|]/\\&/g')"
+fi
 note() { printf '  %s\n' "$*"; }
 bad() { printf '  FAIL %s\n' "$*"; fail=1; }
 ok() { printf '  ok   %s\n' "$*"; }
 
 echo "== 1. no personal paths, hostnames, user names or private model paths"
-if git grep -nE "(${home_prefix}[A-Za-z0-9_.-]+|${users_prefix}[A-Za-z0-9_.-]+|[A-Za-z]:\\Users\\|${srv_prefix}|${mnt_prefix})" -- . >/tmp/dp-paths.txt 2>/dev/null; then
-  bad "absolute user/private model paths found:"; cat /tmp/dp-paths.txt | head -20
+if git grep -nE "(${home_prefix}[A-Za-z0-9_.-]+|${users_prefix}[A-Za-z0-9_.-]+|[A-Za-z]:\\Users\\|${srv_prefix}|${mnt_prefix}|${host_pattern})" -- . >/tmp/dp-paths.txt 2>/dev/null; then
+  bad "absolute user/private model paths or hostnames found:"; head -20 /tmp/dp-paths.txt || true
 else
-  ok "no absolute user or private model paths"
+  ok "no absolute user/private paths or hostnames"
 fi
 
 echo "== 2. no credentials or private keys in tracked files"
@@ -71,7 +77,9 @@ if find "$work" -name '*.rej' -print -quit | grep -q .; then
 else
   ok "all patches applied with no rejects"
 fi
-if [[ -f patches/patched-tree.sha256 ]]; then
+if [[ ! -f patches/patched-tree.sha256 ]]; then
+  bad "missing patches/patched-tree.sha256"
+else
   mapfile -t manifest_files < <(awk '{ $1=""; sub(/^[ \t]+/, ""); print }' patches/patched-tree.sha256 | sort)
   mapfile -t actual_files < <(cd "$work" && find . -type f -print | sort)
   if [[ "${manifest_files[*]}" != "${actual_files[*]}" ]]; then
@@ -95,7 +103,9 @@ if [[ -f patches/patched-tree.symlinks ]]; then
 else
   bad "missing patches/patched-tree.symlinks"
 fi
-if [[ -f patches/SHA256SUMS ]]; then
+if [[ ! -f patches/SHA256SUMS ]]; then
+  bad "missing patches/SHA256SUMS"
+else
   mapfile -t listed_patches < <(awk '{ print $2 }' patches/SHA256SUMS | sed 's/^\*//' | sort)
   mapfile -t actual_patches < <(cd patches && printf '%s\n' *.patch | sort)
   if [[ "${listed_patches[*]}" != "${actual_patches[*]}" ]]; then
@@ -135,8 +145,12 @@ fi
 
 if (( WITH_HISTORY )); then
   echo "== 8. history scan (every blob in every commit)"
-  if git log --all -p 2>/dev/null | grep -nE "(${home_prefix}[A-Za-z0-9_.-]+|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|BEGIN [A-Z ]*PRIVATE KEY)" | head -20 >/tmp/dp-hist.txt; then
-    bad "history contains personal paths or credentials:"; head -5 /tmp/dp-hist.txt
+  hist_re="(${home_prefix}[A-Za-z0-9_.-]+|${users_prefix}[A-Za-z0-9_.-]+|${srv_prefix}|${mnt_prefix}|${host_pattern}|sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|BEGIN [A-Z ]*PRIVATE KEY|aws_secret_access_key)"
+  : >/tmp/dp-hist.txt
+  git log --all -p 2>/dev/null | grep -nEi -- "$hist_re" >>/tmp/dp-hist.txt || true
+  if [[ -s /tmp/dp-hist.txt ]]; then
+    bad "history contains personal paths, hostnames or credentials:"
+    head -5 /tmp/dp-hist.txt || true
   else
     ok "history is clean"
   fi

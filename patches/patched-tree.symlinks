@@ -1,5 +1,5 @@
-./.claude/skills -> ../.agents/skills
 ./CLAUDE.md -> AGENTS.md
+./.claude/skills -> ../.agents/skills
 ./docs/CLAUDE.md -> AGENTS.md
 ./include/gufo/ext/changes/AGENTS.md -> README.md
 ./include/gufo/ext/changes/CLAUDE.md -> README.md

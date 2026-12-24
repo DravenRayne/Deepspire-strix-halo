@@ -30,6 +30,7 @@ LIST_PROFILES=0
 CONTEXT_CLI=""
 EXL3_SIDECAR_CLI=""
 EXL3_SIDECAR_CLI_PRESENT=0
+EXL3_SUPPRESSED=0
 
 usage() {
   sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -79,6 +80,26 @@ done
 
 trap 'rc=$?; echo "start.sh: failed at line $LINENO (exit $rc)" >&2' ERR
 
+fail() { printf 'start.sh: %s\n' "$*" >&2; exit 1; }
+
+# Normalize a decimal-only string to base 10 without Bash's octal rules
+# (08 would otherwise be an arithmetic error and 0010 would be octal 8).
+normalize_decimal() {
+  local value="$1"
+  while [[ "$value" == 0* && "$value" != 0 ]]; do
+    value="${value#0}"
+  done
+  printf '%s' "$value"
+}
+
+require_decimal() {
+  local name="$1" value="$2"
+  if [[ -z "$value" || ! "$value" =~ ^[0-9]+$ ]]; then
+    fail "$name must be a decimal integer (got '$value')"
+  fi
+  normalize_decimal "$value"
+}
+
 # --- configuration ---------------------------------------------------------
 
 # Load the optional base configuration (DEEPRIVER_BASE_CONFIG), the selected
@@ -109,10 +130,13 @@ fi
 # CACHE_DISK is a directory; an empty or unset value means the project cache,
 # as the configuration documents. The reserved words below disable the disk
 # tier for real: they used to be passed through as a directory name, which
-# created and used a cache called "off".
-: "${CACHE_DISK:=$PROJECT_DIR/cache}"
+# created and used a cache called "off". Keep CACHE_DISK itself as sourced so
+# preflight sees the same raw setting.
+: "${CACHE_DISK:=}"
 case "${CACHE_DISK}" in
-  off|none|no|0) CACHE_DISK="" ;;
+  off|none|no|0) CACHE_DISK_DIR="" ;;
+  "") CACHE_DISK_DIR="$PROJECT_DIR/cache" ;;
+  *) CACHE_DISK_DIR="$CACHE_DISK" ;;
 esac
 : "${CACHE_RAM_BYTES:=}"
 : "${CACHE_DISK_BYTES:=}"
@@ -132,6 +156,42 @@ esac
 # caller's environment can opt in; --exl3-expert-sidecar / profile flash-exl3
 # resolve it explicitly.
 : "${EXL3_EXPERT_SIDECAR:=}"
+
+# Normalize and validate numeric configuration before any arithmetic or
+# child process sees it. Empty optional byte budgets keep their meaning.
+PORT="$(require_decimal PORT "$PORT")"
+SESSIONS="$(require_decimal SESSIONS "$SESSIONS")"
+CONTEXT="$(require_decimal CONTEXT "$CONTEXT")"
+if (( CONTEXT < 512 || CONTEXT > 2097152 )); then
+  fail "CONTEXT must be 512..2097152 tokens (got '$CONTEXT')"
+fi
+if [[ -n "$EXPERT_CACHE_BYTES" ]]; then
+  EXPERT_CACHE_BYTES="$(require_decimal EXPERT_CACHE_BYTES "$EXPERT_CACHE_BYTES")"
+  if (( EXPERT_CACHE_BYTES == 0 )); then
+    fail "EXPERT_CACHE_BYTES must be positive when set (empty means automatic)"
+  fi
+fi
+case "${CACHE_RAM_BYTES,,}" in
+  ""|off|none|no|0)
+    case "${CACHE_RAM_BYTES,,}" in
+      off|none|no|0) CACHE_RAM_BYTES="off" ;;
+      "") CACHE_RAM_BYTES="" ;;
+    esac
+    ;;
+  *)
+    CACHE_RAM_BYTES="$(require_decimal CACHE_RAM_BYTES "$CACHE_RAM_BYTES")"
+    if [[ "$CACHE_RAM_BYTES" == 0 ]]; then CACHE_RAM_BYTES="off"; fi
+    ;;
+esac
+if [[ -n "$CACHE_DISK_BYTES" ]]; then
+  CACHE_DISK_BYTES="$(require_decimal CACHE_DISK_BYTES "$CACHE_DISK_BYTES")"
+fi
+LOAD_TIMEOUT="$(require_decimal LOAD_TIMEOUT "$LOAD_TIMEOUT")"
+STOP_TIMEOUT="$(require_decimal STOP_TIMEOUT "$STOP_TIMEOUT")"
+PREFILL_BATCH="$(require_decimal PREFILL_BATCH "$PREFILL_BATCH")"
+if (( PREFILL_BATCH < 16 || PREFILL_BATCH > 4096 || PREFILL_BATCH % 16 != 0 )); then
+  fail "PREFILL_BATCH must be a multiple of 16 in 16..4096 tokens (got '$PREFILL_BATCH')"
+fi
 
 if [[ "$ALLOW_COEXIST_CLI" == 1 ]]; then ALLOW_COEXIST=1; fi
 
@@ -390,7 +450,12 @@ if [[ -n "$PROFILE_ID" ]]; then
   # exactly; a conflicting --context is rejected below rather than silently
   # serving a window that is not the selected profile.
   if [[ -n "$p_context" ]]; then
-    if ! [[ "$p_context" =~ ^[0-9]+$ ]] || (( p_context < 512 || p_context > 2097152 )); then
+    if ! [[ "$p_context" =~ ^[0-9]+$ ]]; then
+      echo "start.sh: profile '$PROFILE_ID' has an invalid context '$p_context'" >&2
+      exit 2
+    fi
+    p_context="$(normalize_decimal "$p_context")"
+    if (( p_context < 512 || p_context > 2097152 )); then
       echo "start.sh: profile '$PROFILE_ID' has an invalid context '$p_context'" >&2
       exit 2
     fi
@@ -474,7 +539,12 @@ fi
 # engine's configured maximum stays the default; this only lowers it for a start
 # that does not need the whole window.
 if [[ -n "${CONTEXT_CLI:-}" ]]; then
-  if ! [[ "$CONTEXT_CLI" =~ ^[0-9]+$ ]] || (( CONTEXT_CLI < 512 || CONTEXT_CLI > 2097152 )); then
+  if ! [[ "$CONTEXT_CLI" =~ ^[0-9]+$ ]]; then
+    echo "start.sh: --context must be 512..2097152 tokens" >&2
+    exit 2
+  fi
+  CONTEXT_CLI="$(normalize_decimal "$CONTEXT_CLI")"
+  if (( CONTEXT_CLI < 512 || CONTEXT_CLI > 2097152 )); then
     echo "start.sh: --context must be 512..2097152 tokens" >&2
     exit 2
   fi
@@ -487,7 +557,6 @@ if [[ -n "${CONTEXT_CLI:-}" ]]; then
     say "  context override  $CONTEXT tokens for this start"
   fi
 fi
-fail() { printf 'start.sh: %s\n' "$*" >&2; exit 1; }
 
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || fail "required command not found: $1"
@@ -556,9 +625,15 @@ if [[ -n "$EXTRA_ARGS" ]]; then
 fi
 
 # Resolve one effective prefill batch before Model::Load and use it for the
-# planner, engine allocation and runner scheduling.
-if ! [[ "$PREFILL_BATCH" =~ ^[0-9]+$ ]] || (( PREFILL_BATCH < 8 || PREFILL_BATCH > 4096 )); then
-  fail "PREFILL_BATCH must be 8..4096 tokens (got '$PREFILL_BATCH')"
+# planner, engine allocation and runner scheduling. The runtime clamps the
+# allocation to prefill_batch/16*16 with a minimum of 16, so every other
+# value is rejected once here rather than drifting between planner/engine.
+if ! [[ "$PREFILL_BATCH" =~ ^[0-9]+$ ]]; then
+  fail "PREFILL_BATCH must be a decimal integer (got '$PREFILL_BATCH')"
+fi
+PREFILL_BATCH="$(normalize_decimal "$PREFILL_BATCH")"
+if (( PREFILL_BATCH < 16 || PREFILL_BATCH > 4096 || PREFILL_BATCH % 16 != 0 )); then
+  fail "PREFILL_BATCH must be a multiple of 16 in 16..4096 tokens (got '$PREFILL_BATCH')"
 fi
 export DS41_PREFILL_BATCH="$PREFILL_BATCH"
 
@@ -607,6 +682,10 @@ fi
 if [[ -n "$PROFILE_ID" && "$PROFILE_EXL3" != sidecar ]] \
    && (( EXL3_SIDECAR_CLI_PRESENT == 0 && EXL3_EXTRA_PRESENT == 0 )); then
   EXL3_SIDECAR=""
+  EXL3_SUPPRESSED=1
+  # Both the launcher variable and the engine's own fallback must be scrubbed
+  # from the preflight and server environments.
+  unset EXL3_EXPERT_SIDECAR DS41_EXL3_SIDECAR
 fi
 if [[ -n "$PROFILE_ID" && "$PROFILE_EXL3" == sidecar && -z "$EXL3_SIDECAR" ]]; then
   fail "profile '$PROFILE_ID' needs the EXL3 routed-expert sidecar; set EXL3_EXPERT_SIDECAR or pass --exl3-expert-sidecar"
@@ -619,9 +698,52 @@ if [[ -n "$EXL3_SIDECAR" ]]; then
   fi
 fi
 
+# Reject EXTRA_ARGS that repeat a generated server option or each other before
+# preflight, matching the engine's duplicate-option rejection.
+declare -A GENERATED_OPTS=()
+_generated=(
+  --model --served-model-name --host --port --context --sessions --log-level
+  --expert-cache-bytes
+)
+for _opt in "${_generated[@]}"; do GENERATED_OPTS["$_opt"]=1; done
+if [[ "$STREAM_EXPERTS" == 1 ]]; then GENERATED_OPTS[--stream-experts]=1; fi
+if [[ -n "$EXL3_SIDECAR" && "$EXL3_SIDECAR_FROM_EXTRA" != 1 ]]; then
+  GENERATED_OPTS[--exl3-expert-sidecar]=1
+fi
+if (( ${#DSPARK_ARG[@]} )); then
+  GENERATED_OPTS[--speculative]=1
+  GENERATED_OPTS[--dspark-model]=1
+fi
+if (( ${#MMPROJ_ARG[@]} )); then GENERATED_OPTS[--mmproj]=1; fi
+if [[ -n "${DS41_LORA:-}" ]]; then
+  GENERATED_OPTS[--lora]=1
+  GENERATED_OPTS[--lora-scaled]=1
+fi
+if [[ -n "$CACHE_DISK_DIR" ]]; then
+  GENERATED_OPTS[--cache-disk]=1
+  [[ -n "$CACHE_DISK_BYTES" ]] && GENERATED_OPTS[--cache-disk-bytes]=1
+fi
+if [[ -n "$CACHE_RAM_BYTES" ]]; then GENERATED_OPTS[--cache-ram-bytes]=1; fi
+if [[ "$LOG_PROGRESS" == 1 ]]; then GENERATED_OPTS[--log-progress]=1; fi
+if [[ -n "$THINK" ]]; then GENERATED_OPTS[--think]=1; fi
+if [[ -n "$REASONING_EFFORT" ]]; then GENERATED_OPTS[--reasoning-effort]=1; fi
+declare -A EXTRA_SEEN=()
+for _token in "${EXTRA_TOKENS[@]}"; do
+  [[ "$_token" == --* ]] || continue
+  _name="${_token%%=*}"
+  if [[ -n "${GENERATED_OPTS[$_name]:-}" ]]; then
+    fail "EXTRA_ARGS option $_name duplicates an option generated by start.sh"
+  fi
+  if [[ -n "${EXTRA_SEEN[$_name]:-}" ]]; then
+    fail "EXTRA_ARGS repeats option $_name"
+  fi
+  EXTRA_SEEN["$_name"]=1
+done
+
 PRE_ARGS=(--config "$CONFIG_FILE" --context "$CONTEXT" --sessions "$SESSIONS"
           --profile "$MEMORY_PROFILE" --prefill-batch "$PREFILL_BATCH")
 if [[ -n "$EXPERT_CACHE_BYTES" ]]; then PRE_ARGS+=(--expert-cache-bytes "$EXPERT_CACHE_BYTES"); fi
+if (( EXL3_SUPPRESSED )); then PRE_ARGS+=(--disable-exl3); fi
 if [[ -n "$EXL3_SIDECAR" ]]; then PRE_ARGS+=(--exl3-expert-sidecar "$EXL3_SIDECAR"); fi
 if [[ -n "${DS41_LORA:-}" ]]; then
   [[ -r "$DS41_LORA" ]] || fail "DS41_LORA is set but not readable: $DS41_LORA"
@@ -681,7 +803,7 @@ if [[ -n "${DS41_LORA:-}" ]]; then
 fi
 
 print_config() {
-  "$PYTHON3" - "$PRE_JSON" "$SERVED_MODEL_NAME" "${CACHE_DISK:-off}" "$THINK" "$REASONING_EFFORT" "$CACHE_BYTES" "${DS41_LORA:-}" <<'PYEOF'
+  "$PYTHON3" - "$PRE_JSON" "$SERVED_MODEL_NAME" "${CACHE_DISK_DIR:-off}" "$THINK" "$REASONING_EFFORT" "$CACHE_BYTES" "${DS41_LORA:-}" <<'PYEOF'
 import json, sys
 path, served, cache_disk, think, effort, cache_bytes_arg, adapter = sys.argv[1:]
 d = json.load(open(path))
@@ -773,8 +895,8 @@ if [[ -n "$CACHE_BYTES" && "$CACHE_BYTES" != 0 ]]; then CMD+=(--expert-cache-byt
 if [[ -n "${SERVED_MODEL_ALIAS:-}" ]]; then
   CMD+=(--served-model-name "$SERVED_MODEL_ALIAS")
 fi
-if [[ -n "$CACHE_DISK" ]]; then
-  CMD+=(--cache-disk "$CACHE_DISK")
+if [[ -n "$CACHE_DISK_DIR" ]]; then
+  CMD+=(--cache-disk "$CACHE_DISK_DIR")
   if [[ -n "$CACHE_DISK_BYTES" ]]; then CMD+=(--cache-disk-bytes "$CACHE_DISK_BYTES"); fi
 fi
 if [[ -n "$CACHE_RAM_BYTES" ]]; then CMD+=(--cache-ram-bytes "$CACHE_RAM_BYTES"); fi

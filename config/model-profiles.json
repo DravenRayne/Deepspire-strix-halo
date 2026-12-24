@@ -48,7 +48,7 @@
       "adapter": "none",
       "speculative": true,
       "exl3": "sidecar",
-      "validated": "v0.7.0 EXL3 opt-in lane: clean S9 frozen panel 32 docs / 8,192 transitions NLL 0.76145 (PPL 2.141) vs IQ2_XXS 0.77617 (2.173); warm DSpark decode 55.53/30.98/48.35 tok/s code/prose/reasoning; cold 16K prefill 1,295 tok/s; clean S10 launcher dry-run/smoke; 24 ctest targets pass",
+      "validated": "v0.7.1 EXL3 opt-in lane: clean S9 frozen panel 32 docs / 8,192 transitions NLL 0.76145 (PPL 2.141) vs IQ2_XXS 0.77617 (2.173), preliminary (1.16 block SE; document bootstrap 95% CI includes zero); warm DSpark decode 55.53/30.98/48.35 tok/s code/prose/reasoning (cache budgets differed between lanes; see S9 report); cold 16K prefill 1,295 tok/s; clean S10 launcher dry-run/smoke; ctest clean run 22 passed, 2 asset-gated skipped (both passed with local assets)",
       "notes": "Opt-in EXL3 routed-expert lane on the standard quantized backbone: same GGUF dense/shared/router/head/embedded IQ4_NL Engram/DSpark/vision, but routed experts stream from the Mia 1.55 bpw mul1 sidecar (40 layers x 384 experts, 98.72 GiB, 10 record size classes, 4 KiB aligned). Requires EXL3_EXPERT_SIDECAR (or --exl3-expert-sidecar). No TP2, expert tails or routing trace; dense/MTP remain GGUF.",
       "backbone": "mixed",
       "group": "EXL3 quality lane (opt-in)",
