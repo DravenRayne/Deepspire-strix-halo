@@ -1,0 +1,1138 @@
+{
+  "panel": "panel",
+  "panel_manifest_sha256": "5a2ee21783c6cbe52c9c8328d57febe3fb89c8916fc033d4620476c8ddc7c6a7",
+  "positions": 8192,
+  "documents": 32,
+  "lanes": {
+    "exl3-fp32": {
+      "positions": 8192,
+      "nll": 0.7614475471384955,
+      "ppl": 2.1413737174666765,
+      "finite": true,
+      "per_document": [
+        {
+          "id": "doc_00_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.5124992105651116,
+          "ppl": 1.6694583133784853,
+          "logits_sha256": "8081f016219e5bc2989b6c472070c61bfe2292559a63d6d9c2000f626ada1d65"
+        },
+        {
+          "id": "doc_01_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.3530276706472224,
+          "ppl": 1.4233705284724547,
+          "logits_sha256": "9881bdcccc1c83130586cc1ca1b39aa8f18eff639ecece4fabcf1d4bb506fe08"
+        },
+        {
+          "id": "doc_02_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.4243281704336047,
+          "ppl": 1.528563140711799,
+          "logits_sha256": "ef0e57d100fe8ff13f22a1586baa91b705646bdf57212c74491f82a0bec498aa"
+        },
+        {
+          "id": "doc_03_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.4741416780229355,
+          "ppl": 1.606634595716606,
+          "logits_sha256": "ec2b81d2fe3451e294dbd155980f011f41b8e97cfb83eae63faf15b0ddea20b2"
+        },
+        {
+          "id": "doc_04_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.6011436931624327,
+          "ppl": 1.8242039373548142,
+          "logits_sha256": "2e1b70c6e68f521fdb3172b2c7713ce91ece9e8fac5fdc94cc34212d37a16101"
+        },
+        {
+          "id": "doc_05_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.3177768581002161,
+          "ppl": 1.3740696145117508,
+          "logits_sha256": "699aef3b8a4af9684ba945cbe02d529697c1670ebf7609c1a3d9d9f2ee880fab"
+        },
+        {
+          "id": "doc_06_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.8024312779328503,
+          "ppl": 2.2309584200858312,
+          "logits_sha256": "b35edb56ec75b6db6925dc95dcdd066963dcb3e472f2bc97a09ee00e7d9391c5"
+        },
+        {
+          "id": "doc_07_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.3543095217276337,
+          "ppl": 1.4251962474221138,
+          "logits_sha256": "7b5eca877af845e7aadf7d55a5936507a95e71e4e950316b710f1847a80e5bfa"
+        },
+        {
+          "id": "doc_08_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.32241973741589897,
+          "ppl": 1.3804640867980575,
+          "logits_sha256": "d6a111dfff6b89230129ec430082929a29fa3ec11f57462f25ebf6e64b281e89"
+        },
+        {
+          "id": "doc_09_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 1.3742257042901578,
+          "ppl": 3.9520155092771603,
+          "logits_sha256": "0d30240926fa62a617c5ccdda41662f882a6930cc506c5da4fbd36a6299cdc85"
+        },
+        {
+          "id": "doc_10_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.40001867196593277,
+          "ppl": 1.4918525532012605,
+          "logits_sha256": "fdbe63e9f3c74d938d524c7b66bbc01a98f16cd68d018b1e91cdf6afb5986240"
+        },
+        {
+          "id": "doc_11_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.25714429922715926,
+          "ppl": 1.29323172563454,
+          "logits_sha256": "2a11f7490dda1f1c35c3b2aaeff8a6c463d504dfa0eed963b4523dcada7273ef"
+        },
+        {
+          "id": "doc_12_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.2609430380376622,
+          "ppl": 1.2981537179444227,
+          "logits_sha256": "7c1d2128ba74418b06e4ba4f9bc96369c313f7aa99a4b9db80e0b0ffacf65b5f"
+        },
+        {
+          "id": "doc_13_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.9809842656088625,
+          "ppl": 2.6670800656325593,
+          "logits_sha256": "69f40b1f3753aa5093fb74599fd52a9709f69cffba53f47b07fdb3b73a8244b0"
+        },
+        {
+          "id": "doc_14_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.30589116577925446,
+          "ppl": 1.3578345196440553,
+          "logits_sha256": "6463b146c9d8a514df9b9aea4ced0b4f38dc82aab98ee5c2960d4717e1d190d2"
+        },
+        {
+          "id": "doc_15_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.6329333657648863,
+          "ppl": 1.883126383838374,
+          "logits_sha256": "e014ff70340c739b633850d1c3224cbb255c6f3eb594d8c03059248e313760dc"
+        },
+        {
+          "id": "doc_16_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5402923757254353,
+          "ppl": 1.7165086542883823,
+          "logits_sha256": "8c63e029d55f1261e8e4d5464a03f61f552133b01fc941d35d26122651afe894"
+        },
+        {
+          "id": "doc_17_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 1.1715627668660178,
+          "ppl": 3.2270317983569816,
+          "logits_sha256": "94718e1883a4590388da2aedcb4ac3002f13735b66792662a90ecf10fa159caf"
+        },
+        {
+          "id": "doc_18_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5848680731507612,
+          "ppl": 1.7947541937546996,
+          "logits_sha256": "066ca78183475d1252b026b03b372074c51034e36dcbdfeeaaedd369b689ea94"
+        },
+        {
+          "id": "doc_19_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 1.2556896558053239,
+          "ppl": 3.510258409841432,
+          "logits_sha256": "3c65321731076f7567158bc7e9a15a7ee0a51adea72e4886f00b30a1461e56ba"
+        },
+        {
+          "id": "doc_20_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5848540424770148,
+          "ppl": 1.7947290123208086,
+          "logits_sha256": "aa9e26b2315c4e0df48bef5a36b50c862d57de412d5490719e536a3ca86541d2"
+        },
+        {
+          "id": "doc_21_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.566069476174841,
+          "ppl": 1.7613304767750813,
+          "logits_sha256": "cf707420ee2b6ccd417aa22e1fd52a2aa33f7d067e72f1394c6c775ade78687d"
+        },
+        {
+          "id": "doc_22_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5673158553012574,
+          "ppl": 1.763527130963651,
+          "logits_sha256": "08430c0939bf4f8e620d303dae7315c2461250e72954ca81184d5ce4d2f8b2f8"
+        },
+        {
+          "id": "doc_23_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.6290982990429801,
+          "ppl": 1.875918299088098,
+          "logits_sha256": "183bdf828c2f88483b06992447fe0f0e695e61f07dd875e6cca9a9cd922b5d2f"
+        },
+        {
+          "id": "doc_24_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.5851576367573077,
+          "ppl": 4.880060594810388,
+          "logits_sha256": "27f93c391f8238ce6ce890e806e64f6e021b2cdbc9adab750df9886d4604cca5"
+        },
+        {
+          "id": "doc_25_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.667420756873999,
+          "ppl": 5.298484079309657,
+          "logits_sha256": "fbb2b1b6199d4a244e4936cb238dabb7fda2c0edaaacaa08372c2d2227915b08"
+        },
+        {
+          "id": "doc_26_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 0.658690779131105,
+          "ppl": 1.9322609213518334,
+          "logits_sha256": "7965a413eeeac77d6f4c134447fa625ccac7bdaeb956c4970b9ebc7828109d19"
+        },
+        {
+          "id": "doc_27_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 0.9182213276105005,
+          "ppl": 2.504831151340398,
+          "logits_sha256": "a85934c6714905b3b88ed987aa569df588c77b4974056504a82e3aba596fbe9e"
+        },
+        {
+          "id": "doc_28_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.0521806697550256,
+          "ppl": 2.86388951089189,
+          "logits_sha256": "690e0223af8d5977506d22b4d599bd5dcc438a8455ead687c237951d693410bb"
+        },
+        {
+          "id": "doc_29_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 2.054902131924159,
+          "ppl": 7.806073869821254,
+          "logits_sha256": "1515c7792c7164e331be5a2dd2a77e0bb25d246708befc6258f0bdafe9f066a5"
+        },
+        {
+          "id": "doc_30_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.1712490521533487,
+          "ppl": 3.2260195897842485,
+          "logits_sha256": "af273d50b920bcdbb36fd4b2f9015dea35377b7014db95b0762e1ff955bfb998"
+        },
+        {
+          "id": "doc_31_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 0.984530281000957,
+          "ppl": 2.6765543606675943,
+          "logits_sha256": "9091ec7b9067371752087ca039c702fa583c292d2c78567eb8c7b5b80b680bd8"
+        }
+      ],
+      "per_domain": {
+        "code": {
+          "positions": 2048,
+          "nll": 0.4799572600740009,
+          "ppl": 1.6160053327685562,
+          "documents": [
+            "doc_00_code",
+            "doc_01_code",
+            "doc_02_code",
+            "doc_03_code",
+            "doc_04_code",
+            "doc_05_code",
+            "doc_06_code",
+            "doc_07_code"
+          ]
+        },
+        "prose": {
+          "positions": 2048,
+          "nll": 0.5668200310112268,
+          "ppl": 1.7626529481144457,
+          "documents": [
+            "doc_08_prose",
+            "doc_09_prose",
+            "doc_10_prose",
+            "doc_11_prose",
+            "doc_12_prose",
+            "doc_13_prose",
+            "doc_14_prose",
+            "doc_15_prose"
+          ]
+        },
+        "reasoning": {
+          "positions": 2048,
+          "nll": 0.7374688180679541,
+          "ppl": 2.0906370289336995,
+          "documents": [
+            "doc_16_reasoning",
+            "doc_17_reasoning",
+            "doc_18_reasoning",
+            "doc_19_reasoning",
+            "doc_20_reasoning",
+            "doc_21_reasoning",
+            "doc_22_reasoning",
+            "doc_23_reasoning"
+          ]
+        },
+        "wiki": {
+          "positions": 2048,
+          "nll": 1.2615440794008004,
+          "ppl": 3.530869222848867,
+          "documents": [
+            "doc_24_wiki",
+            "doc_25_wiki",
+            "doc_26_wiki",
+            "doc_27_wiki",
+            "doc_28_wiki",
+            "doc_29_wiki",
+            "doc_30_wiki",
+            "doc_31_wiki"
+          ]
+        }
+      },
+      "logits_sha256_by_doc": {
+        "doc_00_code": "8081f016219e5bc2989b6c472070c61bfe2292559a63d6d9c2000f626ada1d65",
+        "doc_01_code": "9881bdcccc1c83130586cc1ca1b39aa8f18eff639ecece4fabcf1d4bb506fe08",
+        "doc_02_code": "ef0e57d100fe8ff13f22a1586baa91b705646bdf57212c74491f82a0bec498aa",
+        "doc_03_code": "ec2b81d2fe3451e294dbd155980f011f41b8e97cfb83eae63faf15b0ddea20b2",
+        "doc_04_code": "2e1b70c6e68f521fdb3172b2c7713ce91ece9e8fac5fdc94cc34212d37a16101",
+        "doc_05_code": "699aef3b8a4af9684ba945cbe02d529697c1670ebf7609c1a3d9d9f2ee880fab",
+        "doc_06_code": "b35edb56ec75b6db6925dc95dcdd066963dcb3e472f2bc97a09ee00e7d9391c5",
+        "doc_07_code": "7b5eca877af845e7aadf7d55a5936507a95e71e4e950316b710f1847a80e5bfa",
+        "doc_08_prose": "d6a111dfff6b89230129ec430082929a29fa3ec11f57462f25ebf6e64b281e89",
+        "doc_09_prose": "0d30240926fa62a617c5ccdda41662f882a6930cc506c5da4fbd36a6299cdc85",
+        "doc_10_prose": "fdbe63e9f3c74d938d524c7b66bbc01a98f16cd68d018b1e91cdf6afb5986240",
+        "doc_11_prose": "2a11f7490dda1f1c35c3b2aaeff8a6c463d504dfa0eed963b4523dcada7273ef",
+        "doc_12_prose": "7c1d2128ba74418b06e4ba4f9bc96369c313f7aa99a4b9db80e0b0ffacf65b5f",
+        "doc_13_prose": "69f40b1f3753aa5093fb74599fd52a9709f69cffba53f47b07fdb3b73a8244b0",
+        "doc_14_prose": "6463b146c9d8a514df9b9aea4ced0b4f38dc82aab98ee5c2960d4717e1d190d2",
+        "doc_15_prose": "e014ff70340c739b633850d1c3224cbb255c6f3eb594d8c03059248e313760dc",
+        "doc_16_reasoning": "8c63e029d55f1261e8e4d5464a03f61f552133b01fc941d35d26122651afe894",
+        "doc_17_reasoning": "94718e1883a4590388da2aedcb4ac3002f13735b66792662a90ecf10fa159caf",
+        "doc_18_reasoning": "066ca78183475d1252b026b03b372074c51034e36dcbdfeeaaedd369b689ea94",
+        "doc_19_reasoning": "3c65321731076f7567158bc7e9a15a7ee0a51adea72e4886f00b30a1461e56ba",
+        "doc_20_reasoning": "aa9e26b2315c4e0df48bef5a36b50c862d57de412d5490719e536a3ca86541d2",
+        "doc_21_reasoning": "cf707420ee2b6ccd417aa22e1fd52a2aa33f7d067e72f1394c6c775ade78687d",
+        "doc_22_reasoning": "08430c0939bf4f8e620d303dae7315c2461250e72954ca81184d5ce4d2f8b2f8",
+        "doc_23_reasoning": "183bdf828c2f88483b06992447fe0f0e695e61f07dd875e6cca9a9cd922b5d2f",
+        "doc_24_wiki": "27f93c391f8238ce6ce890e806e64f6e021b2cdbc9adab750df9886d4604cca5",
+        "doc_25_wiki": "fbb2b1b6199d4a244e4936cb238dabb7fda2c0edaaacaa08372c2d2227915b08",
+        "doc_26_wiki": "7965a413eeeac77d6f4c134447fa625ccac7bdaeb956c4970b9ebc7828109d19",
+        "doc_27_wiki": "a85934c6714905b3b88ed987aa569df588c77b4974056504a82e3aba596fbe9e",
+        "doc_28_wiki": "690e0223af8d5977506d22b4d599bd5dcc438a8455ead687c237951d693410bb",
+        "doc_29_wiki": "1515c7792c7164e331be5a2dd2a77e0bb25d246708befc6258f0bdafe9f066a5",
+        "doc_30_wiki": "af273d50b920bcdbb36fd4b2f9015dea35377b7014db95b0762e1ff955bfb998",
+        "doc_31_wiki": "9091ec7b9067371752087ca039c702fa583c292d2c78567eb8c7b5b80b680bd8"
+      }
+    },
+    "exl3-bf16": {
+      "positions": 8192,
+      "nll": 0.7583632692156654,
+      "ppl": 2.1347793005202633,
+      "finite": true,
+      "per_document": [
+        {
+          "id": "doc_00_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.49751391355403984,
+          "ppl": 1.6446274979408655,
+          "logits_sha256": "922826e46375605de065980013d8a38a04227cf4fa597708b4deca33169856fa"
+        },
+        {
+          "id": "doc_01_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.3347944857547395,
+          "ppl": 1.397653118079035,
+          "logits_sha256": "53c9c8fe13cae61043b4649a4a6ca5be60747504cfd67210c1a8807a896af0fa"
+        },
+        {
+          "id": "doc_02_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.40343278489356094,
+          "ppl": 1.4969546108338518,
+          "logits_sha256": "d6758173e8a8ce4176e7a600233bf7864d9662b6ecfcec432301dbf1319a230a"
+        },
+        {
+          "id": "doc_03_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.4662592375204585,
+          "ppl": 1.5940201756286645,
+          "logits_sha256": "e9ebe187ae285de75ec8dd295cca9b63a7d4ab39734dd8f0ffeff423f31dc6f5"
+        },
+        {
+          "id": "doc_04_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.603931537774242,
+          "ppl": 1.8292966299918743,
+          "logits_sha256": "b18169737e155e5ba0f2379e26299600e3e002d1eed95715ef770d6df7982bab"
+        },
+        {
+          "id": "doc_05_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.3020219152364985,
+          "ppl": 1.3525908687334491,
+          "logits_sha256": "f5c940e3a2fe68b109b54da924f10f86b330d9b9f07af8bdd4b728ea4599f76d"
+        },
+        {
+          "id": "doc_06_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.7469315128624747,
+          "ppl": 2.1105139855321924,
+          "logits_sha256": "dfb0b12fddd5eaebde55a4209eb15b5b879cf86d6cfcddb81d809ee03e163b93"
+        },
+        {
+          "id": "doc_07_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.30754824569206024,
+          "ppl": 1.3600864252299327,
+          "logits_sha256": "38125ea46f32faf25c2def440dfc2dffcb0d9f0c25a2068f02c74f07f0b29551"
+        },
+        {
+          "id": "doc_08_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.3232919625939562,
+          "ppl": 1.3816686875971704,
+          "logits_sha256": "1131261082cbe447b3295084daf71bd0bc44b21c2b8a246672f3a3b392a537be"
+        },
+        {
+          "id": "doc_09_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 1.3822680883062144,
+          "ppl": 3.983927287021668,
+          "logits_sha256": "7bff58b143c9ec68e4d47e78ca1b91b0823117b37c9ac1ecad38180c0bf9bacf"
+        },
+        {
+          "id": "doc_10_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.40495879274243957,
+          "ppl": 1.499240719185405,
+          "logits_sha256": "92409fbcfdd3b525bcd1e5b93b506f1a02ac0b9e87ed1e16eb65aae20ae7bf8b"
+        },
+        {
+          "id": "doc_11_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.259180552805193,
+          "ppl": 1.2958677562656715,
+          "logits_sha256": "e235d00b684930a389823424aaf6af389ffe98ce8f4a0cf66e67de7f902f44a9"
+        },
+        {
+          "id": "doc_12_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.2849640524556338,
+          "ppl": 1.3297142273011375,
+          "logits_sha256": "6f9778964d2f9cc1f1349bd558102aac5a10956c9ab03817d3e9a72403e9be33"
+        },
+        {
+          "id": "doc_13_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 1.007024402642244,
+          "ppl": 2.7374433548662895,
+          "logits_sha256": "665e4e63f6c6d01a8fbb4eb4b145ebfcd24fd9dad1367e6ef27e459f0ac1db6c"
+        },
+        {
+          "id": "doc_14_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.3111128587749519,
+          "ppl": 1.3649432583177894,
+          "logits_sha256": "6cda16d77855b05fa6b02d7890759a960b828bc0f5b48bd5faec74e981bb5c4b"
+        },
+        {
+          "id": "doc_15_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.6095081354716614,
+          "ppl": 1.839526378451681,
+          "logits_sha256": "65e143283428b23ffcf670927a43de7e3c2c4fe726d47d445f11d48bdefd3061"
+        },
+        {
+          "id": "doc_16_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5166949558953882,
+          "ppl": 1.6764776506792571,
+          "logits_sha256": "ebb2b5ce98f815d1f41ec4900cc9eb8ec44a69b68e502f4e9dd4272c8cbd4881"
+        },
+        {
+          "id": "doc_17_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 1.1947736934961142,
+          "ppl": 3.3028102384811135,
+          "logits_sha256": "3c97ab213bc6ebdb4118b6af328e9176d1b7527bf44a6a64aa3822cea1e07f14"
+        },
+        {
+          "id": "doc_18_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5959098985014459,
+          "ppl": 1.8146813698457482,
+          "logits_sha256": "46567c04adc9848d94710d30ed7f1ec433a7db63b7ca842161d9abddb0a6f636"
+        },
+        {
+          "id": "doc_19_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 1.281203044818355,
+          "ppl": 3.60096924813728,
+          "logits_sha256": "210eaca06efdd3efff5092cd319bc96b30db640074e833f41e18db22d752d4d4"
+        },
+        {
+          "id": "doc_20_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5691352386628193,
+          "ppl": 1.7667385834291132,
+          "logits_sha256": "f218336d163a6c647120cdf73d1cc2b6f1b096f242cc67fb44b4911ee7b514ea"
+        },
+        {
+          "id": "doc_21_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5418587127748602,
+          "ppl": 1.7191993921403226,
+          "logits_sha256": "c333cd5c863e0746d366115bb7c5ece07c195d624510401177c5747a77e6cd0a"
+        },
+        {
+          "id": "doc_22_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5551160048571689,
+          "ppl": 1.7421430701104246,
+          "logits_sha256": "b9f3a20b5d945bc3052ecf3a625df953cd79076a844188cec13bc98e2d2c82b4"
+        },
+        {
+          "id": "doc_23_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.6440299118062438,
+          "ppl": 1.9041389503020996,
+          "logits_sha256": "e5669f5549a81f4ffc26074c0db67d28c4a7a0765b5ccd23b5f5688d69eba3a5"
+        },
+        {
+          "id": "doc_24_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.5552050792792431,
+          "ppl": 4.736057692870941,
+          "logits_sha256": "87d72aa0f4a3ed039469f90f12bc4a24ae505e460431ca2c925df2e9b93444e8"
+        },
+        {
+          "id": "doc_25_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.7467293005978728,
+          "ppl": 5.735811846801958,
+          "logits_sha256": "783e1be40ed2a5fa99cb719853c9db5bebe0fab551fde52edaeff905154bfa57"
+        },
+        {
+          "id": "doc_26_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 0.6544166253451951,
+          "ppl": 1.9240197655491595,
+          "logits_sha256": "b6d62c97045d73a3173aa7aca46e2c75d9376c2750ccba441d535f05476732a2"
+        },
+        {
+          "id": "doc_27_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 0.9312287126104957,
+          "ppl": 2.53762527500785,
+          "logits_sha256": "60cb6be8cdd9c7399aedd0f75395ef3ccdccb0aaa47ba05b62941b777becc0d6"
+        },
+        {
+          "id": "doc_28_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.0020968622396946,
+          "ppl": 2.7239876710743163,
+          "logits_sha256": "0624f4eb8d900cebe419c0c18dbf0d389c8b6b2f199dd0edaf581f9b56901bf6"
+        },
+        {
+          "id": "doc_29_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 2.0600588062292147,
+          "ppl": 7.8464312157841505,
+          "logits_sha256": "dc14d30832505ea77ccac2f030f1b63acaff1e7e81168886b75fe186623815f4"
+        },
+        {
+          "id": "doc_30_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.1850294104533958,
+          "ppl": 3.2707830152628317,
+          "logits_sha256": "b9d7d843fd7a5f3bbddd5ba2ccacf53e4e701b197065a10bb02bde4fba03439e"
+        },
+        {
+          "id": "doc_31_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 0.9893958782534189,
+          "ppl": 2.689609130081105,
+          "logits_sha256": "6aaa093b65f2d7939781b4ed2c0362e5379766c4ca27f41d8d5b46f0407a2d8a"
+        }
+      ],
+      "per_domain": {
+        "code": {
+          "positions": 2048,
+          "nll": 0.4578042041610093,
+          "ppl": 1.5805994979576918,
+          "documents": [
+            "doc_00_code",
+            "doc_01_code",
+            "doc_02_code",
+            "doc_03_code",
+            "doc_04_code",
+            "doc_05_code",
+            "doc_06_code",
+            "doc_07_code"
+          ]
+        },
+        "prose": {
+          "positions": 2048,
+          "nll": 0.5727886057240367,
+          "ppl": 1.773204932757171,
+          "documents": [
+            "doc_08_prose",
+            "doc_09_prose",
+            "doc_10_prose",
+            "doc_11_prose",
+            "doc_12_prose",
+            "doc_13_prose",
+            "doc_14_prose",
+            "doc_15_prose"
+          ]
+        },
+        "reasoning": {
+          "positions": 2048,
+          "nll": 0.7373401826015493,
+          "ppl": 2.0903681161606302,
+          "documents": [
+            "doc_16_reasoning",
+            "doc_17_reasoning",
+            "doc_18_reasoning",
+            "doc_19_reasoning",
+            "doc_20_reasoning",
+            "doc_21_reasoning",
+            "doc_22_reasoning",
+            "doc_23_reasoning"
+          ]
+        },
+        "wiki": {
+          "positions": 2048,
+          "nll": 1.2655200843760661,
+          "ppl": 3.5449359225486736,
+          "documents": [
+            "doc_24_wiki",
+            "doc_25_wiki",
+            "doc_26_wiki",
+            "doc_27_wiki",
+            "doc_28_wiki",
+            "doc_29_wiki",
+            "doc_30_wiki",
+            "doc_31_wiki"
+          ]
+        }
+      },
+      "logits_sha256_by_doc": {
+        "doc_00_code": "922826e46375605de065980013d8a38a04227cf4fa597708b4deca33169856fa",
+        "doc_01_code": "53c9c8fe13cae61043b4649a4a6ca5be60747504cfd67210c1a8807a896af0fa",
+        "doc_02_code": "d6758173e8a8ce4176e7a600233bf7864d9662b6ecfcec432301dbf1319a230a",
+        "doc_03_code": "e9ebe187ae285de75ec8dd295cca9b63a7d4ab39734dd8f0ffeff423f31dc6f5",
+        "doc_04_code": "b18169737e155e5ba0f2379e26299600e3e002d1eed95715ef770d6df7982bab",
+        "doc_05_code": "f5c940e3a2fe68b109b54da924f10f86b330d9b9f07af8bdd4b728ea4599f76d",
+        "doc_06_code": "dfb0b12fddd5eaebde55a4209eb15b5b879cf86d6cfcddb81d809ee03e163b93",
+        "doc_07_code": "38125ea46f32faf25c2def440dfc2dffcb0d9f0c25a2068f02c74f07f0b29551",
+        "doc_08_prose": "1131261082cbe447b3295084daf71bd0bc44b21c2b8a246672f3a3b392a537be",
+        "doc_09_prose": "7bff58b143c9ec68e4d47e78ca1b91b0823117b37c9ac1ecad38180c0bf9bacf",
+        "doc_10_prose": "92409fbcfdd3b525bcd1e5b93b506f1a02ac0b9e87ed1e16eb65aae20ae7bf8b",
+        "doc_11_prose": "e235d00b684930a389823424aaf6af389ffe98ce8f4a0cf66e67de7f902f44a9",
+        "doc_12_prose": "6f9778964d2f9cc1f1349bd558102aac5a10956c9ab03817d3e9a72403e9be33",
+        "doc_13_prose": "665e4e63f6c6d01a8fbb4eb4b145ebfcd24fd9dad1367e6ef27e459f0ac1db6c",
+        "doc_14_prose": "6cda16d77855b05fa6b02d7890759a960b828bc0f5b48bd5faec74e981bb5c4b",
+        "doc_15_prose": "65e143283428b23ffcf670927a43de7e3c2c4fe726d47d445f11d48bdefd3061",
+        "doc_16_reasoning": "ebb2b5ce98f815d1f41ec4900cc9eb8ec44a69b68e502f4e9dd4272c8cbd4881",
+        "doc_17_reasoning": "3c97ab213bc6ebdb4118b6af328e9176d1b7527bf44a6a64aa3822cea1e07f14",
+        "doc_18_reasoning": "46567c04adc9848d94710d30ed7f1ec433a7db63b7ca842161d9abddb0a6f636",
+        "doc_19_reasoning": "210eaca06efdd3efff5092cd319bc96b30db640074e833f41e18db22d752d4d4",
+        "doc_20_reasoning": "f218336d163a6c647120cdf73d1cc2b6f1b096f242cc67fb44b4911ee7b514ea",
+        "doc_21_reasoning": "c333cd5c863e0746d366115bb7c5ece07c195d624510401177c5747a77e6cd0a",
+        "doc_22_reasoning": "b9f3a20b5d945bc3052ecf3a625df953cd79076a844188cec13bc98e2d2c82b4",
+        "doc_23_reasoning": "e5669f5549a81f4ffc26074c0db67d28c4a7a0765b5ccd23b5f5688d69eba3a5",
+        "doc_24_wiki": "87d72aa0f4a3ed039469f90f12bc4a24ae505e460431ca2c925df2e9b93444e8",
+        "doc_25_wiki": "783e1be40ed2a5fa99cb719853c9db5bebe0fab551fde52edaeff905154bfa57",
+        "doc_26_wiki": "b6d62c97045d73a3173aa7aca46e2c75d9376c2750ccba441d535f05476732a2",
+        "doc_27_wiki": "60cb6be8cdd9c7399aedd0f75395ef3ccdccb0aaa47ba05b62941b777becc0d6",
+        "doc_28_wiki": "0624f4eb8d900cebe419c0c18dbf0d389c8b6b2f199dd0edaf581f9b56901bf6",
+        "doc_29_wiki": "dc14d30832505ea77ccac2f030f1b63acaff1e7e81168886b75fe186623815f4",
+        "doc_30_wiki": "b9d7d843fd7a5f3bbddd5ba2ccacf53e4e701b197065a10bb02bde4fba03439e",
+        "doc_31_wiki": "6aaa093b65f2d7939781b4ed2c0362e5379766c4ca27f41d8d5b46f0407a2d8a"
+      }
+    },
+    "exl3-bf16-repeat": {
+      "positions": 8192,
+      "nll": 0.7583632692156654,
+      "ppl": 2.1347793005202633,
+      "finite": true,
+      "per_document": [
+        {
+          "id": "doc_00_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.49751391355403984,
+          "ppl": 1.6446274979408655,
+          "logits_sha256": "922826e46375605de065980013d8a38a04227cf4fa597708b4deca33169856fa"
+        },
+        {
+          "id": "doc_01_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.3347944857547395,
+          "ppl": 1.397653118079035,
+          "logits_sha256": "53c9c8fe13cae61043b4649a4a6ca5be60747504cfd67210c1a8807a896af0fa"
+        },
+        {
+          "id": "doc_02_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.40343278489356094,
+          "ppl": 1.4969546108338518,
+          "logits_sha256": "d6758173e8a8ce4176e7a600233bf7864d9662b6ecfcec432301dbf1319a230a"
+        },
+        {
+          "id": "doc_03_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.4662592375204585,
+          "ppl": 1.5940201756286645,
+          "logits_sha256": "e9ebe187ae285de75ec8dd295cca9b63a7d4ab39734dd8f0ffeff423f31dc6f5"
+        },
+        {
+          "id": "doc_04_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.603931537774242,
+          "ppl": 1.8292966299918743,
+          "logits_sha256": "b18169737e155e5ba0f2379e26299600e3e002d1eed95715ef770d6df7982bab"
+        },
+        {
+          "id": "doc_05_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.3020219152364985,
+          "ppl": 1.3525908687334491,
+          "logits_sha256": "f5c940e3a2fe68b109b54da924f10f86b330d9b9f07af8bdd4b728ea4599f76d"
+        },
+        {
+          "id": "doc_06_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.7469315128624747,
+          "ppl": 2.1105139855321924,
+          "logits_sha256": "dfb0b12fddd5eaebde55a4209eb15b5b879cf86d6cfcddb81d809ee03e163b93"
+        },
+        {
+          "id": "doc_07_code",
+          "domain": "code",
+          "positions": 256,
+          "nll": 0.30754824569206024,
+          "ppl": 1.3600864252299327,
+          "logits_sha256": "38125ea46f32faf25c2def440dfc2dffcb0d9f0c25a2068f02c74f07f0b29551"
+        },
+        {
+          "id": "doc_08_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.3232919625939562,
+          "ppl": 1.3816686875971704,
+          "logits_sha256": "1131261082cbe447b3295084daf71bd0bc44b21c2b8a246672f3a3b392a537be"
+        },
+        {
+          "id": "doc_09_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 1.3822680883062144,
+          "ppl": 3.983927287021668,
+          "logits_sha256": "7bff58b143c9ec68e4d47e78ca1b91b0823117b37c9ac1ecad38180c0bf9bacf"
+        },
+        {
+          "id": "doc_10_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.40495879274243957,
+          "ppl": 1.499240719185405,
+          "logits_sha256": "92409fbcfdd3b525bcd1e5b93b506f1a02ac0b9e87ed1e16eb65aae20ae7bf8b"
+        },
+        {
+          "id": "doc_11_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.259180552805193,
+          "ppl": 1.2958677562656715,
+          "logits_sha256": "e235d00b684930a389823424aaf6af389ffe98ce8f4a0cf66e67de7f902f44a9"
+        },
+        {
+          "id": "doc_12_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.2849640524556338,
+          "ppl": 1.3297142273011375,
+          "logits_sha256": "6f9778964d2f9cc1f1349bd558102aac5a10956c9ab03817d3e9a72403e9be33"
+        },
+        {
+          "id": "doc_13_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 1.007024402642244,
+          "ppl": 2.7374433548662895,
+          "logits_sha256": "665e4e63f6c6d01a8fbb4eb4b145ebfcd24fd9dad1367e6ef27e459f0ac1db6c"
+        },
+        {
+          "id": "doc_14_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.3111128587749519,
+          "ppl": 1.3649432583177894,
+          "logits_sha256": "6cda16d77855b05fa6b02d7890759a960b828bc0f5b48bd5faec74e981bb5c4b"
+        },
+        {
+          "id": "doc_15_prose",
+          "domain": "prose",
+          "positions": 256,
+          "nll": 0.6095081354716614,
+          "ppl": 1.839526378451681,
+          "logits_sha256": "65e143283428b23ffcf670927a43de7e3c2c4fe726d47d445f11d48bdefd3061"
+        },
+        {
+          "id": "doc_16_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5166949558953882,
+          "ppl": 1.6764776506792571,
+          "logits_sha256": "ebb2b5ce98f815d1f41ec4900cc9eb8ec44a69b68e502f4e9dd4272c8cbd4881"
+        },
+        {
+          "id": "doc_17_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 1.1947736934961142,
+          "ppl": 3.3028102384811135,
+          "logits_sha256": "3c97ab213bc6ebdb4118b6af328e9176d1b7527bf44a6a64aa3822cea1e07f14"
+        },
+        {
+          "id": "doc_18_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5959098985014459,
+          "ppl": 1.8146813698457482,
+          "logits_sha256": "46567c04adc9848d94710d30ed7f1ec433a7db63b7ca842161d9abddb0a6f636"
+        },
+        {
+          "id": "doc_19_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 1.281203044818355,
+          "ppl": 3.60096924813728,
+          "logits_sha256": "210eaca06efdd3efff5092cd319bc96b30db640074e833f41e18db22d752d4d4"
+        },
+        {
+          "id": "doc_20_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5691352386628193,
+          "ppl": 1.7667385834291132,
+          "logits_sha256": "f218336d163a6c647120cdf73d1cc2b6f1b096f242cc67fb44b4911ee7b514ea"
+        },
+        {
+          "id": "doc_21_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5418587127748602,
+          "ppl": 1.7191993921403226,
+          "logits_sha256": "c333cd5c863e0746d366115bb7c5ece07c195d624510401177c5747a77e6cd0a"
+        },
+        {
+          "id": "doc_22_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.5551160048571689,
+          "ppl": 1.7421430701104246,
+          "logits_sha256": "b9f3a20b5d945bc3052ecf3a625df953cd79076a844188cec13bc98e2d2c82b4"
+        },
+        {
+          "id": "doc_23_reasoning",
+          "domain": "reasoning",
+          "positions": 256,
+          "nll": 0.6440299118062438,
+          "ppl": 1.9041389503020996,
+          "logits_sha256": "e5669f5549a81f4ffc26074c0db67d28c4a7a0765b5ccd23b5f5688d69eba3a5"
+        },
+        {
+          "id": "doc_24_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.5552050792792431,
+          "ppl": 4.736057692870941,
+          "logits_sha256": "87d72aa0f4a3ed039469f90f12bc4a24ae505e460431ca2c925df2e9b93444e8"
+        },
+        {
+          "id": "doc_25_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.7467293005978728,
+          "ppl": 5.735811846801958,
+          "logits_sha256": "783e1be40ed2a5fa99cb719853c9db5bebe0fab551fde52edaeff905154bfa57"
+        },
+        {
+          "id": "doc_26_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 0.6544166253451951,
+          "ppl": 1.9240197655491595,
+          "logits_sha256": "b6d62c97045d73a3173aa7aca46e2c75d9376c2750ccba441d535f05476732a2"
+        },
+        {
+          "id": "doc_27_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 0.9312287126104957,
+          "ppl": 2.53762527500785,
+          "logits_sha256": "60cb6be8cdd9c7399aedd0f75395ef3ccdccb0aaa47ba05b62941b777becc0d6"
+        },
+        {
+          "id": "doc_28_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.0020968622396946,
+          "ppl": 2.7239876710743163,
+          "logits_sha256": "0624f4eb8d900cebe419c0c18dbf0d389c8b6b2f199dd0edaf581f9b56901bf6"
+        },
+        {
+          "id": "doc_29_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 2.0600588062292147,
+          "ppl": 7.8464312157841505,
+          "logits_sha256": "dc14d30832505ea77ccac2f030f1b63acaff1e7e81168886b75fe186623815f4"
+        },
+        {
+          "id": "doc_30_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 1.1850294104533958,
+          "ppl": 3.2707830152628317,
+          "logits_sha256": "b9d7d843fd7a5f3bbddd5ba2ccacf53e4e701b197065a10bb02bde4fba03439e"
+        },
+        {
+          "id": "doc_31_wiki",
+          "domain": "wiki",
+          "positions": 256,
+          "nll": 0.9893958782534189,
+          "ppl": 2.689609130081105,
+          "logits_sha256": "6aaa093b65f2d7939781b4ed2c0362e5379766c4ca27f41d8d5b46f0407a2d8a"
+        }
+      ],
+      "per_domain": {
+        "code": {
+          "positions": 2048,
+          "nll": 0.4578042041610093,
+          "ppl": 1.5805994979576918,
+          "documents": [
+            "doc_00_code",
+            "doc_01_code",
+            "doc_02_code",
+            "doc_03_code",
+            "doc_04_code",
+            "doc_05_code",
+            "doc_06_code",
+            "doc_07_code"
+          ]
+        },
+        "prose": {
+          "positions": 2048,
+          "nll": 0.5727886057240367,
+          "ppl": 1.773204932757171,
+          "documents": [
+            "doc_08_prose",
+            "doc_09_prose",
+            "doc_10_prose",
+            "doc_11_prose",
+            "doc_12_prose",
+            "doc_13_prose",
+            "doc_14_prose",
+            "doc_15_prose"
+          ]
+        },
+        "reasoning": {
+          "positions": 2048,
+          "nll": 0.7373401826015493,
+          "ppl": 2.0903681161606302,
+          "documents": [
+            "doc_16_reasoning",
+            "doc_17_reasoning",
+            "doc_18_reasoning",
+            "doc_19_reasoning",
+            "doc_20_reasoning",
+            "doc_21_reasoning",
+            "doc_22_reasoning",
+            "doc_23_reasoning"
+          ]
+        },
+        "wiki": {
+          "positions": 2048,
+          "nll": 1.2655200843760661,
+          "ppl": 3.5449359225486736,
+          "documents": [
+            "doc_24_wiki",
+            "doc_25_wiki",
+            "doc_26_wiki",
+            "doc_27_wiki",
+            "doc_28_wiki",
+            "doc_29_wiki",
+            "doc_30_wiki",
+            "doc_31_wiki"
+          ]
+        }
+      },
+      "logits_sha256_by_doc": {
+        "doc_00_code": "922826e46375605de065980013d8a38a04227cf4fa597708b4deca33169856fa",
+        "doc_01_code": "53c9c8fe13cae61043b4649a4a6ca5be60747504cfd67210c1a8807a896af0fa",
+        "doc_02_code": "d6758173e8a8ce4176e7a600233bf7864d9662b6ecfcec432301dbf1319a230a",
+        "doc_03_code": "e9ebe187ae285de75ec8dd295cca9b63a7d4ab39734dd8f0ffeff423f31dc6f5",
+        "doc_04_code": "b18169737e155e5ba0f2379e26299600e3e002d1eed95715ef770d6df7982bab",
+        "doc_05_code": "f5c940e3a2fe68b109b54da924f10f86b330d9b9f07af8bdd4b728ea4599f76d",
+        "doc_06_code": "dfb0b12fddd5eaebde55a4209eb15b5b879cf86d6cfcddb81d809ee03e163b93",
+        "doc_07_code": "38125ea46f32faf25c2def440dfc2dffcb0d9f0c25a2068f02c74f07f0b29551",
+        "doc_08_prose": "1131261082cbe447b3295084daf71bd0bc44b21c2b8a246672f3a3b392a537be",
+        "doc_09_prose": "7bff58b143c9ec68e4d47e78ca1b91b0823117b37c9ac1ecad38180c0bf9bacf",
+        "doc_10_prose": "92409fbcfdd3b525bcd1e5b93b506f1a02ac0b9e87ed1e16eb65aae20ae7bf8b",
+        "doc_11_prose": "e235d00b684930a389823424aaf6af389ffe98ce8f4a0cf66e67de7f902f44a9",
+        "doc_12_prose": "6f9778964d2f9cc1f1349bd558102aac5a10956c9ab03817d3e9a72403e9be33",
+        "doc_13_prose": "665e4e63f6c6d01a8fbb4eb4b145ebfcd24fd9dad1367e6ef27e459f0ac1db6c",
+        "doc_14_prose": "6cda16d77855b05fa6b02d7890759a960b828bc0f5b48bd5faec74e981bb5c4b",
+        "doc_15_prose": "65e143283428b23ffcf670927a43de7e3c2c4fe726d47d445f11d48bdefd3061",
+        "doc_16_reasoning": "ebb2b5ce98f815d1f41ec4900cc9eb8ec44a69b68e502f4e9dd4272c8cbd4881",
+        "doc_17_reasoning": "3c97ab213bc6ebdb4118b6af328e9176d1b7527bf44a6a64aa3822cea1e07f14",
+        "doc_18_reasoning": "46567c04adc9848d94710d30ed7f1ec433a7db63b7ca842161d9abddb0a6f636",
+        "doc_19_reasoning": "210eaca06efdd3efff5092cd319bc96b30db640074e833f41e18db22d752d4d4",
+        "doc_20_reasoning": "f218336d163a6c647120cdf73d1cc2b6f1b096f242cc67fb44b4911ee7b514ea",
+        "doc_21_reasoning": "c333cd5c863e0746d366115bb7c5ece07c195d624510401177c5747a77e6cd0a",
+        "doc_22_reasoning": "b9f3a20b5d945bc3052ecf3a625df953cd79076a844188cec13bc98e2d2c82b4",
+        "doc_23_reasoning": "e5669f5549a81f4ffc26074c0db67d28c4a7a0765b5ccd23b5f5688d69eba3a5",
+        "doc_24_wiki": "87d72aa0f4a3ed039469f90f12bc4a24ae505e460431ca2c925df2e9b93444e8",
+        "doc_25_wiki": "783e1be40ed2a5fa99cb719853c9db5bebe0fab551fde52edaeff905154bfa57",
+        "doc_26_wiki": "b6d62c97045d73a3173aa7aca46e2c75d9376c2750ccba441d535f05476732a2",
+        "doc_27_wiki": "60cb6be8cdd9c7399aedd0f75395ef3ccdccb0aaa47ba05b62941b777becc0d6",
+        "doc_28_wiki": "0624f4eb8d900cebe419c0c18dbf0d389c8b6b2f199dd0edaf581f9b56901bf6",
+        "doc_29_wiki": "dc14d30832505ea77ccac2f030f1b63acaff1e7e81168886b75fe186623815f4",
+        "doc_30_wiki": "b9d7d843fd7a5f3bbddd5ba2ccacf53e4e701b197065a10bb02bde4fba03439e",
+        "doc_31_wiki": "6aaa093b65f2d7939781b4ed2c0362e5379766c4ca27f41d8d5b46f0407a2d8a"
+      }
+    }
+  },
+  "comparisons": [
+    {
+      "run": "exl3-bf16",
+      "ref": "exl3-fp32",
+      "positions": 8192,
+      "ref_nll": 0.7614475471384955,
+      "ref_ppl": 2.1413737174666765,
+      "nll": 0.7583632692156654,
+      "ppl": 2.1347793005202633,
+      "dNLL": -0.003084277922830018,
+      "block_se_100": 0.00390548605917475,
+      "kl_ref_run": {
+        "mean": 0.03089252051617454,
+        "p99": 0.4877469167749476,
+        "max": 13.721012776580537
+      },
+      "kl_run_ref": {
+        "mean": 0.030534051702074967,
+        "p99": 0.4957170034731705,
+        "max": 7.5122187409066985
+      },
+      "top1_agreement": 0.9639892578125,
+      "identical_bits": false,
+      "finite": true
+    },
+    {
+      "run": "exl3-bf16-repeat",
+      "ref": "exl3-fp32",
+      "positions": 8192,
+      "ref_nll": 0.7614475471384955,
+      "ref_ppl": 2.1413737174666765,
+      "nll": 0.7583632692156654,
+      "ppl": 2.1347793005202633,
+      "dNLL": -0.003084277922830018,
+      "block_se_100": 0.00390548605917475,
+      "kl_ref_run": {
+        "mean": 0.03089252051617454,
+        "p99": 0.4877469167749476,
+        "max": 13.721012776580537
+      },
+      "kl_run_ref": {
+        "mean": 0.030534051702074967,
+        "p99": 0.4957170034731705,
+        "max": 7.5122187409066985
+      },
+      "top1_agreement": 0.9639892578125,
+      "identical_bits": false,
+      "finite": true
+    }
+  ]
+}

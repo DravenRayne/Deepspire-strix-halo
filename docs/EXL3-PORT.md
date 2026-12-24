@@ -1,17 +1,18 @@
 # EXL3 routed-expert port — format oracle and parity contract (S1 / M0)
 
-Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d; Session 7 M3a; Session 8 M3b)
-Status: S1–S8 complete (S1–S8 review fixes committed, full-sidecar smoke
-passed) — host oracle, sidecar builder/verifier, manifest
+Date: 2026-12-23 (Session 1 M0; Session 2 M1; Session 3 M2a; Session 4 M2b; Session 5 M2c; Session 6 M2d; Session 7 M3a; Session 8 M3b; Session 9 M4a)
+Status: S1–S9 complete (S1–S8 review fixes committed; S9 frozen evaluation
+and quality panel passed with **KEEP** for an opt-in S10 launcher profile) —
+host oracle, sidecar builder/verifier, manifest
 loader, variable-record Gufo store, EXL3 option/load plumbing, device
 helpers/decode kernels, wired `exl3_moe()` path, the S6 multi-row
 verify/multi-row GEMV paths with tuned 1-row decode splits and warm decode
 benchmarks, the S7 grouped WMMA prefill kernels/pipeline with cold/warm
-4K/16K prefill measurements, and the S8 chunk-row/route-height/wide-prefill
-tuning with updated memory budget, runtime headroom and 4K/16K/32K prefill
-matrix. The default GGUF lane is unchanged; end-to-end evaluation and the
-opt-in launcher profile remain S9–S10; the Session 9 measurement protocol is
-predeclared in §14.
+4K/16K prefill measurements, the S8 chunk-row/route-height/wide-prefill
+tuning, and the S9 clean-commit end-to-end speed protocol and frozen
+held-out teacher-forced quality panel against IQ2_XXS (§15). The default GGUF
+lane is unchanged; only S10 (opt-in launcher profile/docs/patch finalize)
+remains.
 
 ## 1. Scope and provenance
 
@@ -474,8 +475,8 @@ per-stage once S4/S5 measurements land.
 
 ## 10. Follow-ups
 
-- S9 (M4a): end-to-end evaluation and quality panel (protocol predeclared in
-  §14: teacher-forced NLL/PPL + KL/top-1 vs IQ2_XXS, BF16-toggle A/B).
+- S9 (M4a, done): end-to-end evaluation and quality panel (protocol
+  predeclared in §14; results and keep decision in §15).
 - S10 (M4b): opt-in launcher profile, final patch/docs/release.
 
 
@@ -835,3 +836,73 @@ baseline (51.62 / 31.60 / 44.23 tok/s). Raw JSONs are indexed in
   gate: EXL3 mean NLL/PPL beats IQ2_XXS on the frozen panel within reported
   block SE, or the deviation is documented with a keep/shelve decision; speed
   gates above assessed; smoke/correctness checks pass.
+
+## 15. Session 9 end-to-end evaluation and quality panel (2026-12-23)
+
+Measured on the clean commit `049fa68f6fcff420319aa01396861bd661c45acd`
+(`v0.6.2-14-g049fa68`), binary SHA-256
+`67212b484d94d7fa08ec86d873c84ed85afdde1e5b9f92e3c685e17a1bc41938`, after a
+clean rebuild (24/24 ctest). The frozen quality panel (32 documents x 257
+token IDs = 8,192 scored transitions) and its manifest are tracked under
+`benchmarks/quality/panel/` (manifest SHA-256
+`5a2ee21783c6cbe52c9c8328d57febe3fb89c8916fc033d4620476c8ddc7c6a7`,
+immutable after the first lane; `ds41_load_probe --tokenize-raw --documents DIR
+--routes` and the `compare_logits.py --panel` extension are in patch
+`zzzzzzzzzzzzzzzzzzzz-local-deepriver-exl3-quality.patch`). Full report:
+`reports/0029-exl3-session9-evaluation.md`; condensed data:
+`benchmarks/data/20261223-201500-s9-{summary,quality-report,quality-bf16-vs-fp32}.{json,txt}`
+and raw campaign records `benchmarks/data/20261223-19*`/`20*` (`s9-*`),
+indexed in `benchmarks/data/index.csv`. Raw logits (~12.6 GiB) and logs are
+retained locally at `$HOME/Work/s9-quality/`.
+
+Speed results (same binary/config; `DS41_EXPERT_HOTNESS=0` built-in ranking
+for both lanes so no mutable sidecar; exact `DS41_*` env in every record):
+
+- Decode DSpark on (median code/prose/reasoning): EXL3 **55.53 / 30.98 /
+  48.35** tok/s vs IQ2_XXS 54.61 / 30.99 / 50.41; BF16 arm 51.67 / 27.62 /
+  48.41. EXL3 clears the kill line (20 code / 12 prose) and matches Session 14
+  baseline (51.62 / 31.60 / 44.23) within noise. DSpark off: EXL3 22.78 /
+  22.79 / 22.60 vs IQ2 24.72 / 24.72 / 24.72.
+- Fresh prefill (unique UUID, cached=0): EXL3 cold-first 4K/16K/32K
+  **907.3 / 1,295.3 / 1,360.6** tok/s, warm **1,083.2 / 1,352.8 / 1,382.2**
+  tok/s; IQ2_XXS cold 1,036.5 / 1,539.5 / 1,557.6, warm 1,397.8 / 1,567.0 /
+  1,605.5; EXL3 BF16 16K 1,280.6. 16K clears the 500 tok/s gate by ~2.6x;
+  EXL3 prefill is ~14-16% slower than IQ2; all wide acquires mapped=1 with
+  released_bytes=0.
+- Load/seed/hits: EXL3 seed 11,414/13,082 experts (75.48 GiB, 14.29 s), load
+  20.50 s, 86.67 GiB cache, route hits median 99.9%, 0.52 MiB/token, host
+  wait 15.21 ms/token; IQ2 seed 11,369/11,393 (90.97 GiB, 17.16 s), load
+  20.96 s, 99.9% hits, 0.34 MiB/token, 13.93 ms/token. Cache repeat-4k
+  4,126/4,129 warm cached; 4-turn agent 26.13 tok/s (IQ2 26.15).
+- Correctness: greedy "The capital of France is" -> **Paris** repeated
+  bit-identical; rows 17-63 prompts coherent; verified 10/10 features
+  (vision included) on both lanes; EXL3 + LoRA (`flash-uncensored`) coherent;
+  sidecar-unset GGUF lane unchanged.
+
+Quality (frozen panel; all three lanes finite, fresh probe process per lane,
+90 GiB expert cache; details in the report):
+
+- Mean NLL/PPL: IQ2_XXS 0.77617 / 2.173; EXL3 FP32 **0.76145 / 2.141**
+  (dNLL **-0.01472** vs IQ2, 100-token block SE 0.01413 -> 1.04 SE better;
+  KL(IQ2||run) 0.3294/4.08/12.53 mean/p99/max, KL(run||IQ2)
+  0.3186/3.98/15.98, top-1 87.23%); EXL3 BF16 0.75836 / 2.135 (dNLL -0.01781,
+  SE 0.01491). Per-domain EXL3 FP32 vs IQ2: code -0.0589, prose -0.0150,
+  reasoning -0.0695, wiki **+0.0845** NLL.
+- BF16 A/B vs EXL3 FP32: finite and deterministic (repeat fresh pass
+  bit-identical logits, combined hash `a320af5b...`); dNLL -0.00308 (SE
+  0.00391), KL means 0.0309/0.0305, top-1 96.40% (documented, no predeclared
+  winner). No local high-precision reference exists; Mia README panel numbers
+  are not directly comparable.
+- K/projection slices from EXL3 FP32 route trace (1,966,080 routed slots, all
+  8,192 positions complete across 40 layers, coverage 1.0): width histogram
+  gate+up `{K1:312724, K15:2595384, K2:775762, K25:248290}`, down
+  `{K1:89836, K15:785146, K2:492409, K25:598689}`; token bins low-K 1,177
+  (14.4%) / high-K 7,015 (85.6%) / mixed 0 (thresholds complementary). Low-K
+  EXL3 dNLL vs IQ2 **+0.07979** (top-1 85.22%), high-K **-0.03058** (87.57%),
+  so the mean win is carried by higher-K slots while low-K-heavy tokens
+  regress slightly.
+
+**Decision: KEEP** for S10 as an opt-in launcher profile without changing the
+default GGUF lane. Caveats: quality win is narrow (~1 block SE), wiki-domain
+and low-K-bin NLL regressions exist, and prefill remains ~14-16% slower than
+IQ2_XXS.

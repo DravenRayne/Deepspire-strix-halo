@@ -51,6 +51,13 @@ say so. Nothing here is a promise.
   the Deepspire fork; clean-tree rebuild/tests/gates, smoke matrix, tag, push,
   release notes and clean-checkout verification complete. Session report:
   `docs/2026-12-22-deepriver-session15-release.md`.
+- **Session 9 EXL3 outcome (branch `exl3-port`):** frozen speed protocol and
+  held-out quality panel passed on clean commit
+  `049fa68f6fcff420319aa01396861bd661c45acd`; **KEEP** for the opt-in S10
+  launcher profile (default GGUF lane unchanged). EXL3 decode 55.53/30.98/
+  48.35 tok/s code/prose/reasoning, cold 16K prefill 1,295 tok/s, panel NLL
+  0.76145 vs IQ2_XXS 0.77617 (PPL 2.141 vs 2.173). Report:
+  `reports/0029-exl3-session9-evaluation.md`.
 
 ## Frozen greedy benchmarks (2026-12-22)
 

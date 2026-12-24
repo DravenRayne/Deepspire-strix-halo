@@ -1,0 +1,60 @@
+{
+  "provenance": {
+    "tag": "s9-iq2-cache",
+    "timestamp": "2026-12-23T20:09:46-0600",
+    "git_commit": "049fa68f6fcff420319aa01396861bd661c45acd",
+    "git_describe": "v0.6.2-14-g049fa68",
+    "engine_version": [
+      "gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)"
+    ],
+    "engine_binary_sha256": "67212b484d94d7fa08ec86d873c84ed85afdde1e5b9f92e3c685e17a1bc41938",
+    "model_manifest_sha256": "43aea569de615e7eba3504c0da8a257a177a982e3851488714c7d21f6d8e4138",
+    "patches_sha256sums_sha256": "ae727463e0505a751e461a11561e2b3e38a9dd56e81df3a22c8ed52e35714633",
+    "patched_tree_manifest_sha256": "b5d33a799ce3c1dde325a3fee41c41e92812d6facd9bd643cee4b06e6d1f3c29",
+    "build_info_sha256": "d202cd75b3b153af2a9d51d459189ce2e19cad8e11dc0de465080b96bf37c197",
+    "sidecar_id": "",
+    "exl3_sidecar_configured": false,
+    "environment": {
+      "DS41_EXL3_CHUNK_ROWS": "9216",
+      "DS41_EXL3_GROUPED": "1",
+      "DS41_EXPERT_HOTNESS": "0",
+      "DS41_WIDE_PREFILL_ROWS": "9216",
+      "DS41_WIDE_SPLIT": "1"
+    },
+    "server_cmdline": "/home/<user>/deepriver/bin/gufo serve llm --model /opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --served-model-name ds-v4.1-flash-1214 --host 127.0.0.1 --port 13305 --context 1048576 --sessions 1 --log-level info --stream-experts --expert-cache-bytes 97925591983 --cache-disk /home/<user>/deepriver/cache --cache-disk-bytes 34359738368 --cache-ram-bytes 1073741824 --think auto --reasoning-effort auto --speculative dspark --dspark-model /opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf --mmproj /opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+    "hostname": "<host>",
+    "sanitized": "absolute user paths and hostname rewritten",
+    "kernel": "7.3.10-5-omarchy",
+    "distribution": "",
+    "machine": "x86_64",
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "hip_version": ""
+  },
+  "measurement": {
+    "phase": "cache",
+    "decode_tokens": 128,
+    "repeats": 6,
+    "warmup": 2,
+    "prefill_repeats": 3,
+    "prefill_warmup": 0,
+    "prefill_samples_per_size": 3,
+    "agent_turns": 4,
+    "sampling": {
+      "temperature": 0.0,
+      "top_p": 1.0
+    },
+    "thinking": "disabled",
+    "cache_busting": "unique UUID prefix per prefill request"
+  },
+  "records": [
+    {
+      "workload": "prompt-cache",
+      "name": "repeat-4k",
+      "prompt_tokens": 4130,
+      "cold_prefill_tokens": 4130,
+      "warm_cached_tokens": 4126,
+      "warm_prefill_tokens": 4
+    }
+  ],
+  "summary": {}
+}

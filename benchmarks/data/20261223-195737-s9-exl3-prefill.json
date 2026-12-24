@@ -1,0 +1,275 @@
+{
+  "provenance": {
+    "tag": "s9-exl3-prefill",
+    "timestamp": "2026-12-23T19:57:37-0600",
+    "git_commit": "049fa68f6fcff420319aa01396861bd661c45acd",
+    "git_describe": "v0.6.2-14-g049fa68",
+    "engine_version": [
+      "gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)"
+    ],
+    "engine_binary_sha256": "67212b484d94d7fa08ec86d873c84ed85afdde1e5b9f92e3c685e17a1bc41938",
+    "model_manifest_sha256": "43aea569de615e7eba3504c0da8a257a177a982e3851488714c7d21f6d8e4138",
+    "patches_sha256sums_sha256": "ae727463e0505a751e461a11561e2b3e38a9dd56e81df3a22c8ed52e35714633",
+    "patched_tree_manifest_sha256": "b5d33a799ce3c1dde325a3fee41c41e92812d6facd9bd643cee4b06e6d1f3c29",
+    "build_info_sha256": "d202cd75b3b153af2a9d51d459189ce2e19cad8e11dc0de465080b96bf37c197",
+    "sidecar_id": "59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71",
+    "exl3_sidecar_configured": true,
+    "environment": {
+      "DS41_EXL3_CHUNK_ROWS": "9216",
+      "DS41_EXL3_GROUPED": "1",
+      "DS41_EXL3_ROUND_BF16": "0",
+      "DS41_EXL3_SIDECAR": "/opt/models/deepriver/mia-1214-exl3-155-expert-sidecar",
+      "DS41_EXPERT_HOTNESS": "0",
+      "DS41_WIDE_PREFILL_ROWS": "9216",
+      "DS41_WIDE_SPLIT": "1"
+    },
+    "server_cmdline": "/home/<user>/deepriver/bin/gufo serve llm --model /opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --served-model-name ds-v4.1-flash-1214 --host 127.0.0.1 --port 13305 --context 1048576 --sessions 1 --log-level info --stream-experts --expert-cache-bytes 93211593643 --cache-disk /home/<user>/deepriver/cache --cache-disk-bytes 34359738368 --cache-ram-bytes 1073741824 --think auto --reasoning-effort auto --speculative dspark --dspark-model /opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf --mmproj /opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+    "hostname": "<host>",
+    "sanitized": "absolute user paths and hostname rewritten",
+    "kernel": "7.3.10-5-omarchy",
+    "distribution": "",
+    "machine": "x86_64",
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "hip_version": ""
+  },
+  "measurement": {
+    "phase": "prefill",
+    "decode_tokens": 128,
+    "repeats": 6,
+    "warmup": 2,
+    "prefill_repeats": 3,
+    "prefill_warmup": 1,
+    "prefill_samples_per_size": 3,
+    "agent_turns": 4,
+    "sampling": {
+      "temperature": 0.0,
+      "top_p": 1.0
+    },
+    "thinking": "disabled",
+    "cache_busting": "unique UUID prefix per prefill request"
+  },
+  "records": [
+    {
+      "workload": "prefill",
+      "name": "fresh-4096",
+      "requested_tokens": 4096,
+      "prompt_tokens": 4101,
+      "ttft_s": 3.8133892890036805,
+      "total_s": 3.8155173959967215,
+      "prefill_tok_s": 1075.421282538784,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.7,
+      "read_mib_per_token": 0.67,
+      "repeat": 0,
+      "phase": "warmup"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-4096",
+      "requested_tokens": 4096,
+      "prompt_tokens": 4104,
+      "ttft_s": 3.7889102610060945,
+      "total_s": 3.7902931709977565,
+      "prefill_tok_s": 1083.1610456010742,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.8,
+      "read_mib_per_token": 0.62,
+      "repeat": 1,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-4096",
+      "requested_tokens": 4096,
+      "prompt_tokens": 4103,
+      "ttft_s": 3.790838099012035,
+      "total_s": 3.793154390004929,
+      "prefill_tok_s": 1082.3464080592944,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.8,
+      "read_mib_per_token": 0.6,
+      "repeat": 2,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-4096",
+      "requested_tokens": 4096,
+      "prompt_tokens": 4101,
+      "ttft_s": 3.732620347000193,
+      "total_s": 3.7347932379925624,
+      "prefill_tok_s": 1098.6919693817413,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.8,
+      "read_mib_per_token": 0.58,
+      "repeat": 3,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-16384",
+      "requested_tokens": 16384,
+      "prompt_tokens": 16315,
+      "ttft_s": 12.133264378993772,
+      "total_s": 12.136194709004485,
+      "prefill_tok_s": 1344.650498858826,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.8,
+      "read_mib_per_token": 0.22,
+      "repeat": 0,
+      "phase": "warmup"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-16384",
+      "requested_tokens": 16384,
+      "prompt_tokens": 16315,
+      "ttft_s": 12.134125240001595,
+      "total_s": 12.137052595004207,
+      "prefill_tok_s": 1344.555102020511,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.9,
+      "read_mib_per_token": 0.21,
+      "repeat": 1,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-16384",
+      "requested_tokens": 16384,
+      "prompt_tokens": 16311,
+      "ttft_s": 12.057589718999225,
+      "total_s": 12.061497754999436,
+      "prefill_tok_s": 1352.7579209548528,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.9,
+      "read_mib_per_token": 0.19,
+      "repeat": 2,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-16384",
+      "requested_tokens": 16384,
+      "prompt_tokens": 16308,
+      "ttft_s": 12.002047511996352,
+      "total_s": 12.004703154001618,
+      "prefill_tok_s": 1358.7681588245455,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.9,
+      "read_mib_per_token": 0.19,
+      "repeat": 3,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-32768",
+      "requested_tokens": 32768,
+      "prompt_tokens": 32594,
+      "ttft_s": 23.61300069000572,
+      "total_s": 23.61442103999434,
+      "prefill_tok_s": 1380.3412970633385,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.9,
+      "read_mib_per_token": 0.15,
+      "repeat": 0,
+      "phase": "warmup"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-32768",
+      "requested_tokens": 32768,
+      "prompt_tokens": 32594,
+      "ttft_s": 23.52029459598998,
+      "total_s": 23.5217584889906,
+      "prefill_tok_s": 1385.7819623380487,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.9,
+      "read_mib_per_token": 0.15,
+      "repeat": 1,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-32768",
+      "requested_tokens": 32768,
+      "prompt_tokens": 32597,
+      "ttft_s": 23.66603211700567,
+      "total_s": 23.67074026200862,
+      "prefill_tok_s": 1377.3749582878668,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.9,
+      "read_mib_per_token": 0.15,
+      "repeat": 2,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-32768",
+      "requested_tokens": 32768,
+      "prompt_tokens": 32595,
+      "ttft_s": 23.582086458001868,
+      "total_s": 23.586823917998117,
+      "prefill_tok_s": 1382.193219334071,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.9,
+      "read_mib_per_token": 0.15,
+      "repeat": 3,
+      "phase": "measured"
+    }
+  ],
+  "summary": {
+    "prefill": {
+      "values": [
+        1083.1610456010742,
+        1082.3464080592944,
+        1098.6919693817413,
+        1344.555102020511,
+        1352.7579209548528,
+        1358.7681588245455,
+        1385.7819623380487,
+        1377.3749582878668,
+        1382.193219334071
+      ],
+      "median_tok_s": 1352.7579209548528,
+      "min_tok_s": 1082.3464080592944,
+      "max_tok_s": 1385.7819623380487,
+      "n": 9,
+      "by_size": {
+        "4096": {
+          "values": [
+            1083.1610456010742,
+            1082.3464080592944,
+            1098.6919693817413
+          ],
+          "n": 3,
+          "median_tok_s": 1083.1610456010742,
+          "min_tok_s": 1082.3464080592944,
+          "max_tok_s": 1098.6919693817413
+        },
+        "16384": {
+          "values": [
+            1344.555102020511,
+            1352.7579209548528,
+            1358.7681588245455
+          ],
+          "n": 3,
+          "median_tok_s": 1352.7579209548528,
+          "min_tok_s": 1344.555102020511,
+          "max_tok_s": 1358.7681588245455
+        },
+        "32768": {
+          "values": [
+            1385.7819623380487,
+            1377.3749582878668,
+            1382.193219334071
+          ],
+          "n": 3,
+          "median_tok_s": 1382.193219334071,
+          "min_tok_s": 1377.3749582878668,
+          "max_tok_s": 1385.7819623380487
+        }
+      }
+    }
+  }
+}

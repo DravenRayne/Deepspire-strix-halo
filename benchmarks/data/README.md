@@ -52,6 +52,36 @@ All 46 new rows were appended to `index.csv`; the raw campaign JSONs are
 produced by `benchmarks/campaign.py`, and the two probe JSONs by the Session 14
 probe script using the same prompts and greedy protocol.
 
+### Session 9 EXL3 frozen evaluation records (2026-12-23)
+
+Measured on clean commit `049fa68f6fcff420319aa01396861bd661c45acd`
+(`v0.6.2-14-g049fa68`) with the same binary/config for both lanes:
+`20261223-195459-s9-exl3-cold-first-prefill.json`,
+`...-195737-s9-exl3-prefill.json`,
+`...-195859-s9-exl3-decode-dspark.json`,
+`...-195905-s9-exl3-cache.json`,
+`...-195917-s9-exl3-agent.json`,
+`...-200232-s9-exl3-decode-nodspark.json`,
+`...-200432-s9-exl3-bf16-decode.json`,
+`...-200445-s9-exl3-bf16-prefill-16k.json`,
+`...-200602-s9-iq2-cold-first-prefill.json`,
+`...-200817-s9-iq2-prefill.json`,
+`...-200940-s9-iq2-decode-dspark.json`,
+`...-200945-s9-iq2-cache.json`,
+`...-201000-s9-iq2-agent.json`,
+`...-201316-s9-iq2-decode-nodspark.json` (155 rows in `index.csv`). The
+frozen quality panel is in `benchmarks/quality/panel/`; condensed reports:
+
+| file | authoritative for |
+| --- | --- |
+| `20261223-201500-s9-summary.json` | all speed/quality metrics and log extracts |
+| `20261223-201500-s9-quality-report.json` / `.txt` | 32-document held-out panel NLL/PPL, KL/top-1 vs IQ2_XXS, K slices |
+| `20261223-201500-s9-quality-bf16-vs-fp32.json` / `.txt` | BF16-toggle A/B delta and determinism |
+| `reports/0029-exl3-session9-evaluation.md` | full S9 report and keep/shelve decision (`KEEP` for S10 opt-in profile) |
+
+Raw logits (~12.6 GiB) are retained locally outside this tracked tree at
+`$HOME/Work/s9-quality/`.
+
 ### Session 15 release-build smoke records (2026-12-22, v0.6.0)
 
 | file | authoritative for |

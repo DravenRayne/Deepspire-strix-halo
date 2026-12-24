@@ -1,0 +1,35 @@
+lane                              ppl       NLL  finite
+iq2-xxs                         2.173   0.77617    True
+exl3-fp32                       2.141   0.76145    True
+exl3-bf16                       2.135   0.75836    True
+
+iq2-xxs per-domain:
+  code        2048 NLL 0.53884 PPL 1.714
+  prose       2048 NLL 0.58182 PPL 1.789
+  reasoning   2048 NLL 0.80697 PPL 2.241
+  wiki        2048 NLL 1.17706 PPL 3.245
+
+exl3-fp32 per-domain:
+  code        2048 NLL 0.47996 PPL 1.616
+  prose       2048 NLL 0.56682 PPL 1.763
+  reasoning   2048 NLL 0.73747 PPL 2.091
+  wiki        2048 NLL 1.26154 PPL 3.531
+
+exl3-bf16 per-domain:
+  code        2048 NLL 0.45780 PPL 1.581
+  prose       2048 NLL 0.57279 PPL 1.773
+  reasoning   2048 NLL 0.73734 PPL 2.090
+  wiki        2048 NLL 1.26552 PPL 3.545
+
+exl3-fp32 vs iq2-xxs: dNLL -0.01472 SE 0.01413 KL(ref||run) 3.294e-01 KL(run||ref) 3.186e-01 top1 0.8723 identical=False finite=True
+
+exl3-bf16 vs iq2-xxs: dNLL -0.01781 SE 0.01491 KL(ref||run) 3.280e-01 KL(run||ref) 3.174e-01 top1 0.8722 identical=False finite=True
+
+K slices: {"low_k": 1177, "high_k": 7015}
+width histogram gate_up: {'15': 2595384, '1': 312724, '2': 775762, '25': 248290}
+width histogram down: {'15': 785146, '25': 598689, '2': 492409, '1': 89836}
+coverage: {'routed_expert_slots': 1966080, 'resolved_expert_slots': 1966080, 'fraction': 1.0, 'positions_with_all_40_layers': 8192}
+  exl3-fp32: {"nll": 0.7614475471384955, "ppl": 2.1413737174666765, "dNLL_vs_ref": -0.01472419701626471, "top1_agreement_vs_ref": 0.872314453125, "bins": {"low_k": {"positions": 1177, "nll": 0.9699293653761998, "ppl": 2.6377581357201874, "dNLL_vs_ref": 0.07979022365430007, "top1_agreement_vs_ref": 0.8521665250637214}, "high_k": {"positions": 7015, "nll": 0.7264677752117987, "ppl": 2.0677638862738523, "dNLL_vs_ref": -0.03058214044167522, "top1_agreement_vs_ref": 0.8756949394155381}}}
+  exl3-bf16: {"nll": 0.7583632692156654, "ppl": 2.1347793005202633, "dNLL_vs_ref": -0.017808474939094727, "top1_agreement_vs_ref": 0.8721923828125, "bins": {"low_k": {"positions": 1177, "nll": 0.9744851945771036, "ppl": 2.6498027269774056, "dNLL_vs_ref": 0.08434605285520418, "top1_agreement_vs_ref": 0.8479184367034834}, "high_k": {"positions": 7015, "nll": 0.7221016147394841, "ppl": 2.0587553779350656, "dNLL_vs_ref": -0.03494830091398992, "top1_agreement_vs_ref": 0.8762651461154669}}}
+
+panel report: $HOME/Work/s9-quality/quality-report.json

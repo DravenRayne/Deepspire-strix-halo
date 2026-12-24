@@ -1,0 +1,137 @@
+{
+  "provenance": {
+    "tag": "s9-exl3-cold-first-prefill",
+    "timestamp": "2026-12-23T19:54:59-0600",
+    "git_commit": "049fa68f6fcff420319aa01396861bd661c45acd",
+    "git_describe": "v0.6.2-14-g049fa68",
+    "engine_version": [
+      "gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)"
+    ],
+    "engine_binary_sha256": "67212b484d94d7fa08ec86d873c84ed85afdde1e5b9f92e3c685e17a1bc41938",
+    "model_manifest_sha256": "43aea569de615e7eba3504c0da8a257a177a982e3851488714c7d21f6d8e4138",
+    "patches_sha256sums_sha256": "ae727463e0505a751e461a11561e2b3e38a9dd56e81df3a22c8ed52e35714633",
+    "patched_tree_manifest_sha256": "b5d33a799ce3c1dde325a3fee41c41e92812d6facd9bd643cee4b06e6d1f3c29",
+    "build_info_sha256": "d202cd75b3b153af2a9d51d459189ce2e19cad8e11dc0de465080b96bf37c197",
+    "sidecar_id": "59d408dfc97775936949c5aaefb2028366b0263d05ab71f202312f14c49f1b71",
+    "exl3_sidecar_configured": true,
+    "environment": {
+      "DS41_EXL3_CHUNK_ROWS": "9216",
+      "DS41_EXL3_GROUPED": "1",
+      "DS41_EXL3_ROUND_BF16": "0",
+      "DS41_EXL3_SIDECAR": "/opt/models/deepriver/mia-1214-exl3-155-expert-sidecar",
+      "DS41_EXPERT_HOTNESS": "0",
+      "DS41_WIDE_PREFILL_ROWS": "9216",
+      "DS41_WIDE_SPLIT": "1"
+    },
+    "server_cmdline": "/home/<user>/deepriver/bin/gufo serve llm --model /opt/models/deepriver/1214/IQ2_XXS/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ2_XXS-00001-of-00007.gguf --served-model-name ds-v4.1-flash-1214 --host 127.0.0.1 --port 13305 --context 1048576 --sessions 1 --log-level info --stream-experts --expert-cache-bytes 93211593643 --cache-disk /home/<user>/deepriver/cache --cache-disk-bytes 34359738368 --cache-ram-bytes 1073741824 --think auto --reasoning-effort auto --speculative dspark --dspark-model /opt/models/deepriver/dspark-candidates/DeepSeek-V4.1-Flash-1214-DSpark-MRE-IQ2_XXS.padded.gguf --mmproj /opt/models/deepriver/1214/mmproj-DeepSeek-V4.1-Flash-1214-BF16.gguf",
+    "hostname": "<host>",
+    "sanitized": "absolute user paths and hostname rewritten",
+    "kernel": "7.3.10-5-omarchy",
+    "distribution": "",
+    "machine": "x86_64",
+    "cpu": "AMD RYZEN AI MAX+ 395 w/ Radeon 8060S",
+    "hip_version": ""
+  },
+  "measurement": {
+    "phase": "prefill",
+    "decode_tokens": 128,
+    "repeats": 6,
+    "warmup": 2,
+    "prefill_repeats": 1,
+    "prefill_warmup": 0,
+    "prefill_samples_per_size": 1,
+    "agent_turns": 4,
+    "sampling": {
+      "temperature": 0.0,
+      "top_p": 1.0
+    },
+    "thinking": "disabled",
+    "cache_busting": "unique UUID prefix per prefill request"
+  },
+  "records": [
+    {
+      "workload": "prefill",
+      "name": "fresh-4096",
+      "requested_tokens": 4096,
+      "prompt_tokens": 4099,
+      "ttft_s": 4.517672926012892,
+      "total_s": 4.519644958010758,
+      "prefill_tok_s": 907.325533992919,
+      "cached_tokens": 0,
+      "route_hits_pct": 92.5,
+      "read_mib_per_token": 1.38,
+      "repeat": 0,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-16384",
+      "requested_tokens": 16384,
+      "prompt_tokens": 16314,
+      "ttft_s": 12.594642944008228,
+      "total_s": 12.596206354006426,
+      "prefill_tok_s": 1295.3126239883773,
+      "cached_tokens": 0,
+      "route_hits_pct": 96.8,
+      "read_mib_per_token": 0.36,
+      "repeat": 0,
+      "phase": "measured"
+    },
+    {
+      "workload": "prefill",
+      "name": "fresh-32768",
+      "requested_tokens": 32768,
+      "prompt_tokens": 32596,
+      "ttft_s": 23.95790513699467,
+      "total_s": 23.958787772993674,
+      "prefill_tok_s": 1360.5530121941586,
+      "cached_tokens": 0,
+      "route_hits_pct": 99.8,
+      "read_mib_per_token": 0.2,
+      "repeat": 0,
+      "phase": "measured"
+    }
+  ],
+  "summary": {
+    "prefill": {
+      "values": [
+        907.325533992919,
+        1295.3126239883773,
+        1360.5530121941586
+      ],
+      "median_tok_s": 1295.3126239883773,
+      "min_tok_s": 907.325533992919,
+      "max_tok_s": 1360.5530121941586,
+      "n": 3,
+      "by_size": {
+        "4096": {
+          "values": [
+            907.325533992919
+          ],
+          "n": 1,
+          "median_tok_s": 907.325533992919,
+          "min_tok_s": 907.325533992919,
+          "max_tok_s": 907.325533992919
+        },
+        "16384": {
+          "values": [
+            1295.3126239883773
+          ],
+          "n": 1,
+          "median_tok_s": 1295.3126239883773,
+          "min_tok_s": 1295.3126239883773,
+          "max_tok_s": 1295.3126239883773
+        },
+        "32768": {
+          "values": [
+            1360.5530121941586
+          ],
+          "n": 1,
+          "median_tok_s": 1360.5530121941586,
+          "min_tok_s": 1360.5530121941586,
+          "max_tok_s": 1360.5530121941586
+        }
+      }
+    }
+  }
+}
