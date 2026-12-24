@@ -26,11 +26,15 @@ unchanged (`bin/gufo` SHA-256
 `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`). The default GGUF lane and opt-in `flash-exl3` semantics are unchanged.
 
 ### Changed
-- **Sanitized git history:** all 117 commits, branches and annotated tags were
-  rewritten with `git filter-repo` to replace the old lab hostname and private
-  model-root paths in historical blobs (same HEAD tree) and force-pushed to the
-  fork. Old commit SHAs may remain fetchable directly from GitHub until a
-  repo-level purge (see `docs/KNOWN_ISSUES.md` DR-20).
+- **Sanitized git history / standalone repository:** all 117 commits, branches
+  and annotated tags were rewritten with `git filter-repo` to replace the old
+  lab hostname and private model-root paths in historical blobs (same HEAD
+  tree). The fork was deleted and recreated as a standalone public repository
+  with no fork parent, restoring all sanitized branches, tags and six releases;
+  old pre-sanitize SHAs no longer resolve (see `docs/KNOWN_ISSUES.md` DR-20).
+- **Upstream credits:** README now explicitly credits Gufo (MIT), BlackRiver
+  DeepRiver Flash Server (MIT) and Crucible (Apache-2.0), with pins and licence
+  details in `THIRD_PARTY_NOTICES.md`.
 - **Publication history gate:** `scripts/check-publication.sh --history` now
   excludes the gate script's own pattern-list source lines from the diff scan
   (commit `e91c5be`); both current-tree and `--history` gates pass on the

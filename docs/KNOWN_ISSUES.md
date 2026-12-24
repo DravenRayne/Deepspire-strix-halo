@@ -29,7 +29,7 @@ a workflow or a number; **low** = cosmetic or bounded.
 | DR-17 | The launcher must provide the ROCm library path, or session creation fails | high | **fixed** in 0.3.2 |
 | DR-18 | Opt-in EXL3 lane is routed-experts only with a narrow/preliminary quality win, ~5–10% slower decode and ~10.6–23.9% slower prefill at matched cache | medium | opt-in, measured; sidecar unset lane unchanged |
 | DR-19 | GPU/EXL3 integration tests are local asset-gated, not in hosted CI | medium | local validation required; opt-in `gpu-exl3` job |
-| DR-20 | Historical commit blobs contained pre-review hostname/private model paths; strict history scan failed | medium | history rewritten/sanitized and fork updated; old GitHub SHAs purge pending |
+| DR-20 | Historical commit blobs contained pre-review hostname/private model paths; strict history scan failed | medium | **resolved**: history rewritten/sanitized; fork deleted and recreated as standalone repo; old SHAs no longer resolve |
 
 ---
 
@@ -560,10 +560,12 @@ current-tree secret scan already excluded it). Commit
 `scripts/prepare-source.sh` + patch manifests verify. The old mirror remains
 only as a private local rollback copy.
 
-**Residual caveat.** A GitHub force-push does not reliably purge old commit
-objects immediately: old commit SHAs can still be fetched by exact SHA from the
-GitHub API/UI even though no branch/tag points at them (no forks existed at
-rewrite time). Complete public purge requires deleting and recreating the fork
-repository from the sanitized mirror (needs explicit owner confirmation) or a
-GitHub support/privacy request to purge unreferenced/cached objects. Until
-then, do not rely on old-SHA URLs being unreachable.
+**Resolved by standalone repository migration (2026-12-24).** After the
+rewrite, the owner confirmed deleting the fork and recreating it as a
+standalone public repository (`DravenRayne/Deepspire-strix-halo`;
+`isFork=false`, `parent=null`) from the sanitized local repository, with all
+branches, tags and six releases restored. Exact-SHA requests for the old
+pre-sanitize fork commit (`39cb6cd…`) no longer resolve on the new repository,
+and the private pre-sanitize backup mirror was removed after verification. The
+README now explicitly credits Gufo (MIT), BlackRiver DeepRiver Flash Server
+(MIT) and Crucible (Apache-2.0) as the project's upstream foundations.

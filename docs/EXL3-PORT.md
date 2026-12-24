@@ -1115,10 +1115,10 @@ plus tooling/docs/tests updates:
   files, and fails on missing checksum manifests; `BUILD-INFO` records
   binary hash/version; opt-in self-hosted `gpu-exl3` CI job added.
 - **Known limits:** historical blobs were sanitized by the v0.7.2 follow-up
-  history rewrite (§18; old GitHub commit SHAs remain until a repo-level purge,
-  `docs/KNOWN_ISSUES.md` DR-20); the S9 speed-lane cache caveat is superseded by
-  the S9b matched-cache rerun (§18); GPU/EXL3 integration tests remain
-  local/opt-in.
+  history rewrite and the fork was recreated as a standalone repository (§18;
+  old GitHub SHAs no longer resolve, `docs/KNOWN_ISSUES.md` DR-20 resolved);
+  the S9 speed-lane cache caveat is superseded by the S9b matched-cache rerun
+  (§18); GPU/EXL3 integration tests remain local/opt-in.
 
 
 ## 18. v0.7.2 follow-up cleanup: sanitized history, rebuilt sidecar and S9b matched-cache rerun (2026-12-24)
@@ -1138,9 +1138,12 @@ scan. Verification: `scripts/check-publication.sh` and
 `70891ca0b745b40c2ce213739c8afc81aabeb211`) carries only that gate fix; the
 v0.7.1 signature/rewritten history is under `v0.7.1` (tag object
 `1484d58d543ae4276edb02e5a55ba2c1c03b75db` → commit
-`557fa22f1e787c459b8298698f0d1730e7d36a26`). Old commit SHAs may remain
-individually accessible on GitHub until unreferenced objects are purged
-(DR-20); no forks existed at rewrite time.
+`557fa22f1e787c459b8298698f0d1730e7d36a26`). The fork was subsequently
+deleted and recreated as a standalone public repository with no fork parent,
+restoring all sanitized branches, tags and releases; old pre-sanitize SHAs no
+longer resolve on the new repository and the private backup mirror was removed
+(DR-20 resolved). The README explicitly credits Gufo (MIT), BlackRiver
+DeepRiver Flash Server (MIT) and Crucible (Apache-2.0).
 
 ### 18.2 Rebuilt EXL3 sidecar (generation layout)
 

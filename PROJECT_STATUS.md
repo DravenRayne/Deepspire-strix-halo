@@ -94,9 +94,12 @@ say so. Nothing here is a promise.
   before a public push; record:
   `docs/2026-12-24-deepriver-v0.7.1-review-fixes-release.md`.
 - **v0.7.2 cleanup outcome (2026-12-24):** sanitized git history rewrite across
-  all 117 commits/branches/tags and fork update (`check-publication.sh
-  --history` passes after the history-scan self-exclusion fix in `e91c5be`; old
-  GitHub SHAs remain fetchable until repo purge, DR-20); rebuilt
+  all 117 commits/branches/tags, then deletion of the fork and recreation as a
+  standalone public repository with no fork parent, restoring all sanitized
+  branches/tags/releases and explicit README credits for Gufo (MIT), BlackRiver
+  DeepRiver Flash Server (MIT) and Crucible (Apache-2.0); the history gate
+  passes after the self-exclusion fix in `e91c5be` and old SHAs no longer
+  resolve (DR-20 resolved); rebuilt
   generation-layout EXL3 sidecar with unchanged identity and full verifier +
   `DS41_EXL3_VERIFY_BIN=1` live smoke (`Paris`); S9b matched-cache paired rerun
   (`reports/0030-exl3-matched-cache-speed.md`, 12 raw records / 130 index rows,

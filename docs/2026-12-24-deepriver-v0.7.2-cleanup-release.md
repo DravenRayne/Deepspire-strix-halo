@@ -10,7 +10,7 @@ Measured commit: `e91c5beaf601025195f004b92b05955a1b732a67`
 
 | Gate | Result |
 | --- | --- |
-| History sanitization | **pass**: `git filter-repo` rewrote all 117 commits and all branches/annotated tags with generic replacements for the old lab hostname and private model roots; same HEAD tree; fork force-pushed and tracking refs refreshed. `scripts/check-publication.sh` and `--history` pass after excluding the gate script's own pattern list from the history scan (commit `e91c5be`). Old commit SHAs remain fetchable directly from GitHub until a repo-level purge (DR-20) |
+| History sanitization | **pass**: `git filter-repo` rewrote all 117 commits and all branches/annotated tags with generic replacements for the old lab hostname and private model roots; same HEAD tree. `scripts/check-publication.sh` and `--history` pass after excluding the gate script's own pattern list from the history scan (commit `e91c5be`). The fork was then deleted and recreated as a standalone public repository (`isFork=false`, `parent=null`), all branches/tags and six releases restored, README credits Gufo/DeepRiver/Crucible, and old pre-sanitize SHA `39cb6cd…` no longer resolves (DR-20 resolved) |
 | Patch series / build | **pass**: `scripts/prepare-source.sh` applies 25 patches with no rejects; `patches/SHA256SUMS` and `patched-tree.sha256` verify; engine binary unchanged (`bin/gufo` SHA-256 `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`) |
 | Sidecar rebuild | **pass**: current builder produced the generation layout (`CURRENT` + `generations/59d408dfc9777593-1798128248513063065/` + top-level hardlinks) with deterministic identity unchanged (`sidecar_id=59d408df…`, `bin_sha256=2e0b6f91…`, 106,005,135,360 B, 15,360 records); full offline verifier passed all records and source fingerprint/bias scan; `DS41_EXL3_VERIFY_BIN=1` live smoke loaded and returned `Paris`; default remains opt-in; local overlay switched; old sidecar removed after verification |
 | S9b matched cache | **pass**: 12 raw records (`benchmarks/data/20261224-*-s9b-*.json`, 130 index rows), summary `20261224-103114-s9b-summary.json`, all server-bound `run_manifest` with `provenance_complete=true`; identical `--expert-cache-bytes 85899345920` (80.00 GiB) both lanes; report `reports/0030-exl3-matched-cache-speed.md`; consistency tests in `tests/test_reports.py` pass |
@@ -38,10 +38,14 @@ Measured commit: `e91c5beaf601025195f004b92b05955a1b732a67`
   `scripts/check-publication.sh` and `--history` pass, and
   `scripts/prepare-source.sh` / patch manifests still verify. GitHub release
   bodies contain no old commit SHAs; all releases remain attached to their tags.
-- Residual: GitHub still serves old commit objects by exact SHA after a
-  force-push (no forks existed at rewrite time). Complete public purge requires
-  deleting/recreating the fork from the sanitized mirror (owner confirmation)
-  or a GitHub support/privacy request; recorded in `docs/KNOWN_ISSUES.md` DR-20.
+- Standalone migration/purge: after owner confirmation, the fork was deleted
+  and recreated as a standalone public repository with no fork parent, pushing
+  all sanitized branches/tags and restoring all six GitHub releases. Exact-SHA
+  requests for the old pre-sanitize commit (`39cb6cd…`) no longer resolve on
+  the new repository; the private pre-sanitize backup mirror was removed after
+  verification. The README credits Gufo (MIT), BlackRiver DeepRiver Flash
+  Server (MIT) and Crucible (Apache-2.0); `docs/KNOWN_ISSUES.md` DR-20 is
+  resolved.
 
 ## 3. Item 3 — rebuilt EXL3 sidecar with current builder
 
@@ -106,15 +110,16 @@ condensed data is `benchmarks/data/20261224-103114-s9b-summary.json`.
 
 ## 5. Final state
 
-- Repository: `main` and `exl3-port` on the v0.7.2 release commit; annotated
-  tag `v0.7.2` and GitHub release notes point to it; default `flash` GGUF lane
-  unchanged; opt-in `flash-exl3` unchanged.
+- Repository: standalone `DravenRayne/Deepspire-strix-halo` (`isFork=false`,
+  `parent=null`); `main` and `exl3-port` on the v0.7.2 release commit; annotated
+  tag `v0.7.2` and GitHub release notes point to it; all sanitized branches/tags
+  and release records restored; default `flash` GGUF lane unchanged; opt-in
+  `flash-exl3` unchanged; README credits Gufo, DeepRiver and Crucible.
 - Canonical binary: `bin/gufo` SHA-256
   `d85c720f2b06e29b4f0ba9968c8944705c88fcc9565e122e115c1d1ba0e64d83`
   (`gufo version 0.43.0-deepriver (b4ffa663343bc76d565d554a91a4985e8fe005e7)`),
   25 patches unchanged.
 - Sidecar: rebuilt generation-layout sidecar active in local untracked config;
   old sidecar removed/archived; no sidecar binaries tracked in git.
-- Backup: old pre-rewrite mirror retained only privately for rollback/purge
-  decision; temporary work mirrors removed. Old GitHub SHAs require owner
-  purge decision or GitHub support request.
+- Backup: old pre-rewrite mirror and old-sidecar metadata archive removed after
+  the standalone repository was verified; temporary work mirrors removed.

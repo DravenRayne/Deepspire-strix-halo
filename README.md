@@ -618,8 +618,9 @@ only through the launcher/profile or sidecar flag/env described in §8.1; see
   branches/tags with generic host/private-root replacements (same HEAD tree);
   the repository was force-pushed and tracking refs refreshed; the publication
   history scan now excludes the gate script itself (commit `e91c5be`).
-  `scripts/check-publication.sh` and `--history` pass; old GitHub SHAs remain
-  fetchable by exact SHA until a repo-level purge (DR-20).
+  `scripts/check-publication.sh` and `--history` pass; the fork was then
+  deleted and recreated as a standalone public repository with no fork parent
+  (old GitHub SHAs no longer resolve; DR-20 resolved).
 - Sidecar rebuilt with the current builder into a generation layout (`CURRENT`
   + `generations/<id>` hardlinks); identity is unchanged
   (`sidecar_id=59d408df…`, `bin_sha256=2e0b6f91…`,
@@ -641,6 +642,10 @@ only through the launcher/profile or sidecar flag/env described in §8.1; see
   `scripts/check-publication.sh`, `scripts/check-publication.sh --history`,
   Python suites and `scripts/test-loader.sh` pass; release record:
   `docs/2026-12-24-deepriver-v0.7.2-cleanup-release.md`.
+- Standalone repository migration: fork deleted and recreated as
+  `DravenRayne/Deepspire-strix-halo` (`isFork=false`, `parent=null`) with all
+  sanitized branches/tags and six releases restored; README credits Gufo
+  (MIT), BlackRiver DeepRiver Flash Server (MIT) and Crucible (Apache-2.0).
 
 ---
 
